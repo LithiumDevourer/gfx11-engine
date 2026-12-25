@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# export_public.sh - build a clean public staging tree from an allowlist.
+#
+# Usage:
+#   tools/export_public.sh <source_checkout> <output_dir>
+#
+# Public docs/scaffolding (README, docs/, LICENSE, ...) are taken from this
+# repository's tree when present; engine source is taken from <source_checkout>.
+# <output_dir> may be empty or the same tree that holds this script.
+# Exits non-zero if a required allowlisted file is missing or if a copied text
+# file contains a personal machine path or private identifier.
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+  echo "usage: $0 <source_checkout> <output_dir>" >&2
+  exit 2
+fi
+
+SRC=$(cd "$1" && pwd)
+OUT=$2
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SELF_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+
+# ---- public docs/scaffolding (this repo, fall back to source checkout) ----
+PUBLIC_FILES=(
+  "README.md:README.md"
+  "LICENSE:LICENSE"
+  "CONTRIBUTING.md:CONTRIBUTING.md"
+  "THIRD_PARTY_NOTICES.md:THIRD_PARTY_NOTICES.md"
+  ".gitignore:.gitignore"
+  "docs/SETUP.md:docs/SETUP.md"
+  "docs/USAGE.md:docs/USAGE.md"
+  "docs/BENCHMARKS.md:docs/BENCHMARKS.md"
+  "docs/ARCHITECTURE.md:docs/ARCHITECTURE.md"
+  "docs/ROADMAP.md:docs/ROADMAP.md"
+  "docs/assets/stage_anatomy_v012.png:docs/assets/stage_anatomy_v012.png"
+  "docs/assets/stage_anatomy_v012.svg:docs/assets/stage_anatomy_v012.svg"
+  ".github/ISSUE_TEMPLATE/bug_report.md:.github/ISSUE_TEMPLATE/bug_report.md"
+  "AGENTS.md:AGENTS.md"
+  "tools/build_tp2_fast.sh:tools/build_tp2_fast.sh"
+  "tools/commit_gate.sh:tools/commit_gate.sh"
+  "tools/readelf_desc.py:tools/readelf_desc.py"
+  "tools/tok.py:tools/tok.py"
+  "tools/export_public.sh:tools/export_public.sh"
+)
+
+# ---- engine source file (from the private checkout only) -----------------
+SOURCE_FILES=(
+  "tests/test_tp2_fast.hip:tests/test_tp2_fast.hip"
+)
+
+# ---- source directories (recursively, text/source only) -------------------
+DIRS=(
+  "src:src"
+)
+
+# Optional: published benchmark suite, copied only when the source checkout has it.
+OPTIONAL_DIRS=(
+  "benchmarks:benchmarks"
+)
+
+copy_file() {
+  local from="$1" to="$2"
+  mkdir -p "$(dirname "$to")"
+  if [ -e "$to" ] && [ "$(readlink -f "$from")" = "$(readlink -f "$to")" ]; then
+    return 0
+  fi
+  cp "$from" "$to"
+}
+
+copy_tree() {
+  local from="$1" to="$2"
+  mkdir -p "$to"
+  (cd "$SRC" && find "$from" -type f \
+      ! -path '*/.git/*' \
+      ! -path '*/__pycache__/*' \
+      ! -name '*.pyc' \
+      ! -name '*.log' \
+      ! -name '*.tmp' \
+      ! -name '*.gguf' \
+      ! -name '*.ggml' \
+      ! -name '*.safetensors' \
+      ! -name '*.bin' \
+      ! -name '*.o' \
+      ! -name '*.so' \
+      -print0) | while IFS= read -r -d '' f; do
+    local rel="${f#"$from"/}"
+    copy_file "$SRC/$f" "$to/$rel"
+  done
+}
+
+for item in "${PUBLIC_FILES[@]}"; do
+  src="${item%%:*}"
+  dst="${item#*:}"
+  if [ -f "$SELF_ROOT/$src" ]; then
+    copy_file "$SELF_ROOT/$src" "$OUT/$dst"
+  elif [ -f "$SRC/$src" ]; then
+    copy_file "$SRC/$src" "$OUT/$dst"
+  else
+    echo "missing allowlisted file: $src" >&2
+    exit 1
+  fi
+done
+
+for item in "${SOURCE_FILES[@]}"; do
+  src="${item%%:*}"
+  dst="${item#*:}"
+  if [ -f "$SRC/$src" ]; then
+    copy_file "$SRC/$src" "$OUT/$dst"
+  else
+    echo "missing allowlisted source file: $src" >&2
+    exit 1
+  fi
+done
+
+for item in "${DIRS[@]}"; do
+  src="${item%%:*}"
+  dst="${item#*:}"
+  if [ -d "$SRC/$src" ]; then
+    copy_tree "$src" "$OUT/$dst"
+  else
+    echo "missing allowlisted source dir: $src" >&2
+    exit 1
+  fi
+done
+
+for item in "${OPTIONAL_DIRS[@]}"; do
+  src="${item%%:*}"
+  dst="${item#*:}"
+  if [ -d "$SRC/$src" ]; then
+    copy_tree "$src" "$OUT/$dst"
+  fi
+done
+
+chmod +x "$OUT/tools/export_public.sh" 2>/dev/null || true
+
+# ---- leak scan -------------------------------------------------------------
+# Assemble patterns so this script does not match its own scan.
+PAT1='/mnt/ai''_shared'
+PAT2='/home/dsh''agent'
+PAT3='C:\\''DSH'
+PAT4='dsh''agent'
+PAT5='/mnt/''slots'
+
+if grep -rInE --binary-files=without-match \
+    -e "$PAT1" -e "$PAT2" -e "$PAT3" -e "$PAT4" -e "$PAT5" "$OUT"; then
+  echo "ERROR: forbidden private path or identifier found in export" >&2
+  exit 3
+fi
+
+echo "export ok: $OUT"

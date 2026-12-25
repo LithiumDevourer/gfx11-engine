@@ -1,0 +1,51 @@
+# Build output
+build/
+build-*/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Local logs and evidence
+*.log
+logs/
+evidence/
+snap*/
+
+# Local caches and model files
+.cache/
+__pycache__/
+*.pyc
+*.gguf
+*.ggml
+*.safetensors
+*.bin
+*.pack
+*.kvdat
+*.gxkv
+*.cal.tmp
+
+# Benchmark output (published results live under benchmarks/results/)
+benchmarks/results/raw/*
+!benchmarks/results/raw/.gitkeep
+benchmarks/results/figures/*.tmp
+
+# Environment and credentials
+.env
+.env.*
+*.key
+
+# Scratch
+tmp/
+tmp-*/
+*.tmp
