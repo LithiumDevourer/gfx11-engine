@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.1.2` (`HEAD 548ed39`) as released under MIT.
+Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.1.2` as released under MIT.
 
 ## 1. Repo map and build targets
 
@@ -17,7 +17,7 @@ tools/          build_tp2_fast.sh, commit_gate.sh, readelf_desc.py, tok.py
 docs/           SETUP, USAGE, BENCHMARKS, ARCHITECTURE
 ```
 
-The engine is one translation unit per model/topology target. Build with `ROCM_PATH` (default `/opt/rocm`) and `GPU_ARCH` (default `gfx1100`; comma-separated `gfx1100,gfx1101,gfx1102` for multi-arch). `CMakeLists.txt` takes the same value into its semicolon-separated `GX_ARCH` cache variable.
+The engine is one translation unit per model/topology target. Build with `./tools/build_tp2_fast.sh` using `ROCM_PATH` (default `/opt/rocm`) and `GPU_ARCH` (default `gfx1100`; comma-separated `gfx1100,gfx1101,gfx1102` for multi-arch).
 
 | `GX_BUILD_TARGET` | Compile-time spec | Public binary (compat symlink) |
 |---|---|---|
@@ -45,7 +45,7 @@ Run these before any GPU work. Stop and report if a check fails instead of worki
    rocminfo | grep -E 'Name:|gfx' | head -20
    rocm-smi --showproductname
    ```
-   Both target cards must be RDNA3 discrete (`gfx1100`/`gfx1101`/`gfx1102`). WSL2, RDNA3 APUs (`gfx1103`/`gfx115x`), RDNA2, and RDNA4 are unsupported. Note that the `[preflight]` messages in `v0.1.2` still say "out of scope for v0.1.0" in a few strings; the scope is unchanged since the v0.1.0 freeze.
+   Both target cards must be RDNA3 discrete (`gfx1100`/`gfx1101`/`gfx1102`). WSL2, RDNA3 APUs (`gfx1103`/`gfx115x`), RDNA2, and RDNA4 are unsupported.
 
 2. **AM5 iGPU (`gfx1036`)**
    Prefer disabling the iGPU in firmware. If it stays enabled, hide it from HIP:

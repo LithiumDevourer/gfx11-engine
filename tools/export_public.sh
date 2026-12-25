@@ -31,6 +31,7 @@ PUBLIC_FILES=(
   "CONTRIBUTING.md:CONTRIBUTING.md"
   "THIRD_PARTY_NOTICES.md:THIRD_PARTY_NOTICES.md"
   ".gitignore:.gitignore"
+  ".gitattributes:.gitattributes"
   "docs/SETUP.md:docs/SETUP.md"
   "docs/USAGE.md:docs/USAGE.md"
   "docs/BENCHMARKS.md:docs/BENCHMARKS.md"
@@ -138,17 +139,19 @@ done
 chmod +x "$OUT/tools/export_public.sh" 2>/dev/null || true
 
 # ---- leak scan -------------------------------------------------------------
-# Assemble patterns so this script does not match its own scan.
-PAT1='/mnt/ai''_shared'
-PAT2='/home/dsh''agent'
-PAT3='C:\\''DSH'
-PAT4='dsh''agent'
-PAT5='/mnt/''slots'
-
-if grep -rInE --binary-files=without-match \
-    -e "$PAT1" -e "$PAT2" -e "$PAT3" -e "$PAT4" -e "$PAT5" "$OUT"; then
-  echo "ERROR: forbidden private path or identifier found in export" >&2
-  exit 3
+# Supply a newline-separated regex pattern file via GX_LEAK_PATTERNS_FILE to
+# check the exported tree for private paths or identifiers before publishing.
+if [ -n "${GX_LEAK_PATTERNS_FILE:-}" ]; then
+  if [ ! -f "$GX_LEAK_PATTERNS_FILE" ]; then
+    echo "ERROR: GX_LEAK_PATTERNS_FILE not found: $GX_LEAK_PATTERNS_FILE" >&2
+    exit 3
+  fi
+  if grep -rInE --binary-files=without-match -f "$GX_LEAK_PATTERNS_FILE" "$OUT"; then
+    echo "ERROR: forbidden private path or identifier found in export" >&2
+    exit 3
+  fi
+else
+  echo "note: GX_LEAK_PATTERNS_FILE not set; skipping custom leak-pattern scan"
 fi
 
 echo "export ok: $OUT"

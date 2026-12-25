@@ -17,7 +17,7 @@ Pass the checkpoint with `--model <path>`. Three forms are accepted:
 
 If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-gram GGUF with `--ngram <path>`. When `--ngram` is omitted and no PLE table was found, the engine looks for a unique sibling file whose name contains `ngram` and ends in `.gguf`. `--dflash2 <path>` attaches a DFlash-2 drafter (`.gguf`, or `.safetensors` with a sibling `config.json`); `--mtp <dir>` attaches an MTP draft pack (legacy local layout).
 
-**Legacy local shortcuts.** `GX_MODEL_S1` / `GX_MODEL_S2` (two shard paths) and `--pack <name>` (`q2_0`, `iq3xxs`, `iq3s`, `v31`, `q4_35b_q4`, `q4_35b_q8`, `q4_35b_iq3s`, `qfn_udq4`) are kept for backward compatibility with the author's local scripts. Their built-in paths point at one specific machine and are not usable on a new setup; use `--model` instead. The default QFN binary refuses to start without `--model` (the legacy fallback only exists for the `test_tp2_fast` symlink when that local checkpoint is present).
+**Legacy flags.** `GX_MODEL_S1` / `GX_MODEL_S2` (explicit two-shard env override) still works, while `--pack <name>` is disabled in public builds (exits `2` and prompts for `--model <path-to-gguf>`). Always pass `--model` on new setups.
 
 ## Common CLI flags
 
@@ -173,7 +173,7 @@ Calibrate on a corpus that is separate from the evaluation prompts, then reuse t
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/health`, `/v1/health` | Engine state and KV pager / session-store counters. |
-| GET | `/v1/models` | One model entry (`id` = model/pack name, `owned_by: "strata-gx"`, `context_length`). |
+| GET | `/v1/models` | One model entry (`id` = model/pack name, `owned_by: "gfx11-engine"`, `context_length`). |
 | POST | `/v1/chat/completions` | Chat completions; supports `stream`, tool calls, and reasoning content. |
 | POST | `/v1/completions` | Text completions; supports `stream`. |
 

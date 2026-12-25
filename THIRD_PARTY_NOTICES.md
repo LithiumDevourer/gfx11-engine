@@ -64,7 +64,6 @@ This project implements its own inference engine. Its model loaders, quantizatio
 ## Build and test dependencies
 
 - **ROCm / HIP** — AMD ROCm runtime and compiler (`libamdhip64`). Subject to the AMD ROCm license.
-- **CMake** — build configuration (BSD-3-Clause).
 - **Linux kernel** interfaces used: `io_uring`, `O_DIRECT`, `sysfs`, `statvfs`.
 
 ## Acknowledgements

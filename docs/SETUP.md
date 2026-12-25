@@ -73,7 +73,7 @@ Both cards should report `canAccessPeer` plus a non-zero P2P bandwidth. The engi
 
 ## Build
 
-Set `ROCM_PATH` to your ROCm installation, then run the build helper (on a fresh clone, `chmod +x tools/*.sh` first if execute bits were not preserved):
+Set `ROCM_PATH` to your ROCm installation, then run the build helper:
 
 ```sh
 export ROCM_PATH=/opt/rocm
@@ -84,7 +84,7 @@ GX_BUILD_TARGET=all ./tools/build_tp2_fast.sh              # serially build all 
 GPU_ARCH=gfx1100,gfx1101,gfx1102 ./tools/build_tp2_fast.sh # multi-arch offload
 ```
 
-`GPU_ARCH` defaults to `gfx1100` and accepts a comma-separated list of `gfx1100`, `gfx1101`, `gfx1102`; any other arch is rejected. `CMakeLists.txt` takes the same value from `GPU_ARCH` into the semicolon-separated `GX_ARCH` cache variable.
+`GPU_ARCH` defaults to `gfx1100` and accepts a comma-separated list of `gfx1100`, `gfx1101`, `gfx1102`; any other arch is rejected.
 
 Outputs (each with a `build/test_*` compatibility symlink used by `tools/commit_gate.sh`):
 

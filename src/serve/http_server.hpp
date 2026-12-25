@@ -2438,7 +2438,7 @@ static int serve_main(Engine& E, const std::string& host, int port) {
                 send_json(fd, 200, b);
             } else if (hr.method == "GET" && hr.path == "/v1/models") {
                 send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + jstr(g_cfg.pack) +
-                                       ",\"object\":\"model\",\"owned_by\":\"strata-gx\",\"context_length\":" +
+                                       ",\"object\":\"model\",\"owned_by\":\"gfx11-engine\",\"context_length\":" +
                                        jnum((double)g_cfg.max_ctx) + "}]}");
             } else if (hr.method == "POST" && hr.path == "/v1/chat/completions") {
                 std::lock_guard<std::mutex> lk(g_engine_mu);

@@ -1,0 +1,2 @@
+*.hip linguist-language=C++
+*.cuh linguist-language=C++

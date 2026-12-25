@@ -7687,14 +7687,14 @@ static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
             return false;
         }
         if (arch.rfind("gfx1103", 0) == 0 || arch.rfind("gfx115", 0) == 0 || prop.integrated != 0) {
-            std::printf("!! [preflight] HIP device %d is an integrated APU (%s: %s), which is out of scope for v0.1.0.\n"
+            std::printf("!! [preflight] HIP device %d is an integrated APU (%s: %s), which is out of scope for v0.1.2.\n"
                         "   Supported GPUs: discrete RDNA3 gfx1100 (RX 7900), gfx1101 (RX 7800/7700), gfx1102 (RX 7600).\n",
                         dev, arch.c_str(), prop.name);
             return false;
         }
         if (arch != "gfx1100" && arch != "gfx1101" && arch != "gfx1102") {
             std::printf("!! [preflight] HIP device %d has unsupported ISA '%s' (%s).\n"
-                        "   Supported GPUs (v0.1.0): discrete RDNA3 gfx1100, gfx1101, gfx1102 only.\n"
+                        "   Supported GPUs (v0.1.2): discrete RDNA3 gfx1100, gfx1101, gfx1102 only.\n"
                         "   Remediation: set HIP_VISIBLE_DEVICES or --device to select supported RDNA3 dGPU(s).\n",
                         dev, arch.c_str(), prop.name);
             return false;
@@ -7739,7 +7739,7 @@ static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
                         "   Remediation:\n"
                         "     1. Enable 'Above 4G Decoding' and 'Resizable BAR (ReBAR)' in motherboard BIOS.\n"
                         "     2. Boot Linux with 'iommu=pt' (and disable PCIe ACS isolation if on HEDT/server).\n"
-                        "     3. Ensure both GPUs sit on PCIe slots with direct P2P routing (non-P2P multi-GPU is out of scope for v0.1.0; use gfx11-35b-tp1 for single-GPU).\n",
+                        "     3. Ensure both GPUs sit on PCIe slots with direct P2P routing (non-P2P multi-GPU is out of scope for v0.1.2; use gfx11-35b-tp1 for single-GPU).\n",
                         d0, d1, d0, d1, can01, hipGetErrorString(e01),
                         d1, d0, can10, hipGetErrorString(e10));
             return false;
@@ -8176,7 +8176,7 @@ int main(int argc, char** argv) {
     }
     if constexpr (gx::ActiveSpec::kLayers != 48) g_no_oracle = true;
 
-    // Â§44.29: the tokenizer selftest only needs GGUF metadata, so it runs before the weights load
+    // Tokenizer selftest only needs GGUF metadata, so it runs before the weights load
     if (g_tok_selftest) {
         std::string mp = paths.empty() ? std::string() : paths[0];
         const size_t f2 = mp.find("-00002-of-");
@@ -8200,7 +8200,7 @@ int main(int argc, char** argv) {
             g_kl_meta = g_kl_meta.substr(0, f2) + "-00001-of-" + g_kl_meta.substr(f2 + 12);
     }
     setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("== ??44.5 TP2 fast decode: layers %d, tokens %d ==\n", nlayers, ntokens);
+    std::printf("== gfx11-engine TP2 fast decode: layers %d, tokens %d ==\n", nlayers, ntokens);
     g_nlayers = nlayers;
     if (const char* nl = getenv("GX_NL")) { const int v = atoi(nl); if (v > 0 && v < g_nlayers) g_nlayers = v; }
     const char* ev = std::getenv("GX_EVIDENCE");

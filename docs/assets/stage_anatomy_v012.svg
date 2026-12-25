@@ -174,5 +174,5 @@
 <text x="890" y="746" font-size="11.5" fill="#f1f5f9" class="sans b">Key takeaway: compute/latency-bound, not BW-bound</text>
 <text x="890" y="764" font-size="11" fill="#cbd5e1" class="sans">Only lm_head (65.1% of 960 GB/s) nears memory bandwidth. QSA (7.1%) is</text>
 <text x="890" y="780" font-size="11" fill="#cbd5e1" class="sans">latency/flops-bound. *shared lower bound; MoE/draft/KV data-dependent (—).</text>
-<text x="32" y="844" font-size="11" fill="#8b95a7" class="mono">gfx11-engine v0.1.2 (HEAD 548ed39) · see docs/BENCHMARKS.md for full methodology &amp; tables</text>
+<text x="32" y="844" font-size="11" fill="#8b95a7" class="mono">gfx11-engine v0.1.2 · see docs/BENCHMARKS.md for full methodology &amp; tables</text>
 </svg>

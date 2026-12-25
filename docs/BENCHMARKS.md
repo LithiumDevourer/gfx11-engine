@@ -1,6 +1,6 @@
 # Benchmarks
 
-**Status (`v0.1.2`, locked `HEAD 548ed39`, 261 trials):** the tables below are the complete `v0.1.2` publication dataset. They were measured on the hardware listed under [Environment manifest](#environment-manifest), with `gfx11-engine`'s own binaries. Competitor **throughput** on identical hardware is not measured for `v0.1.2` and is left as `[TBD]`; competitor **host RAM / VRAM** is measured and reported in [Host RAM & VRAM footprint shootout](#host-ram--vram-footprint-shootout).
+**Status (`v0.1.2` release build, 261 trials):** the tables below are the complete `v0.1.2` publication dataset. They were measured on the hardware listed under [Environment manifest](#environment-manifest), with `gfx11-engine`'s own binaries. Competitor **throughput** on identical hardware is not measured for `v0.1.2` and is left as `[TBD]`; competitor **host RAM / VRAM** is measured and reported in [Host RAM & VRAM footprint shootout](#host-ram--vram-footprint-shootout).
 
 Every table uses Qwen's recommended sampling presets. Greedy (`temp=0`) is used only for private parity checks (0-ULP greedy equality against the reference) and never for published throughput. The `v0.1.2` CLI has no `--presence-penalty` flag, so Thinking OFF rows ran with `presence_penalty=0.0` (the plan's `1.5` could not be applied; noted in the manifest).
 

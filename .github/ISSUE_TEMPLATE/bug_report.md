@@ -8,7 +8,7 @@ assignees: ""
 
 ## Environment
 
-- **gfx11-engine commit:** (expected `v0.1.2`, `548ed39`)
+- **gfx11-engine commit / tag:** (output of `git rev-parse --short HEAD` or release tag, e.g. `v0.1.2`)
 - **Build target:** `gfx11-qfn-tp2` (`build/test_tp2_fast`) / `gfx11-35b-tp2` (`build/test_q4_35b_tp2`) / `gfx11-35b-tp1` (`build/test_q4_35b_tp1`)
 - **Build command and variables:** `ROCM_PATH`, `GPU_ARCH`, `GX_BUILD_TARGET`
 - **GPU(s):** model and `gfx` target (`gfx1100` / `gfx1101` / `gfx1102`), VRAM size, PCIe link, ReBAR state
