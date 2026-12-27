@@ -54,7 +54,10 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 | `--expert-reserve <MIB>` | MiB left free for dense layers and scratch (default `640` when not overridden). |
 | `--cpu-moe-cold` | Offload cold/overflow experts to CPU (`AVX-512` → `AVX2` → scalar). |
 | `--cpu-moe-mmap` / `--no-cpu-moe-mmap` | Zero-copy read-only `mmap` for static cold experts (default ON with `--cpu-moe-cold`; `GX_CPU_MOE_MMAP=0` disables). |
-| `--cuda-moe` | Opt-in CUDA static expert sidecar (loads `build/libgx_cuda_moe.so` via `dlopen`). |
+| `--cuda-moe` | Opt-in NVIDIA CUDA static expert sidecar (loads `build/libgx_cuda_moe.so` via `dlopen`; mutually exclusive with `--hip-moe`). |
+| `--hip-moe` | Opt-in non-P2P AMD HIP static expert sidecar (loads `build/libgx_hip_moe.so` via `dlopen`; mutually exclusive with `--cuda-moe`). |
+| `--hip-moe-device <N>` | HIP device index for `--hip-moe` (default `-1`: auto-selects first HIP GPU unused by primary ranks; rejects collisions with primary ranks). |
+| `--hip-moe-gib <F>` | Optional VRAM budget cap in GiB for `--hip-moe`. |
 | `--nvme-moe <dir>` | Opt-in live Tier-4 NVMe-to-VRAM `HipFile` P2P cold MoE expert streaming (FNV-1a cached `.gxnvme` store under `DIR`; automatic `io_uring` fallback; `0` overhead when OFF). |
 | `--nvme-moe-ddr5-gib <G>` | Explicit DDR5 cold-expert budget cap in GiB when using `--nvme-moe` (forces overflow experts into Tier-4 NVMe). |
 | `--nvme-moe-rebuild` | Force rebuild of the cached `.gxnvme` Tier-4 expert store. |
@@ -88,6 +91,7 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 | `--nvme-p2p-selftest <dir>` | Unified `INvmeTransport` 12/12 self-test (`HipFile` P2P + `io_uring` + 256 MiB CRC32). |
 | `--batch-selftest` | Continuous batching `B=4` mixed-`DICE` `DIFF=0` and slot-reuse self-test. |
 | `--cuda-moe-selftest` | CUDA static expert sidecar parity self-test (requires `--cuda-moe` + `build/libgx_cuda_moe.so`). |
+| `--hip-moe-selftest` | Non-P2P AMD HIP static expert sidecar parity self-test (requires `build/libgx_hip_moe.so`). |
 | `--cpu-moe-selftest` | Cold-expert CPU dot unit gate (`AVX-512`, `AVX2` with `GX_CPU_MOE_FORCE_AVX2=1`, or scalar with `GX_CPU_MOE_NO_AVX512=1 GX_CPU_MOE_NO_AVX2=1`). |
 | `--iq-kquant-selftest` | GPU native quant unit gate. |
 | `--serve-selftest` | HTTP server and Tail-Replay prefix-reuse self-test. |

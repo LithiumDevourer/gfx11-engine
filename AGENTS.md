@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.2.0` as released under MIT.
+Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.2.1` as released under MIT.
 
 ## 1. Repo map and build targets
 
@@ -8,13 +8,14 @@ Public-facing guide for coding agents working on `gfx11-engine`: build targets, 
 src/common/     model specs (ModelSpec), quant blocks, topology, host CPU pinning helpers
 src/core/       owned dispatch helpers (GX_KACQ_ENABLE builds)
 src/cuda/       optional dlopen CUDA static expert sidecar (CuMoePool, PTX kernels)
+src/hip_sidecar/ optional dlopen non-P2P AMD HIP static expert sidecar (HipMoePool, RDNA3 kernels)
 src/kernels/    decode, GEMV/WMMA, MoE, GDN/QSA state, rollback, TreeWY, PfBurst, CPU AVX-512 & AVX2 MoE
 src/prefill/    chunked WMMA prefill, h11p MoE, FlashQLA GDN, QSA+idx WMMA, PLE io_uring reader
 src/mtp/        MTP / DFlash-2 drafters, DICE PRNG, SAM drafting
 src/serve/      OpenAI HTTP server (continuous batching), tokenizer, sampler, NVMe P2P transport, KV pager, session store
 src/loader/     zero-copy GGUF loader, Ostinato planner
-tests/          engine binary source (tests/test_tp2_fast.hip), unit gates, standalone CUDA parity tests
-tools/          build_tp2_fast.sh, build_cuda_moe.sh, commit_gate.sh, readelf_desc.py, tok.py
+tests/          engine binary source (tests/test_tp2_fast.hip), unit gates, standalone sidecar parity tests
+tools/          build_tp2_fast.sh, build_cuda_moe.sh, build_hip_moe.sh, commit_gate.sh, readelf_desc.py, tok.py
 docs/           SETUP, USAGE, BENCHMARKS, ARCHITECTURE, ROADMAP
 ```
 
@@ -61,13 +62,13 @@ Run these before any GPU work. Stop and report if a check fails instead of worki
    cat /proc/cmdline | tr ' ' '\n' | grep -E 'iommu=pt|amdgpu.runpm=0'
    rocm-smi --showtopo
    ```
-   Both cards must report peer access. There is no non-P2P multi-GPU fallback. `gx_startup_preflight()` checks bidirectional `hipDeviceCanAccessPeer` + `hipDeviceEnablePeerAccess` and aborts before any shard is opened.
+   Both cards must report peer access for `TP=2`. There is no non-P2P `TP=2` all-reduce fallback (for a secondary non-P2P AMD GPU on a chipset/x4 slot, use `TP=1` with `--hip-moe` as a static expert sidecar). `gx_startup_preflight()` checks bidirectional `hipDeviceCanAccessPeer` + `hipDeviceEnablePeerAccess` and aborts before any shard is opened.
 
 4. **Model path**
    Pass `--model <path>` (single `.gguf`, shard-1 `*-00001-of-0000N.gguf` with auto-discovery up to 8 shards, or a model dir). A unique sibling `*ngram*.gguf` PLE shard is auto-discovered when the main shard lacks `per_layer_token_embd.weight`; otherwise pass `--ngram <path>`. `GX_MODEL_S1`/`GX_MODEL_S2` remains an explicit two-shard env override, while `--pack` is disabled in public builds (exits `2` and prompts for `--model`). Confirm the files and their hashes match the intended checkpoint before benchmarking.
 
 5. **NVMe KV tier path**
-   `--kv-auto <dir>` (alias `--kv-nvme-tier`) and `--kv-cache-dir <dir>` are opt-in and off by default, and they coexist in `v0.2.0`. Before enabling, confirm a dedicated non-OS directory on an `ext4`/`xfs` data NVMe with at least 4 GiB free and a sensible `--kv-cache-max-gib`:
+   `--kv-auto <dir>` (alias `--kv-nvme-tier`) and `--kv-cache-dir <dir>` are opt-in and off by default, and they coexist in `v0.2.1`. Before enabling, confirm a dedicated non-OS directory on an `ext4`/`xfs` data NVMe with at least 4 GiB free and a sensible `--kv-cache-max-gib`:
    ```sh
    df -h /mnt/nvme_scratch/gfx11-kv
    findmnt -T /mnt/nvme_scratch/gfx11-kv -o SOURCE,FSTYPE
@@ -150,6 +151,8 @@ Every change must pass all of the following on the target hardware before it is 
    ./build/gfx11-qfn-tp2 --model <shard1.gguf> --batch-selftest
    # When build/libgx_cuda_moe.so is built:
    ./build/gfx11-qfn-tp2 --model <shard1.gguf> --cuda-moe --cuda-moe-selftest
+   # When build/libgx_hip_moe.so is built (with a free secondary AMD RDNA3 GPU):
+   ./build/gfx11-35b-tp1 --model <shard1.gguf> --hip-moe --hip-moe-selftest
    ```
 
 ## 4. Core invariants

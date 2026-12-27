@@ -43,6 +43,7 @@ PUBLIC_FILES=(
   ".github/ISSUE_TEMPLATE/bug_report.md:.github/ISSUE_TEMPLATE/bug_report.md"
   "AGENTS.md:AGENTS.md"
   "tools/build_tp2_fast.sh:tools/build_tp2_fast.sh"
+  "tools/build_hip_moe.sh:tools/build_hip_moe.sh"
   "tools/build_cuda_moe.sh:tools/build_cuda_moe.sh"
   "tools/commit_gate.sh:tools/commit_gate.sh"
   "tools/readelf_desc.py:tools/readelf_desc.py"

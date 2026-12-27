@@ -5430,10 +5430,14 @@ static bool g_cpu_moe_cold = false;    // --cpu-moe-cold
 static int g_cpu_moe_mmap = -1;        // -1=auto(ON), 1=--cpu-moe-mmap, 0=--no-cpu-moe-mmap
 static int g_cpu_moe_threads = 0;      // --cpu-moe-threads N (0 = auto hardware_concurrency()-2)
 static bool g_cpu_moe_selftest = false;  // --cpu-moe-selftest
-static bool g_cuda_moe = false;          // §53: --cuda-moe (RTX 4070 Ti Tier-2 static pool)
-static int  g_cuda_moe_device = 0;       // §53: --cuda-moe-device <id>
-static float g_cuda_moe_gib = 0.0f;      // §53: --cuda-moe-gib <float> (0 = auto free - 0.8 GiB)
+static bool g_cuda_moe = false;          // §53/§58: Tier-2 static GPU expert pool (--cuda-moe or --hip-moe)
+static bool g_cuda_moe_cli = false;      // explicit --cuda-moe flag
+static bool g_hip_moe = false;           // §58: --hip-moe (non-P2P secondary AMD GPU static expert pool)
+static int  g_cuda_moe_device = 0;       // §53: --cuda-moe-device <id> (or resolved --hip-moe-device)
+static int  g_hip_moe_device = -1;       // §58: --hip-moe-device <id> (-1 = auto first unused HIP dev)
+static float g_cuda_moe_gib = 0.0f;      // §53: --cuda-moe-gib / --hip-moe-gib <float> (0 = auto free - 0.8 GiB)
 static bool g_cuda_moe_selftest = false; // §53: --cuda-moe-selftest
+static bool g_hip_moe_selftest = false;  // §58: --hip-moe-selftest
 static std::string g_nvme_moe_dir;       // Stage 6.5: --nvme-moe <dir> (Tier-4 HipFile P2P store dir)
 static float g_nvme_moe_ddr5_gib = -1.0f;// Stage 6.5: --nvme-moe-ddr5-gib <F> (<0 auto MemAvail-8GiB, 0=all T4)
 static bool g_nvme_moe_rebuild = false;  // Stage 6.5: --nvme-moe-rebuild (force repack .gxnvme)
@@ -9517,6 +9521,10 @@ static void gx_print_usage(const char* argv0) {
         "  --cuda-moe-device N    CUDA device index for --cuda-moe (default 0)\n"
         "  --cuda-moe-gib F       VRAM budget in GiB for --cuda-moe (default 0 = auto free - 0.8 GiB)\n"
         "  --cuda-moe-selftest    Initialize CUDA MoE bridge, print device/spill info, and exit\n"
+        "  --hip-moe              Enable non-P2P secondary AMD GPU Tier-2 static HIP expert pool (dlopen libgx_hip_moe.so)\n"
+        "  --hip-moe-device N     HIP device index for --hip-moe (default -1 = auto first unused HIP GPU)\n"
+        "  --hip-moe-gib F        VRAM budget in GiB for --hip-moe (default 0 = auto free - 0.8 GiB)\n"
+        "  --hip-moe-selftest     Initialize HIP MoE sidecar bridge, print device/spill info, and exit\n"
         "  --nvme-moe <dir>       Enable Tier-4 NVMe-to-VRAM HipFile P2P cold-expert streaming (OS-guarded)\n"
         "  --nvme-moe-ddr5-gib F  Tier-3 DDR5 cold-expert budget in GiB (<0 auto MemAvail-8GiB, 0=all T4)\n"
         "  --nvme-moe-rebuild     Force repack of cached Tier-4 .gxnvme stores in --nvme-moe dir\n"
@@ -9802,7 +9810,7 @@ static int gx_kv_guard_selftest(const std::string& allow_dir) {
         }
     }
 
-    // 4. Live separate scratch disk check (via --kv-guard-selftest-allow <dir> or /mnt/nvme_scratch if present).
+    // 4. Live separate scratch disk check (default /mnt/nvme_scratch if present).
     std::string live_ok = allow_dir;
     if (live_ok.empty() && ::access("/mnt/nvme_scratch", R_OK) == 0) live_ok = "/mnt/nvme_scratch";
     if (!live_ok.empty()) {
@@ -10272,14 +10280,14 @@ static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
             return false;
         }
         if (arch.rfind("gfx1103", 0) == 0 || arch.rfind("gfx115", 0) == 0 || prop.integrated != 0) {
-            std::printf("!! [preflight] HIP device %d is an integrated APU (%s: %s), which is out of scope for v0.2.0.\n"
+            std::printf("!! [preflight] HIP device %d is an integrated APU (%s: %s), which is out of scope for v0.2.1.\n"
                         "   Supported GPUs: discrete RDNA3 gfx1100 (RX 7900), gfx1101 (RX 7800/7700), gfx1102 (RX 7600).\n",
                         dev, arch.c_str(), prop.name);
             return false;
         }
         if (arch != "gfx1100" && arch != "gfx1101" && arch != "gfx1102") {
             std::printf("!! [preflight] HIP device %d has unsupported ISA '%s' (%s).\n"
-                        "   Supported GPUs (v0.2.0): discrete RDNA3 gfx1100, gfx1101, gfx1102 only.\n"
+                        "   Supported GPUs (v0.2.1): discrete RDNA3 gfx1100, gfx1101, gfx1102 only.\n"
                         "   Remediation: set HIP_VISIBLE_DEVICES or --device to select supported RDNA3 dGPU(s).\n",
                         dev, arch.c_str(), prop.name);
             return false;
@@ -10324,7 +10332,7 @@ static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
                         "   Remediation:\n"
                         "     1. Enable 'Above 4G Decoding' and 'Resizable BAR (ReBAR)' in motherboard BIOS.\n"
                         "     2. Boot Linux with 'iommu=pt' (and disable PCIe ACS isolation if on HEDT/server).\n"
-                        "     3. Ensure both GPUs sit on PCIe slots with direct P2P routing (non-P2P multi-GPU is out of scope for v0.2.0; use gfx11-35b-tp1 for single-GPU).\n",
+                        "     3. Ensure both GPUs sit on PCIe slots with direct P2P routing (non-P2P TP=2 all-reduce is out of scope for v0.2.1; use gfx11-35b-tp1 with optional --hip-moe for a non-P2P secondary AMD GPU).\n",
                         d0, d1, d0, d1, can01, hipGetErrorString(e01),
                         d1, d0, can10, hipGetErrorString(e10));
             return false;
@@ -10433,10 +10441,14 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (!std::strcmp(argv[i], "--cpu-moe-selftest")) { g_cpu_moe_selftest = true; continue; }
-            if (!std::strcmp(argv[i], "--cuda-moe")) { g_cuda_moe = true; g_cpu_moe_cold = true; continue; }
+            if (!std::strcmp(argv[i], "--cuda-moe")) { g_cuda_moe = true; g_cuda_moe_cli = true; g_cpu_moe_cold = true; continue; }
             if (!std::strcmp(argv[i], "--cuda-moe-device") && i + 1 < argc) { g_cuda_moe_device = std::atoi(argv[++i]); continue; }
             if (!std::strcmp(argv[i], "--cuda-moe-gib") && i + 1 < argc) { g_cuda_moe_gib = (float)std::atof(argv[++i]); continue; }
             if (!std::strcmp(argv[i], "--cuda-moe-selftest")) { g_cuda_moe_selftest = true; continue; }
+            if (!std::strcmp(argv[i], "--hip-moe")) { g_hip_moe = true; g_cuda_moe = true; g_cpu_moe_cold = true; continue; }
+            if (!std::strcmp(argv[i], "--hip-moe-device") && i + 1 < argc) { g_hip_moe_device = std::atoi(argv[++i]); continue; }
+            if (!std::strcmp(argv[i], "--hip-moe-gib") && i + 1 < argc) { g_cuda_moe_gib = (float)std::atof(argv[++i]); continue; }
+            if (!std::strcmp(argv[i], "--hip-moe-selftest")) { g_hip_moe_selftest = true; continue; }
             if (!std::strcmp(argv[i], "--nvme-moe") && i + 1 < argc) { g_nvme_moe_dir = argv[++i]; g_cpu_moe_cold = true; continue; }
             if (!std::strcmp(argv[i], "--nvme-moe-ddr5-gib") && i + 1 < argc) { g_nvme_moe_ddr5_gib = (float)std::atof(argv[++i]); continue; }
             if (!std::strcmp(argv[i], "--nvme-moe-rebuild")) { g_nvme_moe_rebuild = true; continue; }
@@ -10520,17 +10532,35 @@ int main(int argc, char** argv) {
         return crc;
     }
 #if !defined(__HIP_DEVICE_COMPILE__)
+    if (g_cuda_moe_cli && g_hip_moe) {
+        std::fprintf(stderr, "ERROR: --cuda-moe and --hip-moe are mutually exclusive\n");
+        return 2;
+    }
     if (g_cuda_moe_selftest) {
         GxCuModelDesc desc{gx::ActiveSpec::kLayers, gx::ActiveSpec::kEmbd, gx::ActiveSpec::kFfn, gx::ActiveSpec::kTopK, gx::cpumoe::kMaxT};
         uint64_t budget = (g_cuda_moe_gib > 0.0f) ? (uint64_t)(g_cuda_moe_gib * 1073741824.0) : 0ull;
         std::string err;
-        if (!g_cu_moe_bridge.load_and_init(g_cuda_moe_device, budget, desc, err)) {
+        if (!g_cu_moe_bridge.load_and_init(g_cuda_moe_device, budget, desc, err, false)) {
             std::fprintf(stderr, "CUDA_MOE_SELFTEST: FAIL (%s)\n", err.c_str());
             return 2;
         }
         g_cu_moe_bridge.print_stats("selftest", 0);
         g_cu_moe_bridge.shutdown();
         std::printf("CUDA_MOE_SELFTEST: PASS\n");
+        return 0;
+    }
+    if (g_hip_moe_selftest) {
+        GxCuModelDesc desc{gx::ActiveSpec::kLayers, gx::ActiveSpec::kEmbd, gx::ActiveSpec::kFfn, gx::ActiveSpec::kTopK, gx::cpumoe::kMaxT};
+        uint64_t budget = (g_cuda_moe_gib > 0.0f) ? (uint64_t)(g_cuda_moe_gib * 1073741824.0) : 0ull;
+        const int dev = (g_hip_moe_device >= 0) ? g_hip_moe_device : 0;
+        std::string err;
+        if (!g_cu_moe_bridge.load_and_init(dev, budget, desc, err, true)) {
+            std::fprintf(stderr, "HIP_MOE_SELFTEST: FAIL (%s)\n", err.c_str());
+            return 2;
+        }
+        g_cu_moe_bridge.print_stats("selftest", 0);
+        g_cu_moe_bridge.shutdown();
+        std::printf("HIP_MOE_SELFTEST: PASS\n");
         return 0;
     }
 #endif
@@ -10844,7 +10874,7 @@ int main(int argc, char** argv) {
         }
         if (oracle_arg.empty() && std::getenv("GX_ORACLE_DIR") == nullptr) g_no_oracle = true;
     } else if (pack_explicit) {
-        std::printf("error: --pack is a legacy shortcut with no public default paths; pass --model <path-to-gguf> instead\n");
+        std::printf("error: --pack is a legacy shortcut disabled in public builds; pass --model <path-to-gguf> instead\n");
         return 2;
     } else if (env_s1 && *env_s1) {
         paths.push_back(env_s1);
@@ -10926,6 +10956,44 @@ int main(int argc, char** argv) {
 
     // Wave 7D (§52): Fail-fast GPU ISA + TP=2 P2P + hipHostMalloc preflight BEFORE shard open/upload.
     if (!gx_startup_preflight(E, req_dev0, req_dev1)) return 2;
+#if !defined(__HIP_DEVICE_COMPILE__)
+    if (g_hip_moe) {
+        int ndev = 0;
+        const hipError_t ec = hipGetDeviceCount(&ndev);
+        if (ec != hipSuccess || ndev <= 0) {
+            std::fprintf(stderr, "ERROR: --hip-moe failed to enumerate HIP devices (%s)\n", hipGetErrorString(ec));
+            return 2;
+        }
+        auto is_primary = [&](int d) -> bool {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (E.c[r].dev == d) return true;
+            }
+            return false;
+        };
+        int resolved = g_hip_moe_device;
+        if (resolved < 0) {
+            for (int d = 0; d < ndev; ++d) {
+                if (!is_primary(d)) { resolved = d; break; }
+            }
+            if (resolved < 0) {
+                std::fprintf(stderr, "ERROR: --hip-moe requires an additional HIP GPU not used by primary rank(s) "
+                                     "(found %d HIP device(s), kTP=%d)\n", ndev, gx::ActiveSpec::kTP);
+                return 2;
+            }
+        } else {
+            if (resolved >= ndev) {
+                std::fprintf(stderr, "ERROR: --hip-moe-device %d out of range (0..%d)\n", resolved, ndev - 1);
+                return 2;
+            }
+            if (is_primary(resolved)) {
+                std::fprintf(stderr, "ERROR: --hip-moe-device %d collides with active primary HIP rank\n", resolved);
+                return 2;
+            }
+        }
+        g_cuda_moe_device = resolved;
+        std::printf("  [hip-moe] selected sidecar HIP dev %d (non-P2P static Tier-2 expert pool)\n", resolved);
+    }
+#endif
 
     std::string err;
     if (paths.size() > 8) { std::printf("too many shards (%d, max 8)\n", (int)paths.size()); return 2; }
@@ -11182,11 +11250,14 @@ int main(int argc, char** argv) {
         int nhost_any = 0;
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) nhost_any += g_pool[r].nhost_total;
         if (g_cuda_moe && nhost_any > 0) {
+            const char* tier2_flag = g_hip_moe ? "--hip-moe" : "--cuda-moe";
+            const char* tier2_tag  = g_hip_moe ? "hip-moe" : "cuda-moe";
+            const char* tier2_kind = g_hip_moe ? "HIP" : "CUDA";
             GxCuModelDesc desc{nlayers, gx::ActiveSpec::kEmbd, gx::ActiveSpec::kFfn, gx::ActiveSpec::kTopK, gx::cpumoe::kMaxT};
             uint64_t budget = (g_cuda_moe_gib > 0.0f) ? (uint64_t)(g_cuda_moe_gib * 1073741824.0) : 0ull;
             std::string err;
-            if (!g_cu_moe_bridge.load_and_init(g_cuda_moe_device, budget, desc, err)) {
-                std::fprintf(stderr, "ERROR: --cuda-moe init failed: %s\n", err.c_str());
+            if (!g_cu_moe_bridge.load_and_init(g_cuda_moe_device, budget, desc, err, g_hip_moe)) {
+                std::fprintf(stderr, "ERROR: %s init failed: %s\n", tier2_flag, err.c_str());
                 return 2;
             }
             g_cu_moe_bridge.cpu_fallback_ptr = &g_cpu_moe_pool.cpu_fallbacks;
@@ -11360,7 +11431,7 @@ int main(int argc, char** argv) {
                     // abort smaller-stride layers (2.93 MiB) that still fit in remaining VRAM.
                     layer_oom[L] = true;
                 } else {
-                    std::fprintf(stderr, "WARN: --cuda-moe alloc_expert_slot rc=%d at L%d r%d hs%d\n", rc, L, r, hs);
+                    std::fprintf(stderr, "WARN: %s alloc_expert_slot rc=%d at L%d r%d hs%d\n", tier2_flag, rc, L, r, hs);
                     io_err = true;
                 }
                 return false;
@@ -11450,13 +11521,14 @@ int main(int argc, char** argv) {
             }
 
             if (g_cu_moe_bridge.finalize_uploads() != 0) {
-                std::fprintf(stderr, "ERROR: --cuda-moe finalize_uploads failed\n");
+                std::fprintf(stderr, "ERROR: %s finalize_uploads failed\n", tier2_flag);
                 return 2;
             }
             g_cpu_moe_pool.cu_bridge = &g_cu_moe_bridge;
-            std::printf("  [cuda-moe] populated %d/%d cold experts (%.1f%%) into Tier-2 CUDA VRAM "
+            std::printf("  [%s] populated %d/%d cold experts (%.1f%%) into Tier-2 %s VRAM "
                         "(mode=%s, ovf_skip=%d, ovf_aware=%d)\n",
-                        uploaded, nhost_any, nhost_any ? (100.0 * uploaded / nhost_any) : 0.0,
+                        tier2_tag, uploaded, nhost_any, nhost_any ? (100.0 * uploaded / nhost_any) : 0.0,
+                        tier2_kind,
                         have_cal ? "cal-makespan" : "rr-fallback",
                         ovf_shadow_cnt, cuda_moe_ovf_aware() ? 1 : 0);
             g_cu_moe_bridge.print_stats("init", 0);

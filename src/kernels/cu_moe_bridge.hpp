@@ -1,7 +1,8 @@
-// src/kernels/cu_moe_bridge.hpp — Runtime dlopen() bridge to build/libgx_cuda_moe.so.
+// src/kernels/cu_moe_bridge.hpp — Runtime dlopen() bridge to Tier-2 static GPU expert sidecars
+// (build/libgx_cuda_moe.so for --cuda-moe or build/libgx_hip_moe.so for --hip-moe).
 //
-// Zero HIP/CUDA header collision, zero libcudart/libcuda link dependency (ldd_bad == 0),
-// and zero runtime overhead when --cuda-moe is OFF.
+// Zero HIP/CUDA header collision, zero libcudart/libcuda/sidecar link dependency (ldd_bad == 0),
+// and zero runtime overhead when --cuda-moe / --hip-moe is OFF.
 #pragma once
 
 #include <atomic>
@@ -24,6 +25,7 @@ namespace cumoe {
 struct CuMoeBridge {
     void* lib = nullptr;
     bool  ready = false;
+    bool  is_hip = false;
     mutable bool stats_printed = false;
     const std::atomic<uint64_t>* cpu_fallback_ptr = nullptr;
 
@@ -41,41 +43,53 @@ struct CuMoeBridge {
 
     bool enabled() const { return ready; }
 
-    bool load_and_init(int device_id, uint64_t max_vram_bytes, const GxCuModelDesc& desc, std::string& err_out) {
+    bool load_and_init(int device_id, uint64_t max_vram_bytes, const GxCuModelDesc& desc,
+                       std::string& err_out, bool use_hip = false) {
 #if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
         if (ready) return true;
-        const char* candidates[4] = {
-            std::getenv("GX_CUDA_MOE_LIB"),
-            "./build/libgx_cuda_moe.so",
-            "libgx_cuda_moe.so",
-            nullptr
-        };
-        std::string exe_rel;
-        {
-            char buf[512];
-            ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-            if (n > 0) {
-                buf[n] = '\0';
-                std::string p(buf);
-                size_t sl = p.find_last_of('/');
-                if (sl != std::string::npos) {
-                    exe_rel = p.substr(0, sl + 1) + "libgx_cuda_moe.so";
-                    candidates[3] = exe_rel.c_str();
+        if (lib && is_hip != use_hip) {
+            if (!is_hip) { dlclose(lib); }
+            lib = nullptr;
+        }
+        is_hip = use_hip;
+        const char* env_var = use_hip ? "GX_HIP_MOE_LIB" : "GX_CUDA_MOE_LIB";
+        const char* so_rel  = use_hip ? "./build/libgx_hip_moe.so" : "./build/libgx_cuda_moe.so";
+        const char* so_name = use_hip ? "libgx_hip_moe.so" : "libgx_cuda_moe.so";
+        const char* build_sh = use_hip ? "./tools/build_hip_moe.sh" : "./tools/build_cuda_moe.sh";
+        if (!lib) {
+            const char* candidates[4] = {
+                std::getenv(env_var),
+                so_rel,
+                so_name,
+                nullptr
+            };
+            std::string exe_rel;
+            {
+                char buf[512];
+                ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    std::string p(buf);
+                    size_t sl = p.find_last_of('/');
+                    if (sl != std::string::npos) {
+                        exe_rel = p.substr(0, sl + 1) + so_name;
+                        candidates[3] = exe_rel.c_str();
+                    }
                 }
             }
-        }
-        for (const char* path : candidates) {
-            if (!path || !path[0]) continue;
-            lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-            if (lib) break;
-        }
-        if (!lib) {
-            err_out = "Could not dlopen libgx_cuda_moe.so (run ./tools/build_cuda_moe.sh first or set GX_CUDA_MOE_LIB)";
-            return false;
+            for (const char* path : candidates) {
+                if (!path || !path[0]) continue;
+                lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+                if (lib) break;
+            }
+            if (!lib) {
+                err_out = std::string("Could not dlopen ") + so_name + " (run " + build_sh + " first or set " + env_var + ")";
+                return false;
+            }
         }
         auto sym = [&](auto& fn, const char* name) -> bool {
             void* p = dlsym(lib, name);
-            if (!p) { err_out = std::string("Missing symbol ") + name + " in libgx_cuda_moe.so"; return false; }
+            if (!p) { err_out = std::string("Missing symbol ") + name + " in " + so_name; return false; }
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(p);
             return true;
         };
@@ -122,7 +136,9 @@ struct CuMoeBridge {
         if (ready && fn_shutdown) fn_shutdown();
         ready = false;
         stats_printed = false;
-        if (lib) { dlclose(lib); lib = nullptr; }
+        // Keep HIP DSO loaded until process exit so ROCm's global fat-binary teardown stays
+        // race-free when primary HIP contexts are still active; dlclose CUDA DSO as before.
+        if (lib && !is_hip) { dlclose(lib); lib = nullptr; }
 #endif
     }
 
@@ -159,16 +175,29 @@ struct CuMoeBridge {
         GxCuStats st{};
         fn_query_stats(&st);
         const double avg_us = st.dispatch_calls ? (double)st.total_wait_ns / (1000.0 * (double)st.dispatch_calls) : 0.0;
-        std::printf("  [cuda-moe] %-12s %s (sm_%d%d) resident=%llu experts (%.2f/%.2f GiB) "
-                    "calls=%llu hits=%llu cpu_fallback=%llu avg_us=%.1f spills=%d\n",
-                    tag, st.device_name, st.sm_major, st.sm_minor,
-                    (unsigned long long)st.resident_experts,
-                    (double)st.vram_used_bytes / 1073741824.0,
-                    (double)st.vram_budget_bytes / 1073741824.0,
-                    (unsigned long long)st.dispatch_calls,
-                    (unsigned long long)st.dispatched_experts,
-                    (unsigned long long)cpu_fallback_exps,
-                    avg_us, st.total_spill_bytes);
+        if (is_hip) {
+            std::printf("  [hip-moe] %-12s %s (gcn_%d.%d) resident=%llu experts (%.2f/%.2f GiB) "
+                        "calls=%llu hits=%llu cpu_fallback=%llu avg_us=%.1f spills=%d\n",
+                        tag, st.device_name, st.sm_major, st.sm_minor,
+                        (unsigned long long)st.resident_experts,
+                        (double)st.vram_used_bytes / 1073741824.0,
+                        (double)st.vram_budget_bytes / 1073741824.0,
+                        (unsigned long long)st.dispatch_calls,
+                        (unsigned long long)st.dispatched_experts,
+                        (unsigned long long)cpu_fallback_exps,
+                        avg_us, st.total_spill_bytes);
+        } else {
+            std::printf("  [cuda-moe] %-12s %s (sm_%d%d) resident=%llu experts (%.2f/%.2f GiB) "
+                        "calls=%llu hits=%llu cpu_fallback=%llu avg_us=%.1f spills=%d\n",
+                        tag, st.device_name, st.sm_major, st.sm_minor,
+                        (unsigned long long)st.resident_experts,
+                        (double)st.vram_used_bytes / 1073741824.0,
+                        (double)st.vram_budget_bytes / 1073741824.0,
+                        (unsigned long long)st.dispatch_calls,
+                        (unsigned long long)st.dispatched_experts,
+                        (unsigned long long)cpu_fallback_exps,
+                        avg_us, st.total_spill_bytes);
+        }
         if (st.dispatch_calls > 0) stats_printed = true;
     }
 

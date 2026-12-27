@@ -2,6 +2,14 @@
 
 All notable changes to `gfx11-engine` are documented here.
 
+## `v0.2.1` — 2026-12-27
+
+### Added
+- **Non-P2P AMD HIP static expert sidecar (`--hip-moe`, `build/libgx_hip_moe.so`, `src/hip_sidecar/hip_moe_pool.hip`, `tools/build_hip_moe.sh`):** Pure-HIP, zero-P2P, multi-arch (`gfx1100,gfx1101,gfx1102`) secondary AMD GPU static expert tier using the same `dlopen`-loaded C ABI as `--cuda-moe` (zero mandatory link dependency, `0 B` GPU-pinned cold-expert RAM, 33/33 kernels `0` spills, 45/45 standalone parity `cos = 1.000000000` / `bit_diffs = 0`).
+  - Enables non-P2P multi-GPU AMD setups (PCIe x16 + chipset x4 boards, heterogeneous AMD sidecars, or 3-GPU AMD rigs) to offload cold routed MoE experts onto a secondary AMD GPU via `--hip-moe` (`--hip-moe-device <N>`, `--hip-moe-gib <F>`, `--hip-moe-selftest`).
+  - Certified live on `Qwen4-35B-A3B Q8_0` `TP=1` (primary XTX GPU 0 + sidecar XTX GPU 1, `3,880/3,880` cold experts / `12.08 GiB` `100%` on sidecar): `T=1` `63.4 → 84.2 tok/s` (**`+32.8%`**), `--dflash2 --spec 15` `88.7 → 138.9 tok/s` (**`1.57×` / `+56.6%`**, `DIFF=0`, `cpu_fallback=0`).
+  - All `v0.2.0` primary benchmarks carry forward unchanged (`SPILL_SUM == 82`, `0` new spills, `commit_gate.sh` 8/8 PASS, zero CUDA regression).
+
 ## `v0.2.0` — 2026-12-26
 
 ### Added

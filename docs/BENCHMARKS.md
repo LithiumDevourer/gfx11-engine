@@ -111,6 +111,13 @@ Focused on `QFN UD-Q4_K_XL` and `QFN UD-Q6_K_XL` where sidecar VRAM directly abs
 | `QFN` `UD-Q6_K_XL` (`2,565` exps / `10.65 GiB`) | 4K Thinking ON (`prose/code/json`) | 40.5 / 37.0 / 39.2 | **37.4 / 42.8 / 47.6** (med **42.8**, `+9.2%`) | 5.10 → 4.92 GiB (`VmHWM 6.75`) | **0/512** (`35.8` s0) |
 | `QFN` `UD-Q6_K_XL` (`2,565` exps / `10.65 GiB`) | 4K Thinking OFF (`prose/code/json`) | 41.9 / 39.7 / 48.2 | **46.7 / 46.4 / 65.6** (**`+36%`** JSON) | 5.10 → 4.92 GiB | PASS |
 
+### Non-P2P AMD HIP static expert sidecar (`--hip-moe`, `v0.2.1`)
+
+`test_cu_moe_standalone ./build/libgx_hip_moe.so 1`: **45/45 PASS** (`36/36` FP64 `cos = 1.000000000` + `9/9` `0-ULP T1==BT` `bit_diffs = 0`, 33/33 kernels `0` spills, `336.9 GB/s` kernel BW, `10.50 GiB` upload in `1.04 s` = `10.82 GB/s`). Live same-process 2-GPU certification on `Qwen4-35B-A3B Q8_0` `TP=1` (primary XTX GPU 0 + auto-selected sidecar XTX GPU 1, `3,880/3,880` cold experts = `12.08 GiB` `100%` on sidecar, `code_4k_think.ids`, 64 tok):
+- `T=1`: `63.4 tok/s` (CPU AVX-512) → **`84.2 tok/s`** (**`+32.8%`**, `cpu_fallback=0`, `92.2 us/call`).
+- `--dflash2 --spec 15`: `88.7 tok/s` → **`138.9 tok/s`** (**`1.57×` / `+56.6%`**, **`DIFF=0`**, `533,441` sidecar hits, `cpu_fallback=0`, `0` new `gcvm`).
+*(Note: x4/chipset AMD sidecar throughput is not separately benchmarked on this rig because both RX 7900 XTX cards sit in x8/x8 P2P slots.)*
+
 ## Suite J — AVX2 CPU-MoE fallback & portability
 
 - `--cpu-moe-selftest` bit-parity (`AVX-512` / `GX_CPU_MOE_FORCE_AVX2=1` / scalar): **PASS (`0` failing cases, `t1_bdiff == 0`)** across all 13 GGML quant formats.

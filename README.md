@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Run Qwen4-35B-A3B and Qwen3.8-Flash-Next (125B) on AMD RDNA3 GPUs with stock GGUFs.</strong><br>
-  Up to 950K context · Continuous batching · Optional CUDA sidecar · Tier-4 NVMe P2P MoE · Linux · ROCm/HIP · <code>gfx1100</code> / <code>gfx1101</code> / <code>gfx1102</code> · <code>v0.2.0</code>
+  Up to 950K context · Continuous batching · Optional HIP &amp; CUDA sidecars · Tier-4 NVMe P2P MoE · Linux · ROCm/HIP · <code>gfx1100</code> / <code>gfx1101</code> / <code>gfx1102</code> · <code>v0.2.1</code>
 </p>
 
 <p align="center">
@@ -67,6 +67,8 @@ Measured on dual RX 7900 XTX (`gfx1100`, 24 GB each), Ryzen 7 7800X3D, and 64 GB
   - `Qwen4-35B-A3B` `UD-Q4_K_XL` `TP=2`: `B=1` `122.6` → `B=2` **225.3** → `B=4` **339.9** → `B=8` **461.1 tok/s** aggregate (**3.76×**, `57.6 tok/s/slot`)
   - `Qwen4-35B-A3B` `UD-Q4_K_XL` `TP=1`: `B=1` `71.4` → `B=8` **165.0 tok/s** aggregate (**2.31×**)
   - `Qwen3.8-Flash-Next` `IQ3_S` `TP=2`: `B=1` `53.8` → `B=8` **155.6 tok/s** aggregate (**2.89×**)
+- **Optional non-P2P AMD HIP static expert sidecar (`--hip-moe`, `build/libgx_hip_moe.so`, `0` spills, 45/45 parity, `DIFF=0`):**
+  - Lets non-P2P multi-GPU AMD rigs (PCIe x16 + chipset x4 or 3-GPU AMD setups) offload cold routed experts onto a secondary AMD GPU without PCIe P2P. Certified live on `35B Q8_0` `TP=1` + sidecar (`12.08 GiB`, `100%` cold experts): `T=1` `63.4 → 84.2 tok/s` (**`+32.8%`**), `--dflash2 --spec 15` `88.7 → 138.9 tok/s` (**`1.57×` / `+56.6%`**).
 - **Optional CUDA static expert sidecar (`--cuda-moe`, 2× RX 7900 XTX + RTX 4070 Ti `10.66 GiB`, `spills=0`, `DIFF=0`):**
   - `QFN UD-Q4_K_XL`: `4K` Think ON **124.8 / 124.2 / 131.9 tok/s** (`prose/code/json`) · Think OFF **107.8 / 146.3 / 168.2 tok/s** · `128K` Think ON **80.9 / 78.4 tok/s** (**+56% / +43%** vs. pure XTX) · `B=1→8` serve **36.0 → 118.5 tok/s** (**3.29×**) · `rocprofv3` exposed CPU cold-MoE wait cut **-42.1%** (`37.13 → 21.51 ms/win`, `+24.3%` unprofiled)
   - `QFN UD-Q6_K_XL`: `4K` Think ON **37.4 / 42.8 / 47.6 tok/s** · Think OFF **46.7 / 46.4 / 65.6 tok/s** (`+36%` JSON), 1-tok RAM drop `4.92 GiB` (`VmHWM 6.75 GiB`)
@@ -125,13 +127,13 @@ Measured on dual RX 7900 XTX (`gfx1100`, 24 GB each), Ryzen 7 7800X3D, and 64 GB
 |---|---|
 | OS & ROCm | Linux (tested on Ubuntu 26.04 + ROCm 10.2 / `HIP 7.17`). Other distros build via `ROCM_PATH`. |
 | Primary GPU(s) | Discrete AMD RDNA3: `gfx1100`, `gfx1101`, or `gfx1102`. |
-| Dual-GPU (`TP=2`) | Working PCIe P2P: `Above 4G Decoding`, `Resizable BAR`, `iommu=pt`, CPU-attached PCIe slots. |
-| Optional CUDA sidecar | Any NVIDIA GPU with CUDA toolkit (`libgx_cuda_moe.so`, loaded via `dlopen` only when `--cuda-moe` is passed). |
+| Dual-GPU (`TP=2`) | Working PCIe P2P: `Above 4G Decoding`, `Resizable BAR`, `iommu=pt`, CPU-attached PCIe slots. (For non-P2P AMD multi-GPU, use `TP=1` + `--hip-moe` static sidecar.) |
+| Optional static sidecar | Secondary AMD GPU via `--hip-moe` (`libgx_hip_moe.so`, no P2P required) **or** NVIDIA GPU via `--cuda-moe` (`libgx_cuda_moe.so`), both `dlopen`-loaded only when requested. |
 | AM5 iGPU | Disable the `gfx1036` iGPU in BIOS, or hide it with `HIP_VISIBLE_DEVICES` / `--device`. |
 | CPU | Runtime CPUID dispatch: **AVX-512** (Zen 4/5) → **AVX2+FMA+F16C** → portable scalar. |
 | NVMe KV / P2P tier (optional) | Dedicated non-OS `ext4`/`xfs` directory with `O_DIRECT` (off by default). `HipFile` strict P2P optionally uses an AIS-capable `amdgpu-dkms` driver (e.g., `amdgpu/7.2.3` in `dkms status`, `ais-check -v` 4/4 `True`) + `nvme_core.multipath=N`, with automatic `io_uring` fallback. |
 
-**Not supported in `v0.2.0`:** WSL2, RDNA3 APUs (`gfx1103`, `gfx115x`), RDNA2, RDNA4, standalone CUDA (NVIDIA GPUs are sidecar static-expert tier only), and non-P2P AMD multi-GPU. Full BIOS/GRUB checklist in [docs/SETUP.md](docs/SETUP.md).
+**Not supported in `v0.2.1`:** WSL2, RDNA3 APUs (`gfx1103`, `gfx115x`), RDNA2/RDNA4 as *primary* GPUs, standalone CUDA (NVIDIA GPUs are sidecar static-expert tier only), and non-P2P `TP=2` all-reduce (use `--hip-moe` static sidecar instead). Full BIOS/GRUB checklist in [docs/SETUP.md](docs/SETUP.md).
 
 ## Quick start
 
@@ -153,7 +155,7 @@ GX_BUILD_TARGET=all ./tools/build_tp2_fast.sh             # build all three seri
 GPU_ARCH=gfx1100,gfx1101,gfx1102 ./tools/build_tp2_fast.sh
 ```
 
-See [docs/SETUP.md](docs/SETUP.md#optional-cuda-sidecar-build) for building the optional `build/libgx_cuda_moe.so` sidecar library.
+See [docs/SETUP.md](docs/SETUP.md#optional-sidecar-builds-hip--cuda) for building the optional `build/libgx_hip_moe.so` (`--hip-moe`) or `build/libgx_cuda_moe.so` (`--cuda-moe`) sidecar libraries.
 
 </details>
 
@@ -192,7 +194,7 @@ See [docs/SETUP.md](docs/SETUP.md#optional-cuda-sidecar-build) for building the 
   --cpu-moe-cold --qsa-indexer 1 --max-context 983040 \
   --kv-dram-only --serve 127.0.0.1:8090
 
-# Add --cuda-moe (with build/libgx_cuda_moe.so built) to offload cold experts to an NVIDIA sidecar GPU
+# Add --hip-moe (with build/libgx_hip_moe.so) for a non-P2P secondary AMD GPU, or --cuda-moe (libgx_cuda_moe.so) for an NVIDIA sidecar
 # Add --nvme-moe /mnt/nvme_scratch/gfx11-t4 for live Tier-4 NVMe-to-VRAM P2P MoE spilling on oversized models
 ```
 

@@ -170,6 +170,7 @@ static void run_bw_suite(const CuSym& cu, const char* label, int gu_t, int dn_t,
 int main(int argc, char** argv) {
     setenv("GX_CUDA_MOE_PROFILE", "1", 1);
     const char* so_path = (argc > 1) ? argv[1] : "./build/libgx_cuda_moe.so";
+    const int dev_id = (argc > 2) ? std::atoi(argv[2]) : 0;
     void* lib = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
         std::fprintf(stderr, "FAIL: dlopen(%s): %s\n", so_path, dlerror());
@@ -194,8 +195,8 @@ int main(int argc, char** argv) {
     const int embd = 2560;
     const int moe_inter = 640;
     GxCuModelDesc desc{48, embd, moe_inter, 10, 16};
-    if (cu.init(0, 2ull * 1024ull * 1024ull * 1024ull, &desc) != 0) {
-        std::fprintf(stderr, "FAIL: gx_cu_init: %s\n", cu.last_error());
+    if (cu.init(dev_id, 2ull * 1024ull * 1024ull * 1024ull, &desc) != 0) {
+        std::fprintf(stderr, "FAIL: gx_cu_init(dev=%d): %s\n", dev_id, cu.last_error());
         return 1;
     }
 
@@ -397,8 +398,8 @@ int main(int argc, char** argv) {
     // 3. Full 10.5 GiB Static Pool Upload Test
     std::printf("\n=== Full 10.5 GiB Static Pool Upload Test ===\n");
     const uint64_t target_bytes = (uint64_t)(10.5 * 1024.0 * 1024.0 * 1024.0);
-    if (cu.init(0, target_bytes, &desc) != 0) {
-        std::fprintf(stderr, "FAIL: 10.5 GiB gx_cu_init: %s\n", cu.last_error());
+    if (cu.init(dev_id, target_bytes, &desc) != 0) {
+        std::fprintf(stderr, "FAIL: 10.5 GiB gx_cu_init(dev=%d): %s\n", dev_id, cu.last_error());
         return 1;
     }
     const int rbg_iq3 = (embd / 256) * 110;

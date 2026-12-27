@@ -7,7 +7,7 @@
 - Linux. Tested on Ubuntu 26.04 with ROCm 10.2 (`core-10.2`, HIP `7.17.26434`).
 - ROCm with HIP. Other distributions build through `ROCM_PATH` (default `/opt/rocm`); the build scripts auto-detect `clang++` under `$ROCM_PATH/lib/llvm/bin` or `$ROCM_PATH/llvm/bin`.
 - One or two RDNA3 discrete GPUs: `gfx1100`, `gfx1101`, or `gfx1102`.
-- Optional CUDA static expert sidecar: any NVIDIA GPU with CUDA toolkit installed (`build/libgx_cuda_moe.so`, loaded via `dlopen()` only when `--cuda-moe` is passed; zero mandatory CUDA link dependency).
+- Optional static expert sidecar: secondary AMD GPU (`build/libgx_hip_moe.so`, `--hip-moe`, no PCIe P2P required) **or** NVIDIA GPU (`build/libgx_cuda_moe.so`, `--cuda-moe`), both loaded via `dlopen()` only when requested (zero mandatory link dependency).
 - Host RAM for the `QFN` 125B models: 64 GB DDR5. `v0.2.0` uses zero-copy read-only `mmap` for static cold experts (`--cpu-moe-mmap`, default ON): `QFN IQ3_S` uses `4.09 GiB` net host RAM drop (`5.87 GiB` 1-tok `VmHWM`), and `QFN UD-Q4_K_XL` (`77 GiB` backbone + `27 GiB` NVMe-streamed PLE shard, `103.7 GiB` across 4 shards) uses `4.46 GiB` net drop (`6.75 GiB` 1-tok `VmHWM`), fitting comfortably inside 64 GB.
 - CPU: runtime CPUID dispatch selects **AVX-512** (Zen 4/5) → **AVX2+FMA+F16C** → portable scalar for CPU-offloaded experts (`-march=x86-64-v3` base build).
 
@@ -29,12 +29,12 @@ Measured `v0.2.0` `MAXRSS` and peak per-card VRAM (pure dual RX 7900 XTX; see [B
 
 For the NVMe KV / session tiers (`--kv-auto <dir>`, `--kv-cache-dir <dir>`), use a dedicated `ext4` or `xfs` directory on a non-OS NVMe drive with at least 4 GiB free and working `O_DIRECT`. Both tiers are opt-in and off by default. `v0.2.0` adds configurable lazy auto-pruning (`--kv-disk-budget-gib`, default `128`; `--kv-ttl-days`, default `30`). For strict `HipFile` NVMe-to-GPU P2P DMA (optional; automatic `io_uring` fallback otherwise), install an AIS-capable `amdgpu-dkms` driver (e.g., `amdgpu/7.2.3` in `dkms status`, KFD AIS capability `0x40`, verified via `ais-check -v`) and set `options nvme_core multipath=N`.
 
-### Not supported in `v0.2.0`
+### Not supported in `v0.2.1`
 
 - WSL2.
 - RDNA3 APUs (`gfx1103`, `gfx115x`).
-- RDNA2 (`gfx103x`) and RDNA4 (`gfx120x`).
-- Non-P2P AMD multi-GPU fallback. `TP=2` requires working PCIe P2P `hipDeviceCanAccessPeer` + `hipDeviceEnablePeerAccess` between the two AMD cards; use the `TP=1` binary otherwise.
+- RDNA2 (`gfx103x`) and RDNA4 (`gfx120x`) as primary GPUs.
+- Non-P2P `TP=2` all-reduce. `TP=2` requires working PCIe P2P `hipDeviceCanAccessPeer` + `hipDeviceEnablePeerAccess`; for non-P2P multi-GPU AMD rigs, use `gfx11-35b-tp1` + `--hip-moe` static expert sidecar instead.
 - `--kv nvfp4` on QFN. QFN stays on `--kv int8` (or `fp16`); the engine rejects `--kv nvfp4` on QFN at startup.
 - Standalone CUDA / NVIDIA-only execution (NVIDIA GPUs are supported only as an optional `--cuda-moe` static expert sidecar alongside primary RDNA3 GPU(s)).
 
@@ -111,12 +111,13 @@ R="${ROCM_PATH:-/opt/rocm}"
 
 Use `-march=x86-64-v3`, **not** `-mavx512f ...`: the AVX-512 and AVX2 cold-MoE functions carry their own `target(...)` attributes, and compiling the whole binary with AVX-512 would emit instructions that fault (`SIGILL`) on non-AVX-512 CPUs. Replace `gfx1100` with `gfx1101` or `gfx1102` (or repeat `--offload-arch` for multiple targets) for other RDNA3 parts.
 
-### Optional CUDA sidecar build
+### Optional sidecar builds (HIP & CUDA)
 
-If you have a secondary NVIDIA GPU and want to use `--cuda-moe`, build `build/libgx_cuda_moe.so` using the CUDA build script (the HIP binaries stay 100% free of CUDA link dependencies and load `libgx_cuda_moe.so` via `dlopen()` only when `--cuda-moe` is passed):
+Primary HIP binaries carry zero link-time dependency on either sidecar library and load them via `dlopen()` only when requested:
 
 ```sh
-./tools/build_cuda_moe.sh   # outputs build/libgx_cuda_moe.so
+./tools/build_hip_moe.sh    # outputs build/libgx_hip_moe.so  (--hip-moe, non-P2P AMD sidecar)
+./tools/build_cuda_moe.sh   # outputs build/libgx_cuda_moe.so (--cuda-moe, NVIDIA sidecar)
 ```
 
 ### Optional kernel tuning (NVMe P2P & low-jitter CPU-MoE)
@@ -146,7 +147,8 @@ GX_CPU_MOE_NO_AVX512=1 GX_CPU_MOE_NO_AVX2=1 ./build/gfx11-qfn-tp2 --cpu-moe-self
 ./build/gfx11-qfn-tp2 --model <shard1.gguf> --batch-selftest           # B=4 mixed-DICE continuous batching gate
 ./build/gfx11-qfn-tp2 --model <shard1.gguf> --kv int8 --kv-nvme-selftest \
   --kv-cache-dir /mnt/nvme_scratch/gfx11-kv/selftest
-# If build/libgx_cuda_moe.so is built:
+# If build/libgx_hip_moe.so or build/libgx_cuda_moe.so is built:
+./build/gfx11-35b-tp1 --hip-moe-selftest --hip-moe-device 1
 ./build/gfx11-qfn-tp2 --model <shard1.gguf> --cuda-moe --cuda-moe-selftest
 ```
 
