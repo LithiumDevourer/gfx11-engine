@@ -4,7 +4,7 @@ This repository is a personal project released as-is under MIT. There is no supp
 
 ## Scope
 
-`v0.1.2` supports Linux + ROCm on RDNA3 discrete GPUs (`gfx1100`, `gfx1101`, `gfx1102`), `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` as listed in the README. Out of scope for `v0.1.2`: WSL2, RDNA3 APUs (`gfx1103`, `gfx115x`), RDNA2/RDNA4, non-P2P multi-GPU fallback, CUDA, and `--kv nvfp4` on QFN.
+`v0.2.0` supports Linux + ROCm on RDNA3 discrete GPUs (`gfx1100`, `gfx1101`, `gfx1102`) plus an optional `--cuda-moe` NVIDIA static expert sidecar, running `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` as listed in the README. Out of scope for `v0.2.0`: WSL2, RDNA3 APUs (`gfx1103`, `gfx115x`), RDNA2/RDNA4, non-P2P AMD multi-GPU fallback, standalone CUDA, and `--kv nvfp4` on QFN.
 
 ## Building and testing
 
@@ -13,10 +13,13 @@ Follow [docs/SETUP.md](docs/SETUP.md). Build all three targets with `GX_BUILD_TA
 ```sh
 ./build/gfx11-qfn-tp2 --kv-guard-selftest
 ./build/gfx11-qfn-tp2 --cpu-moe-selftest
-GX_CPU_MOE_NO_AVX512=1 ./build/gfx11-qfn-tp2 --cpu-moe-selftest
+GX_CPU_MOE_FORCE_AVX2=1 ./build/gfx11-qfn-tp2 --cpu-moe-selftest
+GX_CPU_MOE_NO_AVX512=1 GX_CPU_MOE_NO_AVX2=1 ./build/gfx11-qfn-tp2 --cpu-moe-selftest
 ./build/gfx11-qfn-tp2 --iq-kquant-selftest
+./build/gfx11-qfn-tp2 --nvme-p2p-selftest /path/to/kv/selftest
 ./build/gfx11-qfn-tp2 --model <shard1.gguf> --tok-selftest
 ./build/gfx11-qfn-tp2 --model <shard1.gguf> --serve-selftest
+./build/gfx11-qfn-tp2 --model <shard1.gguf> --batch-selftest
 ./build/gfx11-qfn-tp2 --model <shard1.gguf> --kv int8 --kv-nvme-selftest \
   --kv-cache-dir /path/to/kv/selftest
 ```

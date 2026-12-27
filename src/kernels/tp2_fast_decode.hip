@@ -34,6 +34,7 @@
 #include "kernels/gemv_ref.hip"          // gx::gemv_quant for native rows (bf16 / Q5_K)
 #include "loader/tp2_q2_loader.hpp"      // geometry constants + SoA layout helpers
 #include "kernels/iq_moe_dot.hip"
+#include "kernels/moe_t4_p2p.hip"        // Stage 6.5: Tier-4 NVMe-to-VRAM HipFile P2P MoE
 #include "kernels/cpu_moe_avx512.hpp"   // §45.2 plain-CPU-RAM cold experts (7800X3D AVX-512)
 #include "kernels/decode_w7a_bp4_lmhead.hip"
 #include "kernels/kv_nvfp4.hip"          // Roadmap v4 Wave 7B (§49.3): NVFP4 E2M1+UE4M3 G=16 KV
@@ -690,22 +691,64 @@ struct Args {
     int bp4_greedy;
 };
 
+// Roadmap v6 Phase 4 (§54, v0.2.1): Multi-slot state descriptor for continuous batching
+// (--max-batch B, 1 <= B <= 8). Kept strictly outside `Args` so sizeof(Args) and all B==1 /
+// speculative kernel kernargs/ISA remain 100% byte-identical.
+static constexpr int kMaxBatchSlots = 8;
+
+struct SlotDevState {
+    float*    conv_base;   // [kLayers * kGdnQkvLoc * 4]
+    float*    ssm_base;    // [kLayers * kLocVHeads * 128 * 128]
+    float*    ple_hist;    // [kD * kPleHist]
+    __half*   kc;          // [kQsaSlots * kKvSlotElems] (when kv_i8 == 0)
+    __half*   vc;          // [kQsaSlots * kKvSlotElems] (when kv_i8 == 0)
+    int8_t*   k8;          // [kQsaSlots * kv_res * kLocKvHeads * kcs] (when kv_i8 != 0)
+    int8_t*   v8;
+    __half*   ks;          // [kQsaSlots * kv_res * kLocKvHeads * ksh]
+    __half*   vs;
+    int8_t*   k8h;         // [kQsaSlots * (kv_max - kv_res) * kLocKvHeads * kcs] (optional mapped host)
+    int8_t*   v8h;
+    __half*   ksh;
+    __half*   vsh;
+    __half*   idx_pool;    // [kQsaSlots * (idx_blocks + 1) * 128] (optional --qsa-indexer 1)
+    float*    idx_dead;    // [kQsaSlots * 128]
+    float*    idx_tail;    // [kQsaSlots * 3 * 128]
+};
+
+struct MultiSlotDesc {
+    const SlotDevState* slots;   // device array [max_slots]
+    const int*          slot_t;  // device array [T], each entry in [0, max_slots)
+    int                 max_slots;
+    int                 pad_;
+};
+
 static_assert(gx::ActiveSpec::kLayers <= 64, "cpu_moe_layer_mask requires kLayers <= 64");
 static inline bool cpu_moe_layer_on(const Args& P, const LayerAddr& A, int L_idx) {
     return P.cpu_moe.ring != nullptr && A.ex_gb != 0 &&
            L_idx >= 0 && L_idx < 64 && (((P.cpu_moe_layer_mask >> L_idx) & 1ull) != 0ull);
 }
+static inline bool nvme_moe_layer_on(const Args& P, int L_idx) {
+    return P.cpu_moe.ring != nullptr && P.cpu_moe.ring->t4_ring != nullptr &&
+           L_idx >= 0 && L_idx < 64 && (((P.cpu_moe.ring->t4_layer_mask >> L_idx) & 1ull) != 0ull);
+}
 
-// Wave 6C.2 (§48.3b): 5-layer raw-R HC-mean tap kernels (0-ULP read-only, 0 LDS, 0 spills).
+// Wave 6C.2 (§48.3b) + Stage 3C: float4-vectorized 5-layer raw-R HC-mean tap kernels (0-ULP, 0 LDS, 0 spills).
 __global__ void __launch_bounds__(256, 4)
 k_df2_tap_hc_mean_t1(const float* __restrict__ R, float* __restrict__ dst) {
     GX_KACQ();
-    const int d = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    if (d < kEmbd) {
-        float acc = 0.0f;
+    static_assert((kEmbd & 3) == 0, "kEmbd must be multiple of 4");
+    const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (i < (kEmbd >> 2)) {
+        constexpr int kEmbd4 = kEmbd >> 2;
+        const float4* R4 = (const float4*)R;
+        float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
 #pragma unroll
-        for (int c = 0; c < kHc; ++c) acc += R[(size_t)c * (size_t)kEmbd + (size_t)d];
-        dst[d] = acc * (1.0f / (float)kHc);
+        for (int c = 0; c < kHc; ++c) {
+            const float4 v = R4[(size_t)c * (size_t)kEmbd4 + (size_t)i];
+            ax += v.x; ay += v.y; az += v.z; aw += v.w;
+        }
+        const float inv = 1.0f / (float)kHc;
+        ((float4*)dst)[i] = make_float4(ax * inv, ay * inv, az * inv, aw * inv);
     }
 }
 
@@ -713,35 +756,43 @@ __global__ void __launch_bounds__(256, 4)
 k_df2_tap_hc_mean_b(const float* __restrict__ R_t, float* __restrict__ dst_base,
                     int n_taps, int tap_idx) {
     GX_KACQ();
-    const int d = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    static_assert((kEmbd & 3) == 0, "kEmbd must be multiple of 4");
+    const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
     const int t = (int)blockIdx.y;
-    if (d < kEmbd) {
-        const float* R = R_t + (size_t)t * (size_t)kD;
-        float acc = 0.0f;
+    if (i < (kEmbd >> 2)) {
+        constexpr int kEmbd4 = kEmbd >> 2;
+        const float4* R4 = (const float4*)(R_t + (size_t)t * (size_t)kD);
+        float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
 #pragma unroll
-        for (int c = 0; c < kHc; ++c) acc += R[(size_t)c * (size_t)kEmbd + (size_t)d];
-        dst_base[((size_t)t * (size_t)n_taps + (size_t)tap_idx) * (size_t)kEmbd + (size_t)d] =
-            acc * (1.0f / (float)kHc);
+        for (int c = 0; c < kHc; ++c) {
+            const float4 v = R4[(size_t)c * (size_t)kEmbd4 + (size_t)i];
+            ax += v.x; ay += v.y; az += v.z; aw += v.w;
+        }
+        const float inv = 1.0f / (float)kHc;
+        ((float4*)(dst_base + ((size_t)t * (size_t)n_taps + (size_t)tap_idx) * (size_t)kEmbd))[i] =
+            make_float4(ax * inv, ay * inv, az * inv, aw * inv);
     }
 }
 
-// §50.2: RadixArk Qwen4-35B-A3B-DFlash2 block-input tap kernels (FP32 `mixed` after hc_read half-0).
+// §50.2 + Stage 3C: float4-vectorized RadixArk Qwen4-35B-A3B-DFlash2 block-input tap kernels.
 __global__ void __launch_bounds__(256, 4)
 k_df2_tap_copy_t1(const float* __restrict__ mixed, float* __restrict__ dst) {
     GX_KACQ();
-    const int d = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    if (d < kEmbd) dst[d] = mixed[d];
+    static_assert((kEmbd & 3) == 0, "kEmbd must be multiple of 4");
+    const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (i < (kEmbd >> 2)) ((float4*)dst)[i] = ((const float4*)mixed)[i];
 }
 
 __global__ void __launch_bounds__(256, 4)
 k_df2_tap_copy_b(const float* __restrict__ mixed_t, float* __restrict__ dst_base,
                  int n_taps, int tap_idx) {
     GX_KACQ();
-    const int d = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    static_assert((kEmbd & 3) == 0, "kEmbd must be multiple of 4");
+    const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
     const int t = (int)blockIdx.y;
-    if (d < kEmbd) {
-        dst_base[((size_t)t * (size_t)n_taps + (size_t)tap_idx) * (size_t)kEmbd + (size_t)d] =
-            mixed_t[(size_t)t * (size_t)kEmbd + (size_t)d];
+    if (i < (kEmbd >> 2)) {
+        ((float4*)(dst_base + ((size_t)t * (size_t)n_taps + (size_t)tap_idx) * (size_t)kEmbd))[i] =
+            ((const float4*)(mixed_t + (size_t)t * (size_t)kEmbd))[i];
     }
 }
 

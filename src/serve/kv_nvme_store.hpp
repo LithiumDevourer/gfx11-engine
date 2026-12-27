@@ -55,12 +55,16 @@
 #include <unordered_set>
 #include <vector>
 
+#include "nvme_transport.hpp"
+
 namespace gxnvme {
 
 static constexpr uint32_t kFormatVersion = 3;
 static constexpr size_t kPageBytes = 4096;
 static constexpr int kToksPerPage = 8;
 static constexpr size_t kChunkBytes = 16u * 1024u * 1024u;  // 16 MiB bounded host staging
+static constexpr uint64_t kDefaultDiskBudgetBytes = 128ULL << 30;  // 128 GiB default cap (0 = disabled)
+static constexpr int kDefaultTtlDays = 30;                         // 30-day default TTL (0 = disabled)
 
 static inline uint64_t round_up_4k(uint64_t n) {
     return (n + kPageBytes - 1ULL) & ~(uint64_t)(kPageBytes - 1ULL);
@@ -125,6 +129,12 @@ static inline uint64_t fnv1a_64(const void* data, size_t n, uint64_t h = 1469598
 static inline uint64_t now_ns() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+static inline int64_t now_epoch_sec() {
+    return (int64_t)std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
 
@@ -577,6 +587,8 @@ struct SessionSlot {
     uint64_t lineage_id = 0;
     uint64_t token_hash = 0;
     uint64_t last_used_ns = 0;
+    int64_t last_access_sec = 0;  // wall-clock epoch sec (persisted via file mtime)
+    uint32_t in_use = 0;          // in-memory active refcount (never pruned while > 0)
     uint64_t meta_bytes = 0;
     uint64_t seq_id = 0;
     bool has_disk_file = false;
@@ -604,13 +616,20 @@ struct StoreStats {
     double last_load_ms = 0.0;
     bool last_load_from_ram = false;
     bool direct_io = false;
+    uint64_t uring_bulk_reads = 0;
+    uint64_t uring_bulk_writes = 0;
+    bool uring_sqpoll = false;
+    uint64_t lazy_cold_opens = 0;
+    uint64_t pruned_sessions = 0;
+    uint64_t pruned_bytes = 0;
 };
 
 struct SessionStore {
     std::string dir;
     std::string pack;
     int max_slots = 8;
-    uint64_t max_bytes = 32ULL << 30;  // 32 GiB default disk footprint cap (NV-7)
+    uint64_t disk_budget_bytes = kDefaultDiskBudgetBytes;  // 128 GiB default cap (0 = disabled)
+    int ttl_days = kDefaultTtlDays;                        // 30-day default TTL (0 = disabled)
     uint64_t ram_budget_bytes = 0;     // §52.2: 0 = disk-only; >0 = in-RAM hot LRU budget
     uint64_t ram_used_bytes = 0;
     bool has_disk = false;
@@ -626,6 +645,7 @@ struct SessionStore {
     // (only reuses frames when live engine KV genuinely originated from this lineage, never
     // splicing mismatched WMMA chunk-size KV from an unrelated cold prefill).
     uint64_t active_lineage_id = 0;
+    uint64_t lazy_mounted_lineage_id = 0;  // Stage 6 Wave 6.3/6.5: lineage mounted on CardPager lazy_kvdat_fd
     uint32_t active_flags = 0;
     int active_valid_pages = 0;
     std::vector<int64_t> active_ids;
@@ -633,6 +653,17 @@ struct SessionStore {
     StoreStats stats;
     AlignedBuf io_buf;    // Plain anon-RAM 4 KiB-aligned O_DIRECT staging (never hipHostMalloc!)
     PinnedBuf pin_buf;    // Reusable 16 MiB hipHostMallocPortable bounce buffer (GUARDRAILS §1.9)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+    gx::nvme::IoUringBulkDirect main_uring;  // Stage 6 Wave 6.2: 512 KiB x QD=16 O_DIRECT .kvdat I/O
+#endif
+    static inline bool kvdat_uring_enabled() {
+        const char* e = std::getenv("GX_KVDAT_IOURING");
+        return !(e && e[0] == '0');
+    }
+    static inline bool lazy_open_enabled() {
+        const char* e = std::getenv("GX_KV_LAZY_OPEN");
+        return !(e && e[0] == '0');
+    }
 
     // §52.2: Single dedicated background disk persistence thread (when has_disk && ram_budget_bytes > 0).
     mutable std::mutex writer_mu;
@@ -656,10 +687,113 @@ struct SessionStore {
 
     void on_reset() {
         active_lineage_id = 0;
+        lazy_mounted_lineage_id = 0;
         active_flags = 0;
         active_valid_pages = 0;
         active_ids.clear();
         active_page_map.clear();
+    }
+
+    uint64_t acquire_slot(int idx) {
+        if (idx < 0 || idx >= (int)slots.size()) return 0;
+        auto& sl = slots[(size_t)idx];
+        ++sl.in_use;
+        return sl.seq_id;
+    }
+
+    void release_slot(int idx) {
+        if (idx < 0 || idx >= (int)slots.size()) return;
+        auto& sl = slots[(size_t)idx];
+        if (sl.in_use > 0) --sl.in_use;
+    }
+
+    void release_slot_by_seq(uint64_t seq_id) {
+        if (seq_id == 0) return;
+        for (auto& sl : slots) {
+            if (sl.seq_id == seq_id) {
+                if (sl.in_use > 0) --sl.in_use;
+                return;
+            }
+        }
+    }
+
+    bool is_slot_in_use(size_t idx) const {
+        if (idx >= slots.size()) return false;
+        const auto& s = slots[idx];
+        if (s.in_use > 0) return true;
+        if (active_lineage_id != 0 && s.lineage_id == active_lineage_id) return true;
+        if (lazy_mounted_lineage_id != 0 && s.lineage_id == lazy_mounted_lineage_id) return true;
+        return false;
+    }
+
+    bool is_lineage_in_use(uint64_t lid) const {
+        if (lid == 0) return false;
+        if (active_lineage_id == lid || lazy_mounted_lineage_id == lid) return true;
+        for (const auto& s : slots) {
+            if (s.lineage_id == lid && s.in_use > 0) return true;
+        }
+        return false;
+    }
+
+    static inline bool is_hex16_lower(const std::string& s, size_t pos) {
+        if (pos + 16 > s.size()) return false;
+        for (size_t i = 0; i < 16; ++i) {
+            const char c = s[pos + i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    static inline bool is_canonical_gxkv_name(const std::string& name) {
+        return name.size() > 10 && name.rfind("sess_", 0) == 0 &&
+               name.rfind(".gxkv") == name.size() - 5;
+    }
+
+    static inline bool is_canonical_gxkv_tmp_name(const std::string& name) {
+        return name.size() > 14 && name.rfind("sess_", 0) == 0 &&
+               name.rfind(".gxkv.tmp") == name.size() - 9;
+    }
+
+    static inline bool is_canonical_kvdat_name(const std::string& name) {
+        return name.size() == 28 && name.rfind("kvdat_", 0) == 0 &&
+               name.rfind(".kvdat") == 22 && is_hex16_lower(name, 6);
+    }
+
+    // Strict ownership guard: only unlink regular files directly inside validated `dir`
+    // matching canonical engine-owned filenames (and verified "GXKV0003" magic for .gxkv).
+    bool safe_unlink_owned_file(const std::string& path, bool is_kvdat,
+                                uint64_t* bytes_freed = nullptr) const {
+        if (!has_disk || dir.empty() || path.size() <= dir.size() + 1) return false;
+        if (path.compare(0, dir.size(), dir) != 0 || path[dir.size()] != '/') return false;
+        const std::string base = path.substr(dir.size() + 1);
+        if (base.empty() || base == "." || base == ".." || base.find('/') != std::string::npos)
+            return false;
+        if (is_kvdat) {
+            if (!is_canonical_kvdat_name(base)) return false;
+        } else {
+            if (!is_canonical_gxkv_name(base)) return false;
+        }
+        struct stat st{};
+        if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        if (!is_kvdat) {
+            const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+            if (fd < 0) return false;
+            char magic[8] = {};
+            const ssize_t rd = ::pread(fd, magic, 8, 0);
+            ::close(fd);
+            if (rd != 8 || std::memcmp(magic, "GXKV0003", 8) != 0) return false;
+        }
+        if (::unlink(path.c_str()) != 0) return false;
+        if (bytes_freed && st.st_size > 0) *bytes_freed += (uint64_t)st.st_size;
+        return true;
+    }
+
+    void touch_slot_access(SessionSlot& sl) const {
+        sl.last_used_ns = now_ns();
+        sl.last_access_sec = now_epoch_sec();
+        if (has_disk && sl.has_disk_file && !sl.path.empty()) {
+            (void)::utimensat(AT_FDCWD, sl.path.c_str(), nullptr, 0);
+        }
     }
 
     void on_rewind(int new_pos) {
@@ -730,6 +864,9 @@ struct SessionStore {
         ram_lineages.clear();
         for (auto& s : slots) s.ram_state.reset();
         ram_used_bytes = 0;
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+        main_uring.shutdown();
+#endif
         ready = false;
     }
 
@@ -748,6 +885,9 @@ struct SessionStore {
         gx::pin_session_writer_thread();
         AlignedBuf wbuf;
         (void)wbuf.ensure(kPageBytes);
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+        gx::nvme::IoUringBulkDirect writer_uring;
+#endif
         while (true) {
             DiskWriteJob job;
             {
@@ -780,7 +920,17 @@ struct SessionStore {
                         const auto& blk = job.new_frame_blocks[bi];
                         const uint64_t foff =
                             (uint64_t)(job.start_frame + f_off) * (uint64_t)fl.frame_bytes;
-                        if (!pwrite_all(kfd, blk->ptr, blk->bytes, foff)) {
+                        bool w_ok = false;
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+                        if (kvdat_uring_enabled()) {
+                            w_ok = writer_uring.write_all(kfd, blk->ptr, blk->bytes, foff, kdirect);
+                        } else {
+                            w_ok = pwrite_all(kfd, blk->ptr, blk->bytes, foff);
+                        }
+#else
+                        w_ok = pwrite_all(kfd, blk->ptr, blk->bytes, foff);
+#endif
+                        if (!w_ok) {
                             latch_disk_io_err(errno, "async_pwrite_kvdat", job.kpath);
                             ok = false;
                             break;
@@ -979,7 +1129,8 @@ struct SessionStore {
         stats.ram_evictions++;
     }
 
-    void evict_slot_at(size_t idx) {
+    void evict_slot_at(size_t idx, uint64_t* bytes_freed = nullptr) {
+        if (bytes_freed) *bytes_freed = 0;
         if (idx >= slots.size()) return;
         if (has_disk && has_pending_disk_jobs()) flush_sync();
         const uint64_t lid = slots[idx].lineage_id;
@@ -988,8 +1139,9 @@ struct SessionStore {
             slots[idx].ram_state.reset();
             ram_used_bytes = (ram_used_bytes >= sb) ? (ram_used_bytes - sb) : 0;
         }
+        uint64_t freed = 0;
         if (has_disk && slots[idx].has_disk_file && !slots[idx].path.empty()) {
-            ::unlink(slots[idx].path.c_str());
+            (void)safe_unlink_owned_file(slots[idx].path, /*is_kvdat=*/false, &freed);
         }
         slots.erase(slots.begin() + (ptrdiff_t)idx);
         bool still_used = false;
@@ -1000,11 +1152,82 @@ struct SessionStore {
             }
         }
         if (!still_used) {
-            if (has_disk) ::unlink(kvdat_path(lid).c_str());
+            if (has_disk && !is_lineage_in_use(lid)) {
+                (void)safe_unlink_owned_file(kvdat_path(lid), /*is_kvdat=*/true, &freed);
+            }
             lineage_next_frame.erase(lid);
             if (active_lineage_id == lid) on_reset();
         }
         gc_ram_lineage(lid);
+        if (bytes_freed) *bytes_freed = freed;
+    }
+
+    // Stage 6 Wave 6.5: Lazy host-only NVMe KV auto-pruning (zero background threads).
+    // Evicts expired TTL entries first, then oldest-accessed inactive entries until
+    // total_disk_bytes() + reserve_bytes <= disk_budget_bytes. Never evicts an active (in_use) session.
+    size_t prune_inactive(uint64_t reserve_bytes = 0, int64_t now_override_sec = 0) {
+        if (!has_disk) return 0;
+        if (disk_budget_bytes == 0 && ttl_days == 0) return 0;
+        size_t pruned_now = 0;
+        const int64_t now_s = (now_override_sec > 0) ? now_override_sec : now_epoch_sec();
+
+        // Phase 1: Prune expired inactive sessions (older than ttl_days), oldest first.
+        if (ttl_days > 0) {
+            const int64_t ttl_sec = (int64_t)ttl_days * 86400LL;
+            while (true) {
+                int victim = -1;
+                int64_t oldest_sec = INT64_MAX;
+                uint64_t oldest_ns = UINT64_MAX;
+                for (int i = 0; i < (int)slots.size(); ++i) {
+                    const auto& s = slots[(size_t)i];
+                    if (!s.has_disk_file || is_slot_in_use((size_t)i)) continue;
+                    if (s.last_access_sec <= 0 || (now_s - s.last_access_sec) <= ttl_sec) continue;
+                    if (s.last_access_sec < oldest_sec ||
+                        (s.last_access_sec == oldest_sec && s.last_used_ns < oldest_ns)) {
+                        oldest_sec = s.last_access_sec;
+                        oldest_ns = s.last_used_ns;
+                        victim = i;
+                    }
+                }
+                if (victim < 0) break;
+                uint64_t freed = 0;
+                evict_slot_at((size_t)victim, &freed);
+                stats.pruned_sessions++;
+                stats.pruned_bytes += freed;
+                pruned_now++;
+            }
+        }
+
+        // Phase 2: Prune oldest-accessed inactive sessions until total_disk_bytes() + reserve_bytes <= disk_budget_bytes.
+        if (disk_budget_bytes > 0) {
+            while (true) {
+                const uint64_t used = total_disk_bytes();
+                const bool over = (reserve_bytes >= disk_budget_bytes)
+                                      ? (used > 0)
+                                      : (used > disk_budget_bytes - reserve_bytes);
+                if (!over) break;
+                int victim = -1;
+                int64_t oldest_sec = INT64_MAX;
+                uint64_t oldest_ns = UINT64_MAX;
+                for (int i = 0; i < (int)slots.size(); ++i) {
+                    const auto& s = slots[(size_t)i];
+                    if (!s.has_disk_file || is_slot_in_use((size_t)i)) continue;
+                    const int64_t acc = s.last_access_sec;
+                    if (acc < oldest_sec || (acc == oldest_sec && s.last_used_ns < oldest_ns)) {
+                        oldest_sec = acc;
+                        oldest_ns = s.last_used_ns;
+                        victim = i;
+                    }
+                }
+                if (victim < 0) break;  // All remaining on-disk slots are active (in_use); spare them.
+                uint64_t freed = 0;
+                evict_slot_at((size_t)victim, &freed);
+                stats.pruned_sessions++;
+                stats.pruned_bytes += freed;
+                pruned_now++;
+            }
+        }
+        return pruned_now;
     }
 
     void enforce_ram_budget(int& protect_slot_idx) {
@@ -1063,8 +1286,9 @@ struct SessionStore {
         flush_sync();
         if (has_disk) {
             for (const auto& s : slots)
-                if (!s.path.empty()) ::unlink(s.path.c_str());
-            for (const auto& kv : lineage_next_frame) ::unlink(kvdat_path(kv.first).c_str());
+                if (!s.path.empty()) (void)safe_unlink_owned_file(s.path, /*is_kvdat=*/false);
+            for (const auto& kv : lineage_next_frame)
+                (void)safe_unlink_owned_file(kvdat_path(kv.first), /*is_kvdat=*/true);
         }
         slots.clear();
         lineage_next_frame.clear();
@@ -1083,8 +1307,8 @@ struct SessionStore {
     }
 
     bool init(const std::string& cache_dir, int nslots, const std::string& pack_name,
-              bool allow_tmp_selftest = false, uint64_t max_bytes_cap = 0, int mode = 1,
-              uint64_t ram_budget_cap = 0) {
+              bool allow_tmp_selftest = false, uint64_t disk_budget_cap = kDefaultDiskBudgetBytes,
+              int mode = 1, uint64_t ram_budget_cap = 0, int ttl_days_cap = kDefaultTtlDays) {
         shutdown();
         ready = false;
         has_disk = !cache_dir.empty();
@@ -1120,20 +1344,16 @@ struct SessionStore {
             }
             dir = cache_dir;
             while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
-            if (max_bytes_cap > 0) {
-                max_bytes = max_bytes_cap;
-            } else {
-                const char* env_gb = std::getenv("GX_KV_CACHE_MAX_GIB");
-                const uint64_t gib = (env_gb && std::atoi(env_gb) > 0) ? (uint64_t)std::atoi(env_gb) : 32ULL;
-                max_bytes = gib << 30;
-            }
+            disk_budget_bytes = disk_budget_cap;
+            ttl_days = (ttl_days_cap > 0) ? ttl_days_cap : 0;
             if (!io_buf.ensure(kChunkBytes)) {
                 std::printf("[kv-nvme] disabled: failed to allocate 16 MiB aligned staging buffer\n");
                 return false;
             }
         } else {
             dir.clear();
-            max_bytes = 0;
+            disk_budget_bytes = 0;
+            ttl_days = 0;
         }
         pack = pack_name;
         max_slots = std::max(1, nslots);
@@ -1145,13 +1365,14 @@ struct SessionStore {
         if (has_disk && ram_budget_bytes > 0) start_writer_thread();
         ready = true;
         std::printf("[kv-nvme] ready mode=%s dir=%s pack=%s kv=%s tp=%d frame=%zu B max_slots=%d "
-                    "disk_gib=%.1f ram_mib=%.1f loaded=%zu\n",
+                    "disk_budget_gib=%.1f ttl_days=%d ram_mib=%.1f loaded=%zu pruned=%llu\n",
                     has_disk ? (ram_budget_bytes > 0 ? "hybrid-ram+async-nvme" : "disk-only")
                              : "ram-only-ephemeral",
                     has_disk ? dir.c_str() : "(none)", pack.c_str(),
                     (kv_mode == 2) ? "nvfp4" : "int8", gx::ActiveSpec::kTP, fl.frame_bytes,
-                    max_slots, (double)max_bytes / (1024.0 * 1024.0 * 1024.0),
-                    (double)ram_budget_bytes / (1024.0 * 1024.0), slots.size());
+                    max_slots, (double)disk_budget_bytes / (1024.0 * 1024.0 * 1024.0),
+                    ttl_days, (double)ram_budget_bytes / (1024.0 * 1024.0), slots.size(),
+                    (unsigned long long)stats.pruned_sessions);
         std::fflush(stdout);
         return true;
     }
@@ -1175,16 +1396,19 @@ struct SessionStore {
             const std::string name = de->d_name;
             if (name == "." || name == "..") continue;
             const std::string full = dir + "/" + name;
-            // NV-8: unlink stale .tmp orphans left behind by SIGKILL mid-save.
-            if (name.size() >= 4 && name.rfind(".tmp") == name.size() - 4) {
-                ::unlink(full.c_str());
+            // NV-8: unlink only canonical engine-owned sess_*.gxkv.tmp orphans left by SIGKILL.
+            if (is_canonical_gxkv_tmp_name(name)) {
+                struct stat tst{};
+                if (::lstat(full.c_str(), &tst) == 0 && S_ISREG(tst.st_mode)) {
+                    ::unlink(full.c_str());
+                }
                 continue;
             }
-            if (name.size() >= 6 && name.rfind(".kvdat") == name.size() - 6) {
+            if (is_canonical_kvdat_name(name)) {
                 kvdat_files.push_back(name);
                 continue;
             }
-            if (name.size() < 6 || name.rfind(".gxkv") != name.size() - 5) continue;
+            if (!is_canonical_gxkv_name(name)) continue;
 
             int fd = -1;
             bool direct = false;
@@ -1255,6 +1479,9 @@ struct SessionStore {
                             sl.lineage_id = h.lineage_id;
                             sl.token_hash = h.token_hash;
                             sl.last_used_ns = h.last_used_ns ? h.last_used_ns : now_ns();
+                            sl.last_access_sec = (st.st_mtime > 0) ? (int64_t)st.st_mtime : now_epoch_sec();
+                            sl.in_use = 0;
+                            sl.seq_id = next_seq++;
                             sl.meta_bytes = (uint64_t)st.st_size;
                             sl.has_disk_file = true;
                             sl.disk_queued = false;
@@ -1279,7 +1506,7 @@ struct SessionStore {
                 continue;
             }
             if (!parsed || lineage_next_frame.find((uint64_t)lid) == lineage_next_frame.end()) {
-                ::unlink(full.c_str());
+                (void)safe_unlink_owned_file(full, /*is_kvdat=*/true);
                 continue;
             }
             struct stat kst{};
@@ -1292,14 +1519,31 @@ struct SessionStore {
             }
         }
 
-        // Enforce max_slots and max_bytes on startup.
-        while ((int)slots.size() > max_slots ||
-               (slots.size() > 1 && total_disk_bytes() > max_bytes)) {
-            auto it = std::min_element(slots.begin(), slots.end(),
-                                       [](const SessionSlot& a, const SessionSlot& b) {
-                                           return a.last_used_ns < b.last_used_ns;
-                                       });
-            evict_slot_at((size_t)(it - slots.begin()));
+        // Stage 6 Wave 6.5: Lazy startup sweep (TTL first, then LRU budget; skips when both 0).
+        (void)prune_inactive();
+
+        // Enforce max_slots on startup ONLY when auto-pruning is enabled (budget > 0 or ttl > 0).
+        if (disk_budget_bytes > 0 || ttl_days > 0) {
+            while ((int)slots.size() > max_slots) {
+                int victim = -1;
+                int64_t oldest_sec = INT64_MAX;
+                uint64_t oldest_ns = UINT64_MAX;
+                for (int i = 0; i < (int)slots.size(); ++i) {
+                    if (is_slot_in_use((size_t)i)) continue;
+                    const auto& s = slots[(size_t)i];
+                    if (s.last_access_sec < oldest_sec ||
+                        (s.last_access_sec == oldest_sec && s.last_used_ns < oldest_ns)) {
+                        oldest_sec = s.last_access_sec;
+                        oldest_ns = s.last_used_ns;
+                        victim = i;
+                    }
+                }
+                if (victim < 0) break;
+                uint64_t freed = 0;
+                evict_slot_at((size_t)victim, &freed);
+                stats.pruned_sessions++;
+                stats.pruned_bytes += freed;
+            }
         }
     }
 
@@ -1401,7 +1645,8 @@ struct SessionStore {
         return true;
     }
 
-    // §52.2: Unified frame extraction (supports BOTH non-paged 2-tier KV and paged kv_tier3_pager).
+    // §52.2 + Stage 6 Wave 6.2: Unified dual-GPU parallel single-sync frame extraction
+    // (partitions 16 MiB pin_buf across all kTP * kQsaSlots slices to cut 24 serial syncs -> 1).
     template <typename EngineT>
     bool extract_frames_chunk(EngineT& E, const std::vector<int32_t> h_pslot[2], int p0, int nf,
                               int32_t ntok, bool idx_on, int32_t idx_nb, uint8_t* dst_frames) {
@@ -1412,33 +1657,46 @@ struct SessionStore {
         const size_t row_kv = fl.row_kv;
         const size_t row_sc = fl.row_sc;
         const size_t row_sc_b = row_sc * sizeof(__half);
-        int8_t* kpin = (int8_t*)pin_buf.ptr;
-        int8_t* vpin = kpin + max_t_chunk * row_kv;
-        __half* kspin = (__half*)(vpin + max_t_chunk * row_kv);
-        __half* vspin = kspin + max_t_chunk * row_sc;
-        __half* ipin = vspin + max_t_chunk * row_sc;
+        const size_t k_sl_b = max_t_chunk * row_kv;
+        const size_t sc_sl_b = max_t_chunk * row_sc_b;
+        const size_t idx_sl_b = (size_t)fl.frames_per_chunk * fl.idx_slot_bytes;
+        const size_t slot_pin_bytes = 2u * k_sl_b + 2u * sc_sl_b + idx_sl_b;
+        const size_t ncs = (size_t)gx::ActiveSpec::kTP * (size_t)gx::tp2::kQsaSlots;
+        if (!pin_buf.ensure(ncs * slot_pin_bytes)) return false;
+
+        auto slice_ptrs = [&](size_t card_sl, int8_t*& kpin, int8_t*& vpin, __half*& kspin,
+                              __half*& vspin, __half*& ipin) {
+            uint8_t* base = pin_buf.ptr + card_sl * slot_pin_bytes;
+            kpin = (int8_t*)base;
+            vpin = (int8_t*)(base + k_sl_b);
+            kspin = (__half*)(base + 2u * k_sl_b);
+            vspin = (__half*)(base + 2u * k_sl_b + sc_sl_b);
+            ipin = (__half*)(base + 2u * k_sl_b + 2u * sc_sl_b);
+        };
 
         const int tok0 = p0 * kToksPerPage;
         const int tok1 = std::min((int)ntok, tok0 + nf * kToksPerPage);
         const int cnt = tok1 - tok0;
+        int nb_copy = 0;
+        if (idx_on && 2 * p0 < idx_nb) {
+            nb_copy = std::min(2 * nf, idx_nb - 2 * p0);
+        }
         uint8_t pg_tmp[gxt3::kMaxPageBytes];
 
+        // Pass 1: Enqueue all async D2H copies across both TP ranks and all QSA layers in parallel.
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
             GXH(hipSetDevice(E.c[r].dev));
             const auto& P = E.c[r].P;
             const bool is_paged = (P.kv_pager.ring != nullptr);
-            const size_t hst_kv_stride = (size_t)(P.kv_max - P.kv_res) * row_kv;
-            const size_t hst_sc_stride = (size_t)(P.kv_max - P.kv_res) * row_sc;
-            const int8_t* hk_base = (const int8_t*)g_kv_host[r][0];
-            const int8_t* hv_base = (const int8_t*)g_kv_host[r][1];
-            const __half* hks_base = (const __half*)g_kv_host[r][2];
-            const __half* hvs_base = (const __half*)g_kv_host[r][3];
             const size_t idx_stride = (size_t)(P.idx_blocks + 1) * 128;
 
             for (int sl = 0; sl < gx::tp2::kQsaSlots; ++sl) {
-                int nb_copy = 0;
-                if (idx_on && 2 * p0 < idx_nb) {
-                    nb_copy = std::min(2 * nf, idx_nb - 2 * p0);
+                const size_t card_sl = (size_t)r * (size_t)gx::tp2::kQsaSlots + (size_t)sl;
+                int8_t *kpin = nullptr, *vpin = nullptr;
+                __half *kspin = nullptr, *vspin = nullptr, *ipin = nullptr;
+                slice_ptrs(card_sl, kpin, vpin, kspin, vspin, ipin);
+
+                if (idx_on && nb_copy > 0) {
                     const __half* src_idx =
                         P.idx_pool + (size_t)sl * idx_stride + (size_t)p0 * 2u * 128u;
                     GXH(hipMemcpyAsync(ipin, src_idx, (size_t)nb_copy * 128 * sizeof(__half),
@@ -1463,31 +1721,7 @@ struct SessionStore {
                         GXH(hipMemcpyAsync(vspin, dvs_base + (size_t)tok0 * row_sc,
                                            (size_t)n_vr * row_sc_b, hipMemcpyDeviceToHost, E.st[r]));
                     }
-                    GXH(hipStreamSynchronize(E.st[r]));
-
-                    if (tok1 > P.kv_res && hk_base && hv_base && hks_base && hvs_base) {
-                        const int h_beg = std::max(tok0, P.kv_res);
-                        const int n_hs = tok1 - h_beg;
-                        const int dst_off = h_beg - tok0;
-                        std::memcpy(kpin + (size_t)dst_off * row_kv,
-                                    hk_base + (size_t)sl * hst_kv_stride +
-                                        (size_t)(h_beg - P.kv_res) * row_kv,
-                                    (size_t)n_hs * row_kv);
-                        std::memcpy(vpin + (size_t)dst_off * row_kv,
-                                    hv_base + (size_t)sl * hst_kv_stride +
-                                        (size_t)(h_beg - P.kv_res) * row_kv,
-                                    (size_t)n_hs * row_kv);
-                        std::memcpy(kspin + (size_t)dst_off * row_sc,
-                                    hks_base + (size_t)sl * hst_sc_stride +
-                                        (size_t)(h_beg - P.kv_res) * row_sc,
-                                    (size_t)n_hs * row_sc_b);
-                        std::memcpy(vspin + (size_t)dst_off * row_sc,
-                                    hvs_base + (size_t)sl * hst_sc_stride +
-                                        (size_t)(h_beg - P.kv_res) * row_sc,
-                                    (size_t)n_hs * row_sc_b);
-                    }
                 } else {
-                    // Paged mode: scales P.ks/P.vs are ALWAYS linear in VRAM with P.kv_max stride!
                     const int vram_pages = P.kv_pager.vram_pages;
                     const int max_pages = P.kv_pager.max_pages;
                     const __half* dks_base = P.ks + (size_t)sl * (size_t)P.kv_max * row_sc;
@@ -1522,7 +1756,10 @@ struct SessionStore {
                         } else {
                             if (!g_kv_pager[r] ||
                                 !g_kv_pager[r]->host_read_page((uint32_t)sl, (uint32_t)pg, pg_tmp)) {
-                                (void)hipStreamSynchronize(E.st[r]);
+                                for (int rr = 0; rr <= r; ++rr) {
+                                    (void)hipSetDevice(E.c[rr].dev);
+                                    (void)hipStreamSynchronize(E.st[rr]);
+                                }
                                 return false;
                             }
                             std::memcpy(kpin + (size_t)fi * fl.kv_half_bytes, pg_tmp,
@@ -1532,11 +1769,55 @@ struct SessionStore {
                             ++fi;
                         }
                     }
-                    GXH(hipStreamSynchronize(E.st[r]));
+                }
+            }
+        }
+
+        // Pass 2: Single dual-GPU sync per 16 MiB chunk.
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipStreamSynchronize(E.st[r]));
+        }
+
+        // Pass 3: Merge any unpaged host-tier tail + pack all (r, sl) slices into dst_frames.
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            const auto& P = E.c[r].P;
+            const bool is_paged = (P.kv_pager.ring != nullptr);
+            const size_t hst_kv_stride = (size_t)(P.kv_max - P.kv_res) * row_kv;
+            const size_t hst_sc_stride = (size_t)(P.kv_max - P.kv_res) * row_sc;
+            const int8_t* hk_base = (const int8_t*)g_kv_host[r][0];
+            const int8_t* hv_base = (const int8_t*)g_kv_host[r][1];
+            const __half* hks_base = (const __half*)g_kv_host[r][2];
+            const __half* hvs_base = (const __half*)g_kv_host[r][3];
+
+            for (int sl = 0; sl < gx::tp2::kQsaSlots; ++sl) {
+                const size_t card_sl = (size_t)r * (size_t)gx::tp2::kQsaSlots + (size_t)sl;
+                int8_t *kpin = nullptr, *vpin = nullptr;
+                __half *kspin = nullptr, *vspin = nullptr, *ipin = nullptr;
+                slice_ptrs(card_sl, kpin, vpin, kspin, vspin, ipin);
+
+                if (!is_paged && tok1 > P.kv_res && hk_base && hv_base && hks_base && hvs_base) {
+                    const int h_beg = std::max(tok0, P.kv_res);
+                    const int n_hs = tok1 - h_beg;
+                    const int dst_off = h_beg - tok0;
+                    std::memcpy(kpin + (size_t)dst_off * row_kv,
+                                hk_base + (size_t)sl * hst_kv_stride +
+                                    (size_t)(h_beg - P.kv_res) * row_kv,
+                                (size_t)n_hs * row_kv);
+                    std::memcpy(vpin + (size_t)dst_off * row_kv,
+                                hv_base + (size_t)sl * hst_kv_stride +
+                                    (size_t)(h_beg - P.kv_res) * row_kv,
+                                (size_t)n_hs * row_kv);
+                    std::memcpy(kspin + (size_t)dst_off * row_sc,
+                                hks_base + (size_t)sl * hst_sc_stride +
+                                    (size_t)(h_beg - P.kv_res) * row_sc,
+                                (size_t)n_hs * row_sc_b);
+                    std::memcpy(vspin + (size_t)dst_off * row_sc,
+                                hvs_base + (size_t)sl * hst_sc_stride +
+                                    (size_t)(h_beg - P.kv_res) * row_sc,
+                                (size_t)n_hs * row_sc_b);
                 }
 
-                // Pack into frame-interleaved dst_frames
-                const size_t card_sl = (size_t)r * (size_t)gx::tp2::kQsaSlots + (size_t)sl;
                 for (int fi = 0; fi < nf; ++fi) {
                     uint8_t* fbase = dst_frames + (size_t)fi * fl.frame_bytes;
                     const int lt0 = fi * kToksPerPage;
@@ -1697,27 +1978,44 @@ struct SessionStore {
         return src_off == state_bytes;
     }
 
-    // §52.2: Unified frame installation (supports BOTH non-paged 2-tier KV and paged kv_tier3_pager).
+    // §52.2 + Stage 6 Wave 6.2/6.3: Unified dual-GPU parallel single-sync frame installation
+    // (partitions 16 MiB pin_buf across all kTP * kQsaSlots slices to cut 24 serial syncs -> 1;
+    // when skip_spill_put=true on cold lazy-mounted paged sessions, skips K8/V8 spill unpack & T3 rewrites).
     template <typename EngineT>
     bool install_frames_chunk(EngineT& E, int p0, int nf, int32_t ntok, bool file_idx,
-                              int32_t idx_nb, const uint8_t* const* frame_ptrs, int n_spill) {
+                              int32_t idx_nb, const uint8_t* const* frame_ptrs, int n_spill,
+                              bool skip_spill_put = false) {
         const size_t max_t_chunk = (size_t)fl.frames_per_chunk * (size_t)kToksPerPage;
         const size_t row_kv = fl.row_kv;
         const size_t row_sc = fl.row_sc;
         const size_t row_sc_b = row_sc * sizeof(__half);
-        int8_t* kpin = (int8_t*)pin_buf.ptr;
-        int8_t* vpin = kpin + max_t_chunk * row_kv;
-        __half* kspin = (__half*)(vpin + max_t_chunk * row_kv);
-        __half* vspin = kspin + max_t_chunk * row_sc;
-        __half* ipin = vspin + max_t_chunk * row_sc;
+        const size_t k_sl_b = max_t_chunk * row_kv;
+        const size_t sc_sl_b = max_t_chunk * row_sc_b;
+        const size_t idx_sl_b = (size_t)fl.frames_per_chunk * fl.idx_slot_bytes;
+        const size_t slot_pin_bytes = 2u * k_sl_b + 2u * sc_sl_b + idx_sl_b;
+        const size_t ncs = (size_t)gx::ActiveSpec::kTP * (size_t)gx::tp2::kQsaSlots;
+        if (!pin_buf.ensure(ncs * slot_pin_bytes)) return false;
+
+        auto slice_ptrs = [&](size_t card_sl, int8_t*& kpin, int8_t*& vpin, __half*& kspin,
+                              __half*& vspin, __half*& ipin) {
+            uint8_t* base = pin_buf.ptr + card_sl * slot_pin_bytes;
+            kpin = (int8_t*)base;
+            vpin = (int8_t*)(base + k_sl_b);
+            kspin = (__half*)(base + 2u * k_sl_b);
+            vspin = (__half*)(base + 2u * k_sl_b + sc_sl_b);
+            ipin = (__half*)(base + 2u * k_sl_b + 2u * sc_sl_b);
+        };
 
         const int tok0 = p0 * kToksPerPage;
         const int tok1 = std::min((int)ntok, tok0 + nf * kToksPerPage);
         const int cnt = tok1 - tok0;
-        std::vector<uint8_t> spill_buf;
+        int nb_copy = 0;
+        if (file_idx && 2 * p0 < idx_nb) {
+            nb_copy = std::min(2 * nf, idx_nb - 2 * p0);
+        }
 
+        // Pass 1 (CPU): Unpack all (r, sl_i) slices into pin_buf + copy any unpaged host-tier tail.
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
-            GXH(hipSetDevice(E.c[r].dev));
             const auto& P = E.c[r].P;
             const bool is_paged = (P.kv_pager.ring != nullptr);
             const size_t hst_kv_stride = (size_t)(P.kv_max - P.kv_res) * row_kv;
@@ -1726,30 +2024,35 @@ struct SessionStore {
             int8_t* hv_base = (int8_t*)g_kv_host[r][1];
             __half* hks_base = (__half*)g_kv_host[r][2];
             __half* hvs_base = (__half*)g_kv_host[r][3];
-            const size_t idx_stride = (size_t)(P.idx_blocks + 1) * 128;
+            if (!is_paged && tok1 > P.kv_res && (!hk_base || !hv_base || !hks_base || !hvs_base)) {
+                return false;
+            }
 
             for (int sl_i = 0; sl_i < gx::tp2::kQsaSlots; ++sl_i) {
                 const size_t card_sl = (size_t)r * (size_t)gx::tp2::kQsaSlots + (size_t)sl_i;
-                int nb_copy = 0;
-                if (file_idx && 2 * p0 < idx_nb) {
-                    nb_copy = std::min(2 * nf, idx_nb - 2 * p0);
-                }
+                int8_t *kpin = nullptr, *vpin = nullptr;
+                __half *kspin = nullptr, *vspin = nullptr, *ipin = nullptr;
+                slice_ptrs(card_sl, kpin, vpin, kspin, vspin, ipin);
+
                 for (int fi = 0; fi < nf; ++fi) {
                     const uint8_t* fbase = frame_ptrs[fi];
                     const int lt0 = fi * kToksPerPage;
                     const int avail = std::max(0, std::min(kToksPerPage, cnt - lt0));
+                    const bool skip_kv_unpack = (is_paged && skip_spill_put && (p0 + fi) < n_spill);
                     if (avail > 0) {
-                        const uint8_t* kv_src = fbase + fl.kv_off + card_sl * fl.kv_slot_bytes;
-                        const size_t kb = (size_t)avail * row_kv;
-                        std::memcpy(kpin + (size_t)lt0 * row_kv, kv_src, kb);
-                        std::memcpy(vpin + (size_t)lt0 * row_kv, kv_src + fl.kv_half_bytes, kb);
+                        if (!skip_kv_unpack) {
+                            const uint8_t* kv_src = fbase + fl.kv_off + card_sl * fl.kv_slot_bytes;
+                            const size_t kb = (size_t)avail * row_kv;
+                            std::memcpy(kpin + (size_t)lt0 * row_kv, kv_src, kb);
+                            std::memcpy(vpin + (size_t)lt0 * row_kv, kv_src + fl.kv_half_bytes, kb);
+                        }
 
                         const uint8_t* sc_src = fbase + fl.sc_off + card_sl * fl.sc_slot_bytes;
                         const size_t sb = (size_t)avail * row_sc_b;
                         std::memcpy(kspin + (size_t)lt0 * row_sc, sc_src, sb);
                         std::memcpy(vspin + (size_t)lt0 * row_sc, sc_src + fl.sc_half_bytes, sb);
                     }
-                    if (is_paged && avail < kToksPerPage) {
+                    if (is_paged && !skip_kv_unpack && avail < kToksPerPage) {
                         const size_t pad_off = (size_t)(lt0 + avail) * row_kv;
                         const size_t pad_b = (size_t)(kToksPerPage - avail) * row_kv;
                         std::memset(kpin + pad_off, 0, pad_b);
@@ -1762,6 +2065,39 @@ struct SessionStore {
                                     (size_t)bn * 128 * sizeof(__half));
                     }
                 }
+
+                if (!is_paged && tok1 > P.kv_res) {
+                    const int h_beg = std::max(tok0, P.kv_res);
+                    const int n_hs = tok1 - h_beg;
+                    const int src_off = h_beg - tok0;
+                    std::memcpy(hk_base + (size_t)sl_i * hst_kv_stride +
+                                    (size_t)(h_beg - P.kv_res) * row_kv,
+                                kpin + (size_t)src_off * row_kv, (size_t)n_hs * row_kv);
+                    std::memcpy(hv_base + (size_t)sl_i * hst_kv_stride +
+                                    (size_t)(h_beg - P.kv_res) * row_kv,
+                                vpin + (size_t)src_off * row_kv, (size_t)n_hs * row_kv);
+                    std::memcpy(hks_base + (size_t)sl_i * hst_sc_stride +
+                                    (size_t)(h_beg - P.kv_res) * row_sc,
+                                kspin + (size_t)src_off * row_sc, (size_t)n_hs * row_sc_b);
+                    std::memcpy(hvs_base + (size_t)sl_i * hst_sc_stride +
+                                    (size_t)(h_beg - P.kv_res) * row_sc,
+                                vspin + (size_t)src_off * row_sc, (size_t)n_hs * row_sc_b);
+                }
+            }
+        }
+
+        // Pass 2 (Dual-GPU Async H2D): Enqueue all layers on both GPUs back-to-back without inner sync.
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            const auto& P = E.c[r].P;
+            const bool is_paged = (P.kv_pager.ring != nullptr);
+            const size_t idx_stride = (size_t)(P.idx_blocks + 1) * 128;
+
+            for (int sl_i = 0; sl_i < gx::tp2::kQsaSlots; ++sl_i) {
+                const size_t card_sl = (size_t)r * (size_t)gx::tp2::kQsaSlots + (size_t)sl_i;
+                int8_t *kpin = nullptr, *vpin = nullptr;
+                __half *kspin = nullptr, *vspin = nullptr, *ipin = nullptr;
+                slice_ptrs(card_sl, kpin, vpin, kspin, vspin, ipin);
 
                 if (!is_paged) {
                     int8_t* dk_base = P.k8 + (size_t)sl_i * P.kv_res * row_kv;
@@ -1787,28 +2123,6 @@ struct SessionStore {
                         GXH(hipMemcpyAsync(dst_idx, ipin, (size_t)nb_copy * 128 * sizeof(__half),
                                            hipMemcpyHostToDevice, E.st[r]));
                     }
-                    if (tok1 > P.kv_res) {
-                        if (!hk_base || !hv_base || !hks_base || !hvs_base) {
-                            (void)hipStreamSynchronize(E.st[r]);
-                            return false;
-                        }
-                        const int h_beg = std::max(tok0, P.kv_res);
-                        const int n_hs = tok1 - h_beg;
-                        const int src_off = h_beg - tok0;
-                        std::memcpy(hk_base + (size_t)sl_i * hst_kv_stride +
-                                        (size_t)(h_beg - P.kv_res) * row_kv,
-                                    kpin + (size_t)src_off * row_kv, (size_t)n_hs * row_kv);
-                        std::memcpy(hv_base + (size_t)sl_i * hst_kv_stride +
-                                        (size_t)(h_beg - P.kv_res) * row_kv,
-                                    vpin + (size_t)src_off * row_kv, (size_t)n_hs * row_kv);
-                        std::memcpy(hks_base + (size_t)sl_i * hst_sc_stride +
-                                        (size_t)(h_beg - P.kv_res) * row_sc,
-                                    kspin + (size_t)src_off * row_sc, (size_t)n_hs * row_sc_b);
-                        std::memcpy(hvs_base + (size_t)sl_i * hst_sc_stride +
-                                        (size_t)(h_beg - P.kv_res) * row_sc,
-                                    vspin + (size_t)src_off * row_sc, (size_t)n_hs * row_sc_b);
-                    }
-                    GXH(hipStreamSynchronize(E.st[r]));
                 } else {
                     const int vram_pages = P.kv_pager.vram_pages;
                     __half* dks_base = P.ks + (size_t)sl_i * (size_t)P.kv_max * row_sc;
@@ -1841,24 +2155,37 @@ struct SessionStore {
                                            (size_t)n_vr_pg * fl.kv_half_bytes,
                                            hipMemcpyHostToDevice, E.st[r]));
                     }
-                    GXH(hipStreamSynchronize(E.st[r]));
+                }
+            }
+        }
 
-                    const int sp_end = std::min(p0 + nf, n_spill);
-                    if (p0 < sp_end) {
-                        if (!g_kv_pager[r]) return false;
-                        const int n_sp = sp_end - p0;
-                        const size_t pgb = g_kv_pager[r]->page_bytes;
-                        const size_t hpb = g_kv_pager[r]->half_page_bytes;
-                        spill_buf.assign((size_t)n_sp * pgb, 0u);
-                        for (int k = 0; k < n_sp; ++k) {
-                            uint8_t* dst = spill_buf.data() + (size_t)k * pgb;
-                            std::memcpy(dst, kpin + (size_t)k * hpb, hpb);
-                            std::memcpy(dst + hpb, vpin + (size_t)k * hpb, hpb);
-                        }
-                        if (!g_kv_pager[r]->host_put_pages_batch((uint32_t)sl_i, (uint32_t)p0,
-                                                                 spill_buf.data(), n_sp, true))
-                            return false;
+        // Pass 3: Single dual-GPU sync + commit spilled pages to Tier-2/3 pager if paged.
+        std::vector<uint8_t> spill_buf;
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipStreamSynchronize(E.st[r]));
+            const auto& P = E.c[r].P;
+            const bool is_paged = (P.kv_pager.ring != nullptr);
+            const int sp_end = std::min(p0 + nf, n_spill);
+            if (is_paged && !skip_spill_put && p0 < sp_end) {
+                if (!g_kv_pager[r]) return false;
+                const int n_sp = sp_end - p0;
+                const size_t pgb = g_kv_pager[r]->page_bytes;
+                const size_t hpb = g_kv_pager[r]->half_page_bytes;
+                spill_buf.assign((size_t)n_sp * pgb, 0u);
+                for (int sl_i = 0; sl_i < gx::tp2::kQsaSlots; ++sl_i) {
+                    const size_t card_sl = (size_t)r * (size_t)gx::tp2::kQsaSlots + (size_t)sl_i;
+                    int8_t *kpin = nullptr, *vpin = nullptr;
+                    __half *kspin = nullptr, *vspin = nullptr, *ipin = nullptr;
+                    slice_ptrs(card_sl, kpin, vpin, kspin, vspin, ipin);
+                    for (int k = 0; k < n_sp; ++k) {
+                        uint8_t* dst = spill_buf.data() + (size_t)k * pgb;
+                        std::memcpy(dst, kpin + (size_t)k * hpb, hpb);
+                        std::memcpy(dst + hpb, vpin + (size_t)k * hpb, hpb);
                     }
+                    if (!g_kv_pager[r]->host_put_pages_batch((uint32_t)sl_i, (uint32_t)p0,
+                                                             spill_buf.data(), n_sp, true))
+                        return false;
                 }
             }
         }
@@ -1873,10 +2200,15 @@ struct SessionStore {
         const int32_t ntok = (int32_t)ids.size();
         if (ntok > E.c[0].P.kv_max) return false;
 
-        // Already stored identically? Just refresh LRU timestamp (0 B written!).
+        // Already stored identically? Just refresh LRU/mtime timestamp (0 B written!).
         const int existing = find_exact(ids);
         if (existing >= 0) {
-            slots[(size_t)existing].last_used_ns = now_ns();
+            touch_slot_access(slots[(size_t)existing]);
+            if (has_disk && (disk_budget_bytes > 0 || ttl_days > 0)) {
+                const uint64_t lseq = acquire_slot(existing);
+                (void)prune_inactive(0);
+                release_slot_by_seq(lseq);
+            }
             stats.last_kvdat_bytes = 0;
             if (ms_out) *ms_out = 0.0;
             if (bytes_out) *bytes_out = 0;
@@ -1981,6 +2313,12 @@ struct SessionStore {
         h.last_used_ns = now_ns();
         h.header_hash = compute_header_hash(h);
 
+        // Stage 6 Wave 6.5: Lazy pre-save auto-pruning (TTL first, then oldest inactive until within budget).
+        if (has_disk) {
+            const uint64_t est_new_bytes = cur + (uint64_t)new_pages * (uint64_t)fl.frame_bytes;
+            (void)prune_inactive(est_new_bytes);
+        }
+
         const uint64_t seq_id = next_seq++;
         char fname[96];
         std::snprintf(fname, sizeof(fname), "sess_%016llx_%d_%llu.gxkv",
@@ -2076,7 +2414,21 @@ struct SessionStore {
                     const uint64_t foff =
                         (uint64_t)(start_frame + (uint32_t)(p0 - reuse_pages)) *
                         (uint64_t)fl.frame_bytes;
-                    if (!pwrite_all(kfd, io_buf.ptr, wr_bytes, foff)) return abort_kdat();
+                    bool w_ok = false;
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+                    if (kvdat_uring_enabled()) {
+                        w_ok = main_uring.write_all(kfd, io_buf.ptr, wr_bytes, foff, kdirect);
+                        if (w_ok && main_uring.active()) {
+                            stats.uring_bulk_writes++;
+                            stats.uring_sqpoll = main_uring.sqpoll_active();
+                        }
+                    } else {
+                        w_ok = pwrite_all(kfd, io_buf.ptr, wr_bytes, foff);
+                    }
+#else
+                    w_ok = pwrite_all(kfd, io_buf.ptr, wr_bytes, foff);
+#endif
+                    if (!w_ok) return abort_kdat();
                     kvdat_written_now += wr_bytes;
                 }
                 if (::fsync(kfd) != 0) return abort_kdat();
@@ -2199,6 +2551,8 @@ struct SessionStore {
         sl.lineage_id = lid;
         sl.token_hash = h.token_hash;
         sl.last_used_ns = h.last_used_ns;
+        sl.last_access_sec = now_epoch_sec();
+        sl.in_use = 0;
         sl.meta_bytes = has_disk ? cur : 0ULL;
         sl.seq_id = seq_id;
         sl.has_disk_file = has_disk_file;
@@ -2212,13 +2566,13 @@ struct SessionStore {
         // Enforce RAM byte budget first (demoting oldest RAM entries cleanly after flush_sync).
         if (ram_budget_bytes > 0) enforce_ram_budget(prot_idx);
 
-        // Enforce LRU max_slots AND max_bytes disk cap (never evicting the newly saved slot).
-        while ((int)slots.size() > max_slots ||
-               (has_disk && slots.size() > 1 && total_disk_bytes() > max_bytes)) {
+        // Enforce LRU max_slots (inactive slots only; skipped on disk when budget=0 && ttl=0).
+        const bool prune_enabled = !has_disk || (disk_budget_bytes > 0 || ttl_days > 0);
+        while (prune_enabled && (int)slots.size() > max_slots) {
             int evict = -1;
             uint64_t oldest_anc = UINT64_MAX;
             for (int i = 0; i < (int)slots.size(); ++i) {
-                if (i == prot_idx) continue;
+                if (i == prot_idx || is_slot_in_use((size_t)i)) continue;
                 const auto& s = slots[(size_t)i];
                 if (s.ntokens < ntok &&
                     std::memcmp(s.ids.data(), ids.data(), (size_t)s.ntokens * sizeof(int64_t)) == 0 &&
@@ -2228,17 +2582,26 @@ struct SessionStore {
                 }
             }
             if (evict < 0) {
-                uint64_t oldest = UINT64_MAX;
+                int64_t oldest_sec = INT64_MAX;
+                uint64_t oldest_ns = UINT64_MAX;
                 for (int i = 0; i < (int)slots.size(); ++i) {
-                    if (i == prot_idx) continue;
-                    if (slots[(size_t)i].last_used_ns < oldest) {
-                        oldest = slots[(size_t)i].last_used_ns;
+                    if (i == prot_idx || is_slot_in_use((size_t)i)) continue;
+                    const auto& s = slots[(size_t)i];
+                    if (s.last_access_sec < oldest_sec ||
+                        (s.last_access_sec == oldest_sec && s.last_used_ns < oldest_ns)) {
+                        oldest_sec = s.last_access_sec;
+                        oldest_ns = s.last_used_ns;
                         evict = i;
                     }
                 }
             }
             if (evict < 0) break;
-            evict_slot_at((size_t)evict);
+            uint64_t freed = 0;
+            evict_slot_at((size_t)evict, &freed);
+            if (has_disk) {
+                stats.pruned_sessions++;
+                stats.pruned_bytes += freed;
+            }
             if (evict < prot_idx) --prot_idx;
         }
 
@@ -2284,6 +2647,7 @@ struct SessionStore {
 
         // Prepare paged Tier-1/Tier-2/Tier-3 tables cleanly BEFORE restoring frames.
         auto prepare_pager = [&]() -> bool {
+            lazy_mounted_lineage_id = 0;
             if (!is_paged) return true;
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
                 if (!g_kv_pager[r]) return false;
@@ -2357,6 +2721,11 @@ struct SessionStore {
             stats.direct_io = direct;
 
             auto fail = [&]() -> bool {
+                if (is_paged) {
+                    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                        if (g_kv_pager[r]) g_kv_pager[r]->detach_lazy_kvdat();
+                    }
+                }
                 if (kfd >= 0) ::close(kfd);
                 if (fd >= 0) ::close(fd);
                 gc_ram_lineage(sl.lineage_id);
@@ -2390,6 +2759,28 @@ struct SessionStore {
             const uint64_t approx_ram =
                 round_up_4k(h.state_bytes) + (uint64_t)h.npages * (uint64_t)fl.frame_bytes;
             const bool warm_ram = (ram_budget_bytes > 0) && (approx_ram <= ram_budget_bytes);
+
+            // Stage 6 Wave 6.3 (HKV): Lazy on-demand cold-session open for spilled paged sessions.
+            // Mounts immutable .kvdat directly on each CardPager for [0..n_spill) so cold restore incurs
+            // 0 B Tier-3 scratch rewrites and 0 B permanent host RAM while preserving DIFF == 0.
+            bool lazy_ok = false;
+            if (is_paged && n_spill > 0 && !warm_ram && lazy_open_enabled() &&
+                g_kv_pager[0] && !g_kv_pager[0]->dram_only) {
+                lazy_ok = true;
+                const std::string kp = kvdat_path(h.lineage_id);
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    if (!g_kv_pager[r] ||
+                        !g_kv_pager[r]->attach_lazy_kvdat(
+                            kp, sl.page_map.data(), n_spill, fl.frame_bytes, fl.kv_off,
+                            fl.kv_slot_bytes, fl.kv_half_bytes, (int)gx::tp2::kQsaSlots)) {
+                        lazy_ok = false;
+                        break;
+                    }
+                }
+                if (!lazy_ok) {
+                    if (!prepare_pager()) return fail();
+                }
+            }
 
             std::shared_ptr<AlignedBlock> loaded_state_blk;
             if (warm_ram) {
@@ -2465,11 +2856,25 @@ struct SessionStore {
                     chunk_blk = AlignedBlock::alloc(rd_bytes);
                     if (chunk_blk) chunk_base = chunk_blk->ptr;
                 }
-                if (!pread_all(kfd, chunk_base, rd_bytes, foff)) return fail();
+                bool r_ok = false;
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+                if (kvdat_uring_enabled()) {
+                    r_ok = main_uring.read_all(kfd, chunk_base, rd_bytes, foff, kdirect);
+                    if (r_ok && main_uring.active()) {
+                        stats.uring_bulk_reads++;
+                        stats.uring_sqpoll = main_uring.sqpoll_active();
+                    }
+                } else {
+                    r_ok = pread_all(kfd, chunk_base, rd_bytes, foff);
+                }
+#else
+                r_ok = pread_all(kfd, chunk_base, rd_bytes, foff);
+#endif
+                if (!r_ok) return fail();
                 for (int fi = 0; fi < nf; ++fi)
                     fptrs[(size_t)fi] = chunk_base + (size_t)fi * fl.frame_bytes;
                 if (!install_frames_chunk(E, p0, nf, h.ntokens, h_idx, h.idx_nb, fptrs.data(),
-                                          n_spill))
+                                          n_spill, /*skip_spill_put=*/lazy_ok))
                     return fail();
                 if (chunk_blk) {
                     auto& rl = ram_lineages[sl.lineage_id];
@@ -2494,6 +2899,10 @@ struct SessionStore {
             ::close(kfd);
             kfd = -1;
             if (!finalize_pager()) return false;
+            if (lazy_ok) {
+                lazy_mounted_lineage_id = sl.lineage_id;
+                stats.lazy_cold_opens++;
+            }
 
             if (loaded_state_blk && !sl.ram_state) {
                 ram_used_bytes += loaded_state_blk->bytes;
@@ -2516,7 +2925,7 @@ struct SessionStore {
         }
         E.hist = sl.ids;
         set_pos(E, sl.ntokens);
-        sl.last_used_ns = now_ns();
+        touch_slot_access(sl);
         active_lineage_id = sl.lineage_id;
         active_flags = sl.flags;
         active_valid_pages = sl.ntokens / kToksPerPage;

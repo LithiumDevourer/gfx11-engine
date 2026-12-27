@@ -1015,8 +1015,17 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
             }
         }
         GXH(hipGetLastError());  // CKLAUNCH
-        // §45.2: fold the 7800X3D cold partial into routed/block_out, then let the caller run k_ar.
+        // §45.2 + Stage 6.5: fold Tier-2/3/4 cold partial into routed/block_out, then run k_ar.
         if (cpu_moe_on) {
+            if (nvme_moe_layer_on(P, L_idx)) {
+                gx::cpumoe::k_cpu_moe_wait_only<<<1, 32, 0, s>>>(P.cpu_moe, P.errflag);
+                GXH(hipGetLastError());  // CKLAUNCH
+                auto* cr = P.cpu_moe.ring;
+                gx::nvmemoe::launch_t4_moe((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt,
+                                           cr->t4_ring, cr->t4_vram_uc, cr->t4_hbuf, cr->t4_cap,
+                                           P.cpu_moe.pending_ep, P.mixed, cr->cold_out[0], 1, s);
+                GXH(hipGetLastError());  // CKLAUNCH
+            }
             if constexpr (gx::ActiveSpec::kTP == 1) {
                 if (fuse_ar) {
                     gx::cpumoe::k_cpu_moe_wait_add_t1<<<1, 256, 0, s>>>(
@@ -1069,8 +1078,17 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         GXH(hipGetLastError());  // CKLAUNCH
     }
     GXH(hipGetLastError());  // CKLAUNCH
-    // §45.2: same cold-partial fold on the unfused shared-expert path.
+    // §45.2 + Stage 6.5: same cold-partial fold on the unfused shared-expert path.
     if (cpu_moe_on) {
+        if (nvme_moe_layer_on(P, L_idx)) {
+            gx::cpumoe::k_cpu_moe_wait_only<<<1, 32, 0, s>>>(P.cpu_moe, P.errflag);
+            GXH(hipGetLastError());  // CKLAUNCH
+            auto* cr = P.cpu_moe.ring;
+            gx::nvmemoe::launch_t4_moe((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt,
+                                       cr->t4_ring, cr->t4_vram_uc, cr->t4_hbuf, cr->t4_cap,
+                                       P.cpu_moe.pending_ep, P.mixed, cr->cold_out[0], 1, s);
+            GXH(hipGetLastError());  // CKLAUNCH
+        }
         gx::cpumoe::k_cpu_moe_wait_add_t1<<<1, 256, 0, s>>>(P.cpu_moe, P.routed, P.block_out,
                                                            P.errflag);
         GXH(hipGetLastError());  // CKLAUNCH
@@ -1189,7 +1207,7 @@ inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* 
         if (P.rank == 0 && P.df2_tap != nullptr && !P.df2_tap_block_input) {
             for (int ti = 0; ti < P.df2_n_taps; ++ti) {
                 if (L == P.df2_tap_entry[ti]) {
-                    k_df2_tap_hc_mean_t1<<<grd(kEmbd, 256), 256, 0, s>>>(
+                    k_df2_tap_hc_mean_t1<<<grd(kEmbd >> 2, 256), 256, 0, s>>>(
                         P.R, P.df2_tap + (size_t)ti * (size_t)kEmbd);
                     break;
                 }
@@ -1201,7 +1219,7 @@ inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* 
         if (P.rank == 0 && P.df2_tap != nullptr && P.df2_tap_block_input) {
             for (int ti = 0; ti < P.df2_n_taps; ++ti) {
                 if (L == P.df2_tap_entry[ti]) {
-                    k_df2_tap_copy_t1<<<grd(kEmbd, 256), 256, 0, s>>>(
+                    k_df2_tap_copy_t1<<<grd(kEmbd >> 2, 256), 256, 0, s>>>(
                         P.mixed, P.df2_tap + (size_t)ti * (size_t)kEmbd);
                     break;
                 }

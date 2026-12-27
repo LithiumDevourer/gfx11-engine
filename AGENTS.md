@@ -1,20 +1,21 @@
 # AGENTS.md
 
-Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.1.2` as released under MIT.
+Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.2.0` as released under MIT.
 
 ## 1. Repo map and build targets
 
 ```text
 src/common/     model specs (ModelSpec), quant blocks, topology, host CPU pinning helpers
 src/core/       owned dispatch helpers (GX_KACQ_ENABLE builds)
-src/kernels/    decode, GEMV/WMMA, MoE, GDN/QSA state, rollback, TreeWY, CPU AVX-512 MoE
-src/prefill/    chunked WMMA prefill, h11p MoE, FlashQLA GDN, PLE io_uring reader
+src/cuda/       optional dlopen CUDA static expert sidecar (CuMoePool, PTX kernels)
+src/kernels/    decode, GEMV/WMMA, MoE, GDN/QSA state, rollback, TreeWY, PfBurst, CPU AVX-512 & AVX2 MoE
+src/prefill/    chunked WMMA prefill, h11p MoE, FlashQLA GDN, QSA+idx WMMA, PLE io_uring reader
 src/mtp/        MTP / DFlash-2 drafters, DICE PRNG, SAM drafting
-src/serve/      OpenAI HTTP server, tokenizer, sampler, KV pager (kv_tier3_pager.hpp), session store (kv_nvme_store.hpp)
+src/serve/      OpenAI HTTP server (continuous batching), tokenizer, sampler, NVMe P2P transport, KV pager, session store
 src/loader/     zero-copy GGUF loader, Ostinato planner
-tests/          engine binary source (tests/test_tp2_fast.hip), unit gates, probes
-tools/          build_tp2_fast.sh, commit_gate.sh, readelf_desc.py, tok.py
-docs/           SETUP, USAGE, BENCHMARKS, ARCHITECTURE
+tests/          engine binary source (tests/test_tp2_fast.hip), unit gates, standalone CUDA parity tests
+tools/          build_tp2_fast.sh, build_cuda_moe.sh, commit_gate.sh, readelf_desc.py, tok.py
+docs/           SETUP, USAGE, BENCHMARKS, ARCHITECTURE, ROADMAP
 ```
 
 The engine is one translation unit per model/topology target. Build with `./tools/build_tp2_fast.sh` using `ROCM_PATH` (default `/opt/rocm`) and `GPU_ARCH` (default `gfx1100`; comma-separated `gfx1100,gfx1101,gfx1102` for multi-arch).
@@ -34,7 +35,7 @@ GX_BUILD_TARGET=all ./tools/build_tp2_fast.sh          # serially builds all 3
 GPU_ARCH=gfx1100,gfx1101,gfx1102 ./tools/build_tp2_fast.sh
 ```
 
-The build compiles the host translation unit with `-march=x86-64-v3`; AVX-512 code is isolated in `noinline, target("avx512f,avx512bw,avx512vl,fma,f16c")` functions. Do not add `-mavx512*` to the global compile flags. Do not edit generated build output. There is no runtime `--tp` flag: topology and model are compile-time specs.
+The build compiles the host translation unit with `-march=x86-64-v3`; AVX-512 (`cpu_moe_avx512.hpp`) and AVX2+FMA+F16C (`cpu_moe_avx2.hpp`) kernels are isolated in `noinline, target(...)` functions behind runtime CPUID (`AVX-512 -> AVX2 -> scalar`). Do not add `-mavx512*` to the global compile flags. Do not edit generated build output. There is no runtime `--tp` flag: topology and model are compile-time specs.
 
 ## 2. Safe setup and preflight
 
@@ -63,10 +64,10 @@ Run these before any GPU work. Stop and report if a check fails instead of worki
    Both cards must report peer access. There is no non-P2P multi-GPU fallback. `gx_startup_preflight()` checks bidirectional `hipDeviceCanAccessPeer` + `hipDeviceEnablePeerAccess` and aborts before any shard is opened.
 
 4. **Model path**
-   Pass `--model <path>` (single `.gguf`, shard-1 `*-00001-of-0000N.gguf` with auto-discovery up to 8 shards, or a model dir). A unique sibling `*ngram*.gguf` PLE shard is auto-discovered when the main shard lacks `per_layer_token_embd.weight`; otherwise pass `--ngram <path>`. `GX_MODEL_S1`/`GX_MODEL_S2` and `--pack` are legacy shortcuts whose defaults point at one specific machine; do not rely on them. Confirm the files and their hashes match the intended checkpoint before benchmarking.
+   Pass `--model <path>` (single `.gguf`, shard-1 `*-00001-of-0000N.gguf` with auto-discovery up to 8 shards, or a model dir). A unique sibling `*ngram*.gguf` PLE shard is auto-discovered when the main shard lacks `per_layer_token_embd.weight`; otherwise pass `--ngram <path>`. `GX_MODEL_S1`/`GX_MODEL_S2` remains an explicit two-shard env override, while `--pack` is disabled in public builds (exits `2` and prompts for `--model`). Confirm the files and their hashes match the intended checkpoint before benchmarking.
 
 5. **NVMe KV tier path**
-   `--kv-auto <dir>` (alias `--kv-nvme-tier`) and `--kv-cache-dir <dir>` are opt-in and off by default, and they coexist in `v0.1.2`. Before enabling, confirm a dedicated non-OS directory on an `ext4`/`xfs` data NVMe with at least 4 GiB free and a sensible `--kv-cache-max-gib`:
+   `--kv-auto <dir>` (alias `--kv-nvme-tier`) and `--kv-cache-dir <dir>` are opt-in and off by default, and they coexist in `v0.2.0`. Before enabling, confirm a dedicated non-OS directory on an `ext4`/`xfs` data NVMe with at least 4 GiB free and a sensible `--kv-cache-max-gib`:
    ```sh
    df -h /mnt/nvme_scratch/gfx11-kv
    findmnt -T /mnt/nvme_scratch/gfx11-kv -o SOURCE,FSTYPE
@@ -139,11 +140,16 @@ Every change must pass all of the following on the target hardware before it is 
    - Exactness runs use `--adapt-every 0` so expert-residency swaps cannot perturb parity, or `--ostinato` (which defaults `--adapt-every` to `0`).
    - Quality-gated approximations (non-bit-exact kernels or KV formats) must stay within **`sym_KLD <= 1e-3`** (`0.001`) against the FP32 reference and pass long-context needle recall.
 
-7. **Portability selftests**
+7. **Portability, transport, batching & sidecar selftests**
    ```sh
    ./build/gfx11-qfn-tp2 --kv-guard-selftest
    ./build/gfx11-qfn-tp2 --cpu-moe-selftest
-   GX_CPU_MOE_NO_AVX512=1 ./build/gfx11-qfn-tp2 --cpu-moe-selftest
+   GX_CPU_MOE_FORCE_AVX2=1 ./build/gfx11-qfn-tp2 --cpu-moe-selftest
+   GX_CPU_MOE_NO_AVX512=1 GX_CPU_MOE_NO_AVX2=1 ./build/gfx11-qfn-tp2 --cpu-moe-selftest
+   ./build/gfx11-qfn-tp2 --nvme-p2p-selftest /mnt/nvme_scratch/gfx11-kv
+   ./build/gfx11-qfn-tp2 --model <shard1.gguf> --batch-selftest
+   # When build/libgx_cuda_moe.so is built:
+   ./build/gfx11-qfn-tp2 --model <shard1.gguf> --cuda-moe --cuda-moe-selftest
    ```
 
 ## 4. Core invariants
@@ -152,7 +158,7 @@ Every change must pass all of the following on the target hardware before it is 
 - **Topology guards.** Wrap every P2P / all-reduce path in `if constexpr (Spec::kTP > 1)`. `TP=1` must compile and run with zero peer traffic.
 - **Zero grid-arrival barriers in live decode.** Decode kernels are persistent and barrier-free; do not introduce grid-wide `atomicAdd` arrival counters or cooperative launches on the decode path.
 - **Register discipline.** Prefer smaller wave32 tiles and explicit `__launch_bounds__` over register-heavy fusions. Zero new spills is a hard gate, not a target.
-- **RDNA3 pager coherence.** Every wave writing evicted KV must execute `d_sys_rel_fence()` before the doorbell release; every wave reading staged KV must execute `d_sys_acq_fence()` after observing the acknowledgment. `__syncthreads()` alone does not drain per-wave store queues or invalidate per-CU caches.
+- **RDNA3 pager & `hipFile` P2P coherence.** Every wave writing evicted KV must execute `d_sys_rel_fence()` before the doorbell release; every wave reading staged KV must execute `d_sys_acq_fence()` after observing the acknowledgment. On `gfx1100`, `hipFile` AIS P2P DMA bypasses GL2/MALL cache coherence, so `CardPager::d_gather_vram` MUST be allocated with `hipExtMallocWithFlags(..., hipDeviceMallocUncached)` (`MTYPE_UC`).
 - **`has_spilled()` / index resolution.** `CardPager::has_spilled()` must check `identity_broken || spilled_after_rewind || session_t2_evicts > 0 || session_t3_flushes > 0` — never only `t3_flushes > 0` (write-back evictions enter DRAM with `t3_flushes == 0`). `SessionStore` extraction must resolve pages strictly Tier-1 VRAM -> Tier-2 `DramLru` -> Tier-3 NVMe. `--kv-dram-only` must latch `ENOMEM` rather than drop a committed page.
 - **No broken `gfx1100` PMCs.** Do not use `SQ_WAIT_INST_*` or `GL2C_HIT` performance counters as proof of anything on RDNA3; use `rocprofv3 --kernel-trace`, HIP events, and `rocm-smi` clocks/PPT instead.
 - **No greedy-only public benchmarks.** Published tables use Qwen's recommended Thinking ON/OFF sampling presets, report Combined and Think tok/s (Answer tok/s is recorded in raw logs and omitted from summary tables because short `<50`-token answer spans produce timing noise), and report `MAXRSS` and peak VRAM. Greedy is for private parity checks only.
@@ -166,7 +172,7 @@ Every change must pass all of the following on the target hardware before it is 
 
 These were measured and rejected on RDNA3; re-testing them without new evidence is wasted time.
 
-- **`GX_PF_AR_HOST=1` host-mapped prefill all-reduce.** Measured `+1,348 ms` regression on QFN 34K; the dead code was removed in `731a48f`. Do not reintroduce it.
+- **`GX_PF_AR_HOST=1` host-mapped prefill all-reduce.** Measured `+1,348 ms` regression on QFN 34K; the dead code was removed. Do not reintroduce it.
 - **Wall-clock prefill heuristics.** Branching prefill Window-0 size or kernel fusion on timing (`probe_ms < 28.0`) flipped Window 0 between `lm_W` and `Ccap`, introduced a 1-ULP AR/HC shift on tokens `0..2047`, and caused intermittent 34K QFN divergence. Window 0 is now the deterministic `min(n, lm_W)` + async `kQ=4096`.
 - **Dynamic on-the-fly `W4A4` repacking on stock GGUFs.** Repacking stock quantized weights to `iu4` per call fails both accuracy (`11–55×` over the `sym_KLD <= 1e-3` gate, breaks 34K needle recall) and wall clock (no gain, often slower than the direct path) on RDNA3. Offline pre-packed `W4A4` is an opt-in post-`v0.1.2` side track and not part of the stock-GGUF path.
 - **Symmetric BF16-truncating prefill all-reduce (`GX_PF_AR_SYM`).** Summing truncated BF16 terms degrades 4K `sym_KLD` by `2.84×` (`1.278e-2` vs. `4.507e-3`, well over the `1e-3` gate) and drops 34K needle recall; it also shows no gain over full-precision exchange.
@@ -174,11 +180,10 @@ These were measured and rejected on RDNA3; re-testing them without new evidence 
 - **`p2pUncached` all-reduce.** Micro-tuning the `T=1` AR path showed under 2.5 µs of headroom; uncached peer stores are not faster and complicate ordering.
 - **Own-VRAM peer-BAR reads.** Reading the peer card's VRAM through BAR on ROCm 10.2 is pathologically slow (`1.0/65.0` measured); posted P2P writes are the supported exchange path.
 - **GDN `qkv+conv` fusion.** Fusing the QKV projection with the conv step in decode increases VGPR pressure and slows the kernel (`+1.09 ms/tok` measured on the target shape). Keep them separate.
-- **`PfBurst v1` / `PfBurst v2` as written.** v1 was slower and non-bit-exact; v2 passed its unit arms but failed the 35B `edit_spec_4` 0-diff + speedup gate and is archived in plans, not committed. The shipped file-edit path is `SAM + DFlash-2`.
 - **SMT sibling oversubscription on CPU-MoE.** Spawning `logical_cpus` workers (14 on the 8-core 7800X3D) thrashes shared threads; `host_phys_core_cpus()` pins one worker per physical core.
 - **`--cpu-moe-skip-core0` as a default.** In the `v0.1.2` 108-run A/B it regressed median decode by `3.73%` across 12/12 cells and worsened `tok_p99` by `2.47%`; keep it strictly opt-in.
 - **`GX_DF2_Q4_REPACK=0` on Arm B, `IQ3_S` 2-row AVX-512 CPU dot, `bp4` `lm_head` on VRAM-starved QFN packs, and `kRPW=4` on `k_moe_gu_iqn_2d_w7a`.** All measured slower or KLD-regressing during `v0.1.2` development and were rejected.
 
 ## 6. Benchmarks and claims
 
-Follow [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The `v0.1.2` dataset is published: 261 trials, 11/11 fixed-seed DICE parity, 0 `io_err`, 0 `dup_writes`, 0 new `dmesg gcvm`. Do not invent numbers. Competitor throughput on identical hardware is not yet measured for `v0.1.2`; those cells are `[TBD]`, while competitor host RAM / VRAM is measured in the memory shootout. Any change that intends to alter a published number needs pre/post raw logs, `MAXRSS`, peak VRAM, and the exact CLI command. Comparisons must run on identical hardware, identical model files, and identical sampling settings against the same competitor builds (`Carnelian`, `Strata-rdna3`, `Crimson`, `llama.cpp` ROCm/Vulkan).
+Follow [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The `v0.2.0` dataset (92 new trials + 261 carried-forward `v0.1.2` baseline trials) passed fixed-seed DICE parity, `0` `io_err`, `0` `dup_writes`, `0` new `dmesg gcvm`, `SPILL_SUM == 82`, and `STRAY_NON_AVX512_SYMS == 0`. Do not invent numbers. Competitor throughput on identical hardware is not yet measured; those cells remain `[TBD]`, while competitor host RAM / VRAM is measured in Suite G. Any change that intends to alter a published number needs pre/post raw logs, `MAXRSS`, peak VRAM, and the exact CLI command. Comparisons must run on identical hardware, identical model files, and identical sampling settings against the same competitor builds (`Carnelian`, `Strata-rdna3`, `Crimson`, `llama.cpp` ROCm/Vulkan).

@@ -1353,6 +1353,83 @@ static inline bool launch_ple_b(const Args& P0, int T, BatchSpace& S, hipStream_
     }
 }
 
+// Roadmap v6 Phase 4 (§54, v0.2.1): Multi-slot PLE conv (`dim3(grd(kD, 64), T)`, 64 thr, 0 spills).
+// Each `t = blockIdx.y` updates its own `ms.slots[ms.slot_t[t]].ple_hist` with 0-ULP T=1 FMA order.
+template <typename Spec>
+__global__ void __launch_bounds__(64, 8)
+k_ple_conv_ms(const __half* __restrict__ w, MultiSlotDesc ms,
+              const float* __restrict__ xn_t, const float* __restrict__ gated_t,
+              float* __restrict__ R_t) {
+    GX_KACQ();
+    static constexpr int kD = Spec::kD;
+    const int t = (int)blockIdx.y;
+    const int sid = ms.slot_t[t];
+    float* ple_hist = ms.slots[sid].ple_hist;
+    for (int c = (int)(threadIdx.x + blockIdx.x * blockDim.x); c < kD;
+         c += (int)(blockDim.x * gridDim.x)) {
+        const float w0 = __half2float(w[c * 4 + 0]);
+        const float w1 = __half2float(w[c * 4 + 1]);
+        const float w2 = __half2float(w[c * 4 + 2]);
+        const float w3 = __half2float(w[c * 4 + 3]);
+        float* h = ple_hist + (size_t)c * kPleHist;
+        const float h0 = h[0], h1 = h[1], h2 = h[2], h3 = h[3], h4 = h[4];
+        const float h5 = h[5], h6 = h[6], h7 = h[7], h8 = h[8];
+        const float cur = xn_t[(size_t)t * kD + c];
+        float s = fmaf(w0, h0, 0.0f);
+        s = fmaf(w1, h3, s);
+        s = fmaf(w2, h6, s);
+        s = fmaf(w3, cur, s);
+        h[0] = h1; h[1] = h2; h[2] = h3; h[3] = h4;
+        h[4] = h5; h[5] = h6; h[6] = h7; h[7] = h8; h[8] = cur;
+        R_t[(size_t)t * kD + c] += gated_t[(size_t)t * kD + c] + silu_f(s);
+    }
+}
+
+template <typename Spec, int TB>
+static inline void launch_ple_ms_tb(const Args& P0, BatchSpace& S, const MultiSlotDesc& ms,
+                                    hipStream_t s) {
+    if (P0.ple_key_dm >= 0) {
+        const int8_t* Wq = (const int8_t*)P0.ple_key;
+        const float2* Wdm = (const float2*)(Wq + gxi::i8soa_codes_bytes(Spec::kD, Spec::kEmbd));
+        const size_t smem = (size_t)TB * 16u * sizeof(gxi::BlockQ8_1);
+        const int coop = (gx::s1_mask() & 2) ? 1 : 0;
+        if (P0.ple_key_dm)
+            k_gemv_i8soa_b<1, TB><<<grd(Spec::kD, 8), 256, smem, s>>>(
+                Wq, Wdm, S.ple_emb, S.hc_xn, Spec::kD, Spec::kEmbd, Spec::kEmbd, Spec::kD, coop);
+        else
+            k_gemv_i8soa_b<0, TB><<<grd(Spec::kD, 8), 256, smem, s>>>(
+                Wq, Wdm, S.ple_emb, S.hc_xn, Spec::kD, Spec::kEmbd, Spec::kEmbd, Spec::kD, coop);
+    } else {
+        k_ple_key_q2_b<Spec, TB><<<grd(Spec::kD, 8), 256, 0, s>>>(
+            (const uint8_t*)P0.ple_key, S.ple_emb, S.hc_xn);
+    }
+    k_ple_value_b<Spec, TB><<<grd(Spec::kEmbd, 8), 256, 0, s>>>(
+        (const uint16_t*)P0.ple_value, S.ple_emb, S.mixed);
+    k_ple_norm_score_gate_b<Spec><<<dim3(Spec::kHc, TB), 256, 0, s>>>(
+        S.R, S.hc_xn, (const float*)P0.ple_nq, (const float*)P0.ple_nk, S.rs_t);
+    k_ple_bcast_norm_b<Spec><<<dim3(Spec::kHc, TB), 256, 0, s>>>(
+        S.mixed, S.rs_t, (const float*)P0.ple_nc, S.gate_t, S.xn_t);
+    k_ple_conv_ms<Spec><<<dim3(grd(Spec::kD, 64), TB), 64, 0, s>>>(
+        (const __half*)P0.ple_conv, ms, S.xn_t, S.gate_t, S.R);
+    GXH(hipGetLastError());
+}
+
+template <typename Spec>
+static inline bool launch_ple_ms_b(const Args& P0, int T, BatchSpace& S, const MultiSlotDesc& ms,
+                                   hipStream_t s) {
+    if (T < 2 || T > kMaxBatchSlots) return false;
+    switch (T) {
+        case 2: launch_ple_ms_tb<Spec, 2>(P0, S, ms, s); return true;
+        case 3: launch_ple_ms_tb<Spec, 3>(P0, S, ms, s); return true;
+        case 4: launch_ple_ms_tb<Spec, 4>(P0, S, ms, s); return true;
+        case 5: launch_ple_ms_tb<Spec, 5>(P0, S, ms, s); return true;
+        case 6: launch_ple_ms_tb<Spec, 6>(P0, S, ms, s); return true;
+        case 7: launch_ple_ms_tb<Spec, 7>(P0, S, ms, s); return true;
+        case 8: launch_ple_ms_tb<Spec, 8>(P0, S, ms, s); return true;
+        default: return false;
+    }
+}
+
 // ============================================================================
 // Bit 5: Batched `--qsa-indexer 1` + Single-Launch Sparse Split-KV QSA Attention
 // ============================================================================
@@ -1703,6 +1780,173 @@ static inline bool launch_qsa_idx_b(Args* Pt, int T, const LayerAddr& A, BatchSp
         S.qsa_part_b, S.qg, S.attn_o, attn_o_q8);
     GXH(hipGetLastError());
     return true;
+}
+
+// Roadmap v6 Phase 4 (§54, v0.2.1): Multi-slot QSA block-4 ReLU indexer kernels (0 spills).
+template <typename Spec>
+__global__ void __launch_bounds__(128, 4)
+k_idx_k_append_ms(MultiSlotDesc ms, int isl, int idx_blocks, const float* __restrict__ ktmp_t,
+                  const float* __restrict__ gamma, const int* __restrict__ pos_t) {
+    GX_KACQ();
+    static constexpr int kD = Spec::kIdxDim;
+    const int tt = (int)blockIdx.x;
+    const int t = (int)threadIdx.x;
+    const int pos = pos_t[tt];
+    const int sid = ms.slot_t[tt];
+    const SlotDevState& st = ms.slots[sid];
+    __half* pool = st.idx_pool + (size_t)isl * (size_t)(idx_blocks + 1) * kD;
+    float* dead = st.idx_dead + (size_t)isl * kD;
+    float* tail = st.idx_tail + (size_t)isl * 3 * kD;
+
+    const float* kraw = ktmp_t + (size_t)tt * kD;
+    const float v = __half2float(__float2half_rn(kraw[t]));
+    const int pb = pos & 3;
+    if (pos > 0 && pb < 3) {
+        tail[pb * kD + t] = v;
+        return;
+    }
+    const float s = (pos == 0)
+                        ? (4.0f * v)
+                        : (((tail[0 * kD + t] + tail[1 * kD + t]) + tail[2 * kD + t]) + v);
+    const float mean = s * 0.25f;
+    __shared__ float sm[kD];
+    sm[t] = mean * mean;
+    __syncthreads();
+    for (int q = kD >> 1; q > 0; q >>= 1) { if (t < q) sm[t] += sm[t + q]; __syncthreads(); }
+    const float r = rsqrtf(sm[0] * (1.0f / (float)kD) + kRmsEps);
+    sm[t] = r * mean * gamma[t];
+    __syncthreads();
+    if (t < (kNrot >> 1)) {
+        const int i = t, j = t + (kNrot >> 1);
+        const int rp = (pos == 0) ? 0 : (4 * (pos >> 2));
+        const float th = (float)rp * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const float cs = __cosf(th), sn = __sinf(th);
+        const float a = sm[i], b = sm[j];
+        sm[i] = a * cs - b * sn;
+        sm[j] = a * sn + b * cs;
+    }
+    __syncthreads();
+    const int b = pos >> 2;
+    pool[(size_t)b * kD + t] = __float2half(sm[t]);
+    if (pos == 0) dead[t] = sm[t];
+}
+
+template <typename Spec>
+__global__ void __launch_bounds__(128, 4)
+k_idx_score_fast_ms(MultiSlotDesc ms, int isl, const float* __restrict__ q_t, int nbmax,
+                    const int* __restrict__ pos_t, float* __restrict__ score_t) {
+    GX_KACQ();
+    static constexpr int kH = Spec::kIdxHeads;
+    static constexpr int kD = Spec::kIdxDim;
+    static_assert(kH == 4 && kD == 128, "k_idx_score_fast_ms expects 4 heads x 128 dim");
+
+    const int tt = (int)blockIdx.y;
+    const int n_kv = pos_t[tt] + 1;
+    if (n_kv <= Spec::kIdxWidth) return;
+    const int nb = (n_kv + 3) >> 2;
+    const int bend = (nb < nbmax) ? nb : nbmax;
+
+    const int sid = ms.slot_t[tt];
+    const SlotDevState& st = ms.slots[sid];
+    const __half* pool = st.idx_pool + (size_t)isl * (size_t)(nbmax + 1) * 128;
+    const float* dead = st.idx_dead + (size_t)isl * 128;
+
+    __shared__ float sq[4][129];
+    __shared__ __align__(16) __half sk[32][136];
+    const int tid = (int)threadIdx.x;
+    const float* qt = q_t + (size_t)tt * (kH * kD);
+    sq[0][tid] = qt[tid];
+    sq[1][tid] = qt[128 + tid];
+    sq[2][tid] = qt[256 + tid];
+    sq[3][tid] = qt[384 + tid];
+    __syncthreads();
+
+    const int j = tid >> 2;
+    const int h = tid & 3;
+    const int stride_blk = (int)gridDim.x * 32;
+    for (int b0 = (int)blockIdx.x * 32; b0 < bend; b0 += stride_blk) {
+        const int nblk = (bend - b0 < 32) ? (bend - b0) : 32;
+        const uint4* src = (const uint4*)(pool + (size_t)b0 * 128);
+        const int nu4 = nblk * 16;
+        for (int u = tid; u < nu4; u += 128) ((uint4*)sk[u >> 4])[u & 15] = src[u];
+        __syncthreads();
+
+        const int b = b0 + j;
+        float r = 0.0f;
+        bool part = false;
+        const bool act = (j < nblk && b < bend);
+        if (act) {
+            part = (b == nb - 1) && ((n_kv & 3) != 0);
+            float d = 0.0f;
+            if (part) {
+                for (int i = 0; i < 128; ++i) d = fmaf(sq[h][i], dead[i], d);
+            } else {
+                const __half* kk = sk[j];
+                for (int i = 0; i < 128; ++i) d = fmaf(sq[h][i], __half2float(kk[i]), d);
+            }
+            r = fmaxf(d, 0.0f);
+        }
+        const float r1 = __shfl_down(r, 1);
+        const float r2 = __shfl_down(r, 2);
+        const float r3 = __shfl_down(r, 3);
+        if (act && h == 0) {
+            const float s = ((r + r1) + r2) + r3;
+            score_t[(size_t)tt * nbmax + b] = part ? (s + 1e9f) : s;
+        }
+        __syncthreads();
+    }
+}
+
+template <typename Spec>
+static inline bool launch_qsa_idx_ms_b(Args* Pt, int T, const LayerAddr& A, BatchSpace& S,
+                                       const MultiSlotDesc& ms, int L, hipStream_t s,
+                                       gxi::BlockQ8_1* attn_o_q8 = nullptr,
+                                       bool skip_qk_gemv = false) {
+    if (T < 2 || T > kMaxBatchSlots) return false;
+    if (!A.idxq8.q || !A.idxk8.q) return false;
+    if (!S.idx_q_t || !S.idx_ktmp_t || !S.idx_sel_t || !S.idx_nsel_t || !S.aux_isc) return false;
+    if (Pt[0].idx_blocks <= 0) return false;
+
+    const int qdim = Spec::kIdxHeads * Spec::kIdxDim;
+    const int kdim = Spec::kIdxDim;
+    const int isl = L / Spec::kQsaInterval;
+    float* ktmp_L = S.idx_ktmp_t + (size_t)isl * (size_t)S.maxt * (size_t)kdim;
+
+    if (!skip_qk_gemv) {
+        if (!tq8_b(A.idxq8, S.mixed, S.idx_q_t, qdim, Spec::kEmbd, T, Spec::kEmbd, qdim, s))
+            return false;
+        if (!tq8_b(A.idxk8, S.mixed, ktmp_L, kdim, Spec::kEmbd, T, Spec::kEmbd, kdim, s))
+            return false;
+    }
+
+    k_idx_q_b<Spec><<<dim3(Spec::kIdxHeads, T), Spec::kIdxDim, 0, s>>>(
+        S.idx_q_t, (const float*)A.idx_qn, S.pos);
+    k_idx_k_append_ms<Spec><<<T, Spec::kIdxDim, 0, s>>>(
+        ms, isl, Pt[0].idx_blocks, ktmp_L, (const float*)A.idx_kn, S.pos);
+
+    const int nbmax = Pt[0].idx_blocks > 0 ? Pt[0].idx_blocks : 1;
+    const int sblk = ((nbmax + 31) / 32 < 768) ? ((nbmax + 31) / 32) : 768;
+    const int g_sc = sblk > 0 ? sblk : 1;
+    k_idx_score_fast_ms<Spec><<<dim3(g_sc, T), 128, 0, s>>>(
+        ms, isl, S.idx_q_t, nbmax, S.pos, S.aux_isc);
+
+    int* sel_base = (int*)S.idx_sel_t;
+    if (!w6c_idx::launch_idx_select_1blk<Spec>(
+            S.aux_isc, nbmax, Spec::kIdxWidth, S.pos, sel_base, S.idx_nsel_t, T, 2056, s)) {
+        for (int t = 0; t < T; ++t) {
+            w4f_prod::launch_idx_select_cd<Spec>(
+                S.aux_isc + (size_t)t * nbmax, nbmax, Spec::kIdxWidth, S.pos + t,
+                sel_base + (size_t)t * 2056, S.idx_nsel_t + t, Pt[0].errflag, s);
+        }
+    }
+
+    if (s50_fast::launch_qsa_attn_gqa8_ms<Spec>(
+            Pt[0], ms, isl, T, S.qg, S.pos, sel_base, S.idx_nsel_t, 2056, S.qsa_part_b, S.attn_o,
+            attn_o_q8, s)) {
+        GXH(hipGetLastError());
+        return true;
+    }
+    return false;
 }
 
 }  // namespace d1_batch

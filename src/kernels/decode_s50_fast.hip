@@ -5439,4 +5439,556 @@ static inline bool launch_qsa_attn_gqa8_s50(const Args& P, int T, const float* q
     return false;
 }
 
+// ============================================================================
+// 10. Roadmap v6 Phase 4 (§54, v0.2.1): Zero-Spill Multi-Slot Decode Kernels
+//     - Strictly additive: existing B==1 / spec kernels above are 100% untouched.
+//     - 0-ULP bit-identical to T=1 on QFN TP=2, 35B TP=2, and 35B TP=1!
+// ============================================================================
+
+// Parallel multi-slot GDN Conv + Alpha/Beta (`dim3(kConvBlks + kLocVHeads, T)`, 256 thr).
+// Each `t = blockIdx.y` updates its own `ms.slots[ms.slot_t[t]].conv_base + L * kGdnQkvLoc * 4`
+// with locked `conv4_dot_exact` and computes `s50_gdn_ab_block<Spec, 1>` in parallel across slots.
+template <typename Spec>
+__global__ void __launch_bounds__(256, 4)
+k_gdn_conv_ab_ms(Args P, MultiSlotDesc ms, int L, const float* __restrict__ mixed_t,
+                 const float* __restrict__ qkv_t, float* __restrict__ y_t,
+                 float* __restrict__ bo_t) {
+    GX_KACQ();
+    static constexpr int kConvBlks = (Spec::kGdnQkvLoc + 255) / 256;
+    const int bx  = (int)blockIdx.x;
+    const int t   = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    if (bx >= kConvBlks) {
+        const int lv = bx - kConvBlks;
+        s50_gdn_ab_block<Spec, 1>((const uint16_t*)P.lay[0].alpha, (const uint16_t*)P.lay[0].beta,
+                                  (const float*)P.lay[0].ssm_a, (const float*)P.lay[0].dt,
+                                  mixed_t + (size_t)t * (size_t)Spec::kEmbd,
+                                  bo_t + (size_t)t * (size_t)Spec::kEmbd, lv, tid);
+        return;
+    }
+    const int c = bx * 256 + tid;
+    if (c >= Spec::kGdnQkvLoc) return;
+    const int sid = ms.slot_t[t];
+    float* conv_st = ms.slots[sid].conv_base + (int64_t)L * (int64_t)Spec::kGdnQkvLoc * 4;
+    const float* w = (const float*)P.lay[0].conv + (size_t)c * 4u;
+    float* h = conv_st + (size_t)c * 4u;
+    const float x = qkv_t[(size_t)t * (size_t)Spec::kGdnQkvLoc + (size_t)c];
+    const float s = conv4_dot_exact(w[0], h[0], w[1], h[1], w[2], h[2], w[3], x);
+    h[0] = h[1]; h[1] = h[2]; h[2] = x;
+    y_t[(size_t)t * (size_t)Spec::kGdnQkvLoc + (size_t)c] = silu_f(s);
+}
+
+static __device__ unsigned g_s50_gdn8_ms_done[kMaxBatchSlots * gx::kMaxLocVHeads];
+
+// Parallel multi-slot 8-split 64-thread GDN SSM (`dim3(kLocVHeads, 8, T)`, 64 thr, 0 spills).
+// Each `t = blockIdx.z` runs 1 independent step on its own `ms.slots[ms.slot_t[t]].ssm_base`,
+// using per-(t, lv) claim/done atomic counter (zero arrival barriers, GUARDRAILS §1.3).
+template <typename Spec>
+__global__ void __launch_bounds__(64, 8)
+k_gdn_ssm_split8_ms(Args P, MultiSlotDesc ms, int L, const float* __restrict__ z_t,
+                    const float* __restrict__ y_t, float* __restrict__ ssm_o_t,
+                    const float* __restrict__ bo_t, gxi::BlockQ8_1* __restrict__ ssm_o_q8) {
+    GX_KACQ();
+    static constexpr int HD = Spec::kGdnHeadDim;
+    static constexpr int RN = 32;
+    static constexpr int kKOff = Spec::kLocQkHeads * HD;
+    static constexpr int kVOff = 2 * Spec::kLocQkHeads * HD;
+    static_assert(HD == 128 && Spec::kLocVHeads <= gx::kMaxLocVHeads, "k_gdn_ssm_split8_ms geometry");
+
+    const int lv    = (int)blockIdx.x;
+    const int split = (int)blockIdx.y;  // 0..7
+    const int t     = (int)blockIdx.z;  // 0..T-1
+    const int lqh   = lv % Spec::kLocQkHeads;
+    const int tid   = (int)threadIdx.x;  // 0..63
+    const int wp    = tid >> 5;
+    const int lane  = tid & 31;
+    const int hww   = lane >> 4;
+    const int hl    = lane & 15;
+    const int hw    = wp * 2 + hww;
+    const int col   = split * 16 + hl;
+    const int r0    = hw * RN;
+
+    const int sid = ms.slot_t[t];
+    float* S = ms.slots[sid].ssm_base +
+               ((int64_t)L * (int64_t)Spec::kLocVHeads + (int64_t)lv) * (int64_t)HD * (int64_t)HD;
+
+    float sr[RN];
+#pragma unroll
+    for (int r = 0; r < RN; ++r) sr[r] = S[(size_t)(r0 + r) * (size_t)HD + (size_t)col];
+
+    __shared__ float sk[HD];
+    __shared__ float sq[HD];
+    __shared__ float sm_k[64];
+    __shared__ float sm_q[64];
+    __shared__ float sb2[2];
+    __shared__ float sh_kv[16];
+    __shared__ float sh_out[16];
+
+    const float* yt = y_t + (size_t)t * (size_t)Spec::kGdnQkvLoc;
+    const float k0 = yt[kKOff + (size_t)lqh * HD + tid];
+    const float k1 = yt[kKOff + (size_t)lqh * HD + tid + 64];
+    const float q0 = yt[(size_t)lqh * HD + tid];
+    const float q1 = yt[(size_t)lqh * HD + tid + 64];
+    sm_k[tid] = mul_rn_f32(k0, k0) + mul_rn_f32(k1, k1);
+    sm_q[tid] = mul_rn_f32(q0, q0) + mul_rn_f32(q1, q1);
+    lds_barrier();
+    {
+        const float* sm = (wp == 0) ? sm_k : sm_q;
+        float x = sm[lane] + sm[lane + 32];
+        x += __shfl_down(x, 16, 32);
+        x += __shfl_down(x,  8, 32);
+        x += __shfl_down(x,  4, 32);
+        x += __shfl_down(x,  2, 32);
+        x += __shfl_down(x,  1, 32);
+        if (lane == 0) sb2[wp] = rsqrtf(x + kRmsEps);
+    }
+    lds_barrier();
+    const float rsk = sb2[0];
+    const float rsq = sb2[1];
+    sk[tid]      = k0 * rsk;
+    sk[tid + 64] = k1 * rsk;
+    sq[tid]      = q0 * rsq;
+    sq[tid + 64] = q1 * rsq;
+    lds_barrier();
+
+    const float beta = bo_t[(size_t)t * (size_t)Spec::kEmbd + (size_t)lv];
+    const float g    = __expf(bo_t[(size_t)t * (size_t)Spec::kEmbd + (size_t)Spec::kLocVHeads + (size_t)lv]);
+
+    if (wp == 0) {
+        float a0 = 0.0f;
+        if (hww == 0) {
+#pragma unroll
+            for (int r = 0; r < RN; ++r) a0 = fmaf(sr[r], sk[r], a0);
+        }
+        const float from0 = __shfl_up(a0, 16, 32);
+        if (hww == 1) {
+            float a1 = from0;
+#pragma unroll
+            for (int r = 0; r < RN; ++r) a1 = fmaf(sr[r], sk[32 + r], a1);
+            sh_kv[hl] = a1;
+        }
+    }
+    lds_barrier();
+    if (wp == 1) {
+        float a2 = 0.0f;
+        if (hww == 0) {
+            a2 = sh_kv[hl];
+#pragma unroll
+            for (int r = 0; r < RN; ++r) a2 = fmaf(sr[r], sk[64 + r], a2);
+        }
+        const float from2 = __shfl_up(a2, 16, 32);
+        if (hww == 1) {
+            float a3 = from2;
+#pragma unroll
+            for (int r = 0; r < RN; ++r) a3 = fmaf(sr[r], sk[96 + r], a3);
+            sh_kv[hl] = a3;
+        }
+    }
+    lds_barrier();
+    const float kv = sh_kv[hl];
+    const float delta = (yt[kVOff + (size_t)lv * HD + (size_t)col] - g * kv) * beta;
+
+#pragma unroll
+    for (int r = 0; r < RN; ++r) sr[r] = fmaf(g, sr[r], sk[r0 + r] * delta);
+
+    if (wp == 0) {
+        float a0 = 0.0f;
+        if (hww == 0) {
+#pragma unroll
+            for (int r = 0; r < RN; ++r) a0 = fmaf(sr[r], sq[r], a0);
+        }
+        const float from0 = __shfl_up(a0, 16, 32);
+        if (hww == 1) {
+            float a1 = from0;
+#pragma unroll
+            for (int r = 0; r < RN; ++r) a1 = fmaf(sr[r], sq[32 + r], a1);
+            sh_out[hl] = a1;
+        }
+    }
+    lds_barrier();
+    if (wp == 1) {
+        float a2 = 0.0f;
+        if (hww == 0) {
+            a2 = sh_out[hl];
+#pragma unroll
+            for (int r = 0; r < RN; ++r) a2 = fmaf(sr[r], sq[64 + r], a2);
+        }
+        const float from2 = __shfl_up(a2, 16, 32);
+        if (hww == 1) {
+            float a3 = from2;
+#pragma unroll
+            for (int r = 0; r < RN; ++r) a3 = fmaf(sr[r], sq[96 + r], a3);
+            ssm_o_t[(size_t)t * (size_t)Spec::kGdnGateLoc + (size_t)lv * HD + (size_t)col] =
+                a3 * rsqrtf((float)HD);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < RN; ++r) S[(size_t)(r0 + r) * (size_t)HD + (size_t)col] = sr[r];
+
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    __shared__ int sh_last;
+    const int done_idx = t * gx::kMaxLocVHeads + lv;
+    if (tid == 0) {
+        const unsigned prev = __hip_atomic_fetch_add(&g_s50_gdn8_ms_done[done_idx], 1u,
+                                                     __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (prev == 7u) {
+            __hip_atomic_store(&g_s50_gdn8_ms_done[done_idx], 0u, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_AGENT);
+            sh_last = 1;
+        } else {
+            sh_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!sh_last) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+    const float* vh = (const float*)P.lay[0].ssm_norm;
+    const size_t off = (size_t)t * (size_t)Spec::kGdnGateLoc + (size_t)lv * HD;
+    const float o0 = ssm_o_t[off + tid];
+    const float o1 = ssm_o_t[off + tid + 64];
+    sm_k[tid] = mul_rn_f32(o0, o0) + mul_rn_f32(o1, o1);
+    lds_barrier();
+    if (wp == 0) {
+        float x = sm_k[lane] + sm_k[lane + 32];
+        x += __shfl_down(x, 16, 32);
+        x += __shfl_down(x,  8, 32);
+        x += __shfl_down(x,  4, 32);
+        x += __shfl_down(x,  2, 32);
+        x += __shfl_down(x,  1, 32);
+        if (lane == 0) sb2[1] = rsqrtf(x / (float)HD + kRmsEps);
+    }
+    lds_barrier();
+    const float r = sb2[1];
+    const float so0 = o0 * r * vh[tid]      * sigm_f(z_t[off + tid]);
+    const float so1 = o1 * r * vh[tid + 64] * sigm_f(z_t[off + tid + 64]);
+    ssm_o_t[off + tid]      = so0;
+    ssm_o_t[off + tid + 64] = so1;
+    if (ssm_o_q8) {
+        gxi::ibq_make_reg_warp(so0, ssm_o_q8 + ((off + tid) >> 5), lane);
+        gxi::ibq_make_reg_warp(so1, ssm_o_q8 + ((off + tid + 64) >> 5), lane);
+    }
+}
+
+// Parallel multi-slot 16-split NH=4 QSA Attention (`dim3(16, kHGrps * kLocKvHeads, T)`, 256 thr).
+// Block-uniform slot KV base pointers live in SGPRs (0 extra VGPRs, 0 spills, 6.6 KB LDS).
+// 0-ULP bit-identical to `k_qsa_attn_gqa8_s50` on both GQA-8 (35B TP=2/TP=1) and GQA-12 (QFN).
+template <typename Spec>
+__global__ void __launch_bounds__(256, 4)
+k_qsa_attn_gqa8_ms(Args P, MultiSlotDesc ms, int ql, const float* __restrict__ qg_t,
+                   const int* __restrict__ pos_t, const int* __restrict__ sel_base,
+                   const int* __restrict__ nsel_t, int sel_stride, float* __restrict__ part_base) {
+    GX_KACQ();
+    static constexpr int HD = Spec::kQsaHeadDim;
+    static constexpr int NH = 4;
+    static constexpr int kHGrps = Spec::kGqaRatio / NH;
+    static constexpr int kChunk = 128;
+    static_assert(HD == 256 && (Spec::kGqaRatio == 8 || Spec::kGqaRatio == 12) && Spec::kLocKvHeads <= 2,
+                  "k_qsa_attn_gqa8_ms expects GQA-8 or GQA-12");
+
+    const int si    = (int)blockIdx.x;
+    const int by    = (int)blockIdx.y;
+    const int kvh   = (kHGrps == 2) ? (by >> 1) : (by / kHGrps);
+    const int hgrp  = (kHGrps == 2) ? (by & 1)  : (by - kvh * kHGrps);
+    const int t     = (int)blockIdx.z;
+    const int hbase = kvh * Spec::kGqaRatio + hgrp * NH;
+    const int tid   = (int)threadIdx.x;
+    const int wid   = tid >> 5;
+    const int lane  = tid & 31;
+    const int grp   = tid >> 6;
+
+    const int nsel   = (nsel_t != nullptr) ? nsel_t[t] : -1;
+    const int sparse = (nsel > 0) ? 1 : 0;
+    const int n      = sparse ? nsel : (pos_t[t] + 1);
+    const int* sel   = sparse ? (sel_base + (size_t)t * (size_t)sel_stride) : nullptr;
+    const int span   = (n + kS50QsaSplits - 1) / kS50QsaSplits;
+    const int n_act  = (n + span - 1) / span;
+    const int s0     = si * span;
+    const float* qg  = qg_t + (size_t)t * (size_t)Spec::kQsaQLoc;
+    float* tpart     = part_base + (size_t)t * (size_t)Spec::kLocQHeads * (size_t)kS50QsaSplits * (size_t)(2 + HD);
+
+    if (si >= n_act) {
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            float* p = tpart + ((size_t)(hbase + h) * (size_t)kS50QsaSplits + (size_t)si) * (2 + HD);
+            p[2 + tid] = 0.0f;
+            if (tid == 0) { p[0] = -1e30f; p[1] = 0.0f; }
+        }
+        return;
+    }
+
+    // Resolve this slot's QSA layer pointers once per block (uniform -> SGPRs, 0 VGPR overhead).
+    const int sid = ms.slot_t[t];
+    const SlotDevState& st = ms.slots[sid];
+    const int kh = (kLocKvHeads == 1) ? 0 : kvh;
+    const size_t kcs = kv_code_stride(P.kv_i8);
+    const size_t ksh = kv_sc_halves(P.kv_i8);
+    const int64_t l_fp16 = (int64_t)ql * (int64_t)kKvSlotElems;
+    const int64_t sl = (int64_t)ql * (int64_t)P.kv_res * (int64_t)kLocKvHeads;
+    const int64_t hl = (int64_t)ql * (int64_t)(P.kv_max - P.kv_res) * (int64_t)kLocKvHeads;
+    const __half* s_kc  = st.kc  ? (st.kc  + l_fp16) : nullptr;
+    const __half* s_vc  = st.vc  ? (st.vc  + l_fp16) : nullptr;
+    const int8_t* s_k8  = st.k8  ? (st.k8  + sl * (int64_t)kcs) : nullptr;
+    const int8_t* s_v8  = st.v8  ? (st.v8  + sl * (int64_t)kcs) : nullptr;
+    const __half* s_ks  = st.ks  ? (st.ks  + sl * (int64_t)ksh) : nullptr;
+    const __half* s_vs  = st.vs  ? (st.vs  + sl * (int64_t)ksh) : nullptr;
+    const int8_t* s_k8h = st.k8h ? (st.k8h + hl * (int64_t)kcs) : nullptr;
+    const int8_t* s_v8h = st.v8h ? (st.v8h + hl * (int64_t)kcs) : nullptr;
+    const __half* s_ksh = st.ksh ? (st.ksh + hl * (int64_t)ksh) : nullptr;
+    const __half* s_vsh = st.vsh ? (st.vsh + hl * (int64_t)ksh) : nullptr;
+    const size_t fp16_hb = (size_t)kv_fp16_head(P, kvh) * (size_t)kMaxPos;
+
+    auto ms_k8 = [&](int cell) -> const int8_t* {
+        return (cell < P.kv_res)
+            ? (s_k8  + ((size_t)cell * (size_t)kLocKvHeads + (size_t)kh) * kcs)
+            : (s_k8h + ((size_t)(cell - P.kv_res) * (size_t)kLocKvHeads + (size_t)kh) * kcs);
+    };
+    auto ms_v8 = [&](int cell) -> const int8_t* {
+        return (cell < P.kv_res)
+            ? (s_v8  + ((size_t)cell * (size_t)kLocKvHeads + (size_t)kh) * kcs)
+            : (s_v8h + ((size_t)(cell - P.kv_res) * (size_t)kLocKvHeads + (size_t)kh) * kcs);
+    };
+    auto ms_ksp = [&](int cell) -> const __half* {
+        return (cell < P.kv_res)
+            ? (s_ks  + ((size_t)cell * (size_t)kLocKvHeads + (size_t)kh) * ksh)
+            : (s_ksh + ((size_t)(cell - P.kv_res) * (size_t)kLocKvHeads + (size_t)kh) * ksh);
+    };
+    auto ms_vsp = [&](int cell) -> const __half* {
+        return (cell < P.kv_res)
+            ? (s_vs  + ((size_t)cell * (size_t)kLocKvHeads + (size_t)kh) * ksh)
+            : (s_vsh + ((size_t)(cell - P.kv_res) * (size_t)kLocKvHeads + (size_t)kh) * ksh);
+    };
+
+    __shared__ __align__(16) float sq[NH][HD];
+    __shared__ float sp[NH][kChunk];
+    __shared__ int   scell[kChunk];
+    __shared__ float sh_m[NH];
+    __shared__ float sh_l[NH];
+    __shared__ float sh_alpha[NH];
+    float (*const spt)[NH] = reinterpret_cast<float (*)[NH]>(&sq[0][0]);
+
+    const int s1 = min(n, s0 + span);
+    float acc[NH];
+#pragma unroll
+    for (int h = 0; h < NH; ++h) acc[h] = 0.0f;
+    if (tid < NH) {
+        sh_m[tid] = -1e30f;
+        sh_l[tid] = 0.0f;
+    }
+
+    auto load_k_elem = [&](int cell, int d) -> float {
+        if (P.kv_i8 == 0) {
+            return __half2float(s_kc[(fp16_hb + (size_t)cell) * HD + (size_t)d]);
+        } else if constexpr (kAllowNvfp4Kv) {
+            if (P.kv_i8 == 2) return kv4_elem_at(ms_k8(cell), ms_ksp(cell), d);
+        }
+        return __half2float(ms_ksp(cell)[d >> 6]) * (float)ms_k8(cell)[d];
+    };
+    auto load_v_elem = [&](int cell, int d) -> float {
+        if (P.kv_i8 == 0) {
+            return __half2float(s_vc[(fp16_hb + (size_t)cell) * HD + (size_t)d]);
+        } else if constexpr (kAllowNvfp4Kv) {
+            if (P.kv_i8 == 2) return kv4_elem_at(ms_v8(cell), ms_vsp(cell), d);
+        }
+        return __half2float(ms_vsp(cell)[grp]) * (float)ms_v8(cell)[d];
+    };
+
+    for (int t0 = s0; t0 < s1; t0 += kChunk) {
+        const int cnt = min(kChunk, s1 - t0);
+
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            sq[h][tid] = qg[(size_t)(hbase + h) * (2 * HD) + (size_t)tid];
+        }
+        if (tid < cnt) scell[tid] = sparse ? sel[t0 + tid] : (t0 + tid);
+        lds_barrier();
+
+        for (int c0 = 0; c0 < cnt; c0 += 16) {
+            const int ca = c0 + wid;
+            const int cb = c0 + wid + 8;
+            if (cb < cnt) {
+                const int cell_a = scell[ca];
+                const int cell_b = scell[cb];
+                float ka[8], kb[8];
+                if (P.kv_i8 == 1) {
+                    const int8_t* kpa = ms_k8(cell_a);
+                    const int8_t* kpb = ms_k8(cell_b);
+                    const __half* ksa = ms_ksp(cell_a);
+                    const __half* ksb = ms_ksp(cell_b);
+                    const float sa0 = __half2float(ksa[0]), sa1 = __half2float(ksa[1]);
+                    const float sa2 = __half2float(ksa[2]), sa3 = __half2float(ksa[3]);
+                    const float sb0 = __half2float(ksb[0]), sb1 = __half2float(ksb[1]);
+                    const float sb2 = __half2float(ksb[2]), sb3 = __half2float(ksb[3]);
+                    ka[0] = sa0 * (float)kpa[lane +   0]; kb[0] = sb0 * (float)kpb[lane +   0];
+                    ka[1] = sa0 * (float)kpa[lane +  32]; kb[1] = sb0 * (float)kpb[lane +  32];
+                    ka[2] = sa1 * (float)kpa[lane +  64]; kb[2] = sb1 * (float)kpb[lane +  64];
+                    ka[3] = sa1 * (float)kpa[lane +  96]; kb[3] = sb1 * (float)kpb[lane +  96];
+                    ka[4] = sa2 * (float)kpa[lane + 128]; kb[4] = sb2 * (float)kpb[lane + 128];
+                    ka[5] = sa2 * (float)kpa[lane + 160]; kb[5] = sb2 * (float)kpb[lane + 160];
+                    ka[6] = sa3 * (float)kpa[lane + 192]; kb[6] = sb3 * (float)kpb[lane + 192];
+                    ka[7] = sa3 * (float)kpa[lane + 224]; kb[7] = sb3 * (float)kpb[lane + 224];
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        ka[u] = load_k_elem(cell_a, (u << 5) + lane);
+                        kb[u] = load_k_elem(cell_b, (u << 5) + lane);
+                    }
+                }
+#pragma unroll
+                for (int h = 0; h < NH; ++h) {
+                    float da = 0.0f, db = 0.0f;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const float qv = sq[h][(u << 5) + lane];
+                        da = fmaf(qv, ka[u], da);
+                        db = fmaf(qv, kb[u], db);
+                    }
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        da += __shfl_down(da, off);
+                        db += __shfl_down(db, off);
+                    }
+                    if (lane == 0) {
+                        sp[h][ca] = da * 0.0625f;
+                        sp[h][cb] = db * 0.0625f;
+                    }
+                }
+            } else if (ca < cnt) {
+                const int cell_a = scell[ca];
+                float ka[8];
+                if (P.kv_i8 == 1) {
+                    const int8_t* kpa = ms_k8(cell_a);
+                    const __half* ksa = ms_ksp(cell_a);
+                    const float sa0 = __half2float(ksa[0]), sa1 = __half2float(ksa[1]);
+                    const float sa2 = __half2float(ksa[2]), sa3 = __half2float(ksa[3]);
+                    ka[0] = sa0 * (float)kpa[lane +   0]; ka[1] = sa0 * (float)kpa[lane +  32];
+                    ka[2] = sa1 * (float)kpa[lane +  64]; ka[3] = sa1 * (float)kpa[lane +  96];
+                    ka[4] = sa2 * (float)kpa[lane + 128]; ka[5] = sa2 * (float)kpa[lane + 160];
+                    ka[6] = sa3 * (float)kpa[lane + 192]; ka[7] = sa3 * (float)kpa[lane + 224];
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) ka[u] = load_k_elem(cell_a, (u << 5) + lane);
+                }
+#pragma unroll
+                for (int h = 0; h < NH; ++h) {
+                    float da = 0.0f;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) da = fmaf(sq[h][(u << 5) + lane], ka[u], da);
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) da += __shfl_down(da, off);
+                    if (lane == 0) sp[h][ca] = da * 0.0625f;
+                }
+            }
+        }
+        lds_barrier();
+
+        if (wid < NH) {
+            const int h = wid;
+            const float s0v = (lane +  0 < cnt) ? sp[h][lane +  0] : -1e30f;
+            const float s1v = (lane + 32 < cnt) ? sp[h][lane + 32] : -1e30f;
+            const float s2v = (lane + 64 < cnt) ? sp[h][lane + 64] : -1e30f;
+            const float s3v = (lane + 96 < cnt) ? sp[h][lane + 96] : -1e30f;
+            float tmax = fmaxf(fmaxf(s0v, s1v), fmaxf(s2v, s3v));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor(tmax, off));
+            const float mold  = sh_m[h];
+            const float mnew  = fmaxf(mold, tmax);
+            const float alpha = (t0 == s0) ? 0.0f : __expf(mold - mnew);
+            const float e0 = (lane +  0 < cnt) ? __expf(s0v - mnew) : 0.0f;
+            const float e1 = (lane + 32 < cnt) ? __expf(s1v - mnew) : 0.0f;
+            const float e2 = (lane + 64 < cnt) ? __expf(s2v - mnew) : 0.0f;
+            const float e3 = (lane + 96 < cnt) ? __expf(s3v - mnew) : 0.0f;
+            float sum0 = e0, sum1 = e1, sum2 = e2, sum3 = e3;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum0 += __shfl_xor(sum0, off);
+                sum1 += __shfl_xor(sum1, off);
+                sum2 += __shfl_xor(sum2, off);
+                sum3 += __shfl_xor(sum3, off);
+            }
+            const float tsum = (((sum0 + sum1) + sum2) + sum3);
+            if (lane +  0 < cnt) spt[lane +  0][h] = e0;
+            if (lane + 32 < cnt) spt[lane + 32][h] = e1;
+            if (lane + 64 < cnt) spt[lane + 64][h] = e2;
+            if (lane + 96 < cnt) spt[lane + 96][h] = e3;
+            if (lane == 0) {
+                sh_m[h] = mnew;
+                sh_l[h] = sh_l[h] * alpha + tsum;
+                sh_alpha[h] = alpha;
+            }
+        }
+        lds_barrier();
+
+        if (t0 > s0) {
+#pragma unroll
+            for (int h = 0; h < NH; ++h) acc[h] *= sh_alpha[h];
+        }
+
+        int c0 = 0;
+        for (; c0 + 16 <= cnt; c0 += 16) {
+            float vv[16];
+            if (P.kv_i8 == 1) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int cell = scell[c0 + j];
+                    vv[j] = __half2float(ms_vsp(cell)[grp]) * (float)ms_v8(cell)[tid];
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) vv[j] = load_v_elem(scell[c0 + j], tid);
+            }
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float v = vv[j];
+                const float4 w0 = *(const float4*)(&spt[c0 + j][0]);
+                acc[0] = fmaf(w0.x, v, acc[0]);
+                acc[1] = fmaf(w0.y, v, acc[1]);
+                acc[2] = fmaf(w0.z, v, acc[2]);
+                acc[3] = fmaf(w0.w, v, acc[3]);
+            }
+        }
+        for (int c = c0; c < cnt; ++c) {
+            const float v = (P.kv_i8 == 1)
+                ? (__half2float(ms_vsp(scell[c])[grp]) * (float)ms_v8(scell[c])[tid])
+                : load_v_elem(scell[c], tid);
+            const float4 w0 = *(const float4*)(&spt[c][0]);
+            acc[0] = fmaf(w0.x, v, acc[0]);
+            acc[1] = fmaf(w0.y, v, acc[1]);
+            acc[2] = fmaf(w0.z, v, acc[2]);
+            acc[3] = fmaf(w0.w, v, acc[3]);
+        }
+        if (t0 + kChunk < s1) lds_barrier();
+    }
+
+#pragma unroll
+    for (int h = 0; h < NH; ++h) {
+        float* p = tpart + ((size_t)(hbase + h) * (size_t)kS50QsaSplits + (size_t)si) * (2 + HD);
+        if (tid == 0) { p[0] = sh_m[h]; p[1] = sh_l[h]; }
+        p[2 + tid] = acc[h];
+    }
+}
+
+template <typename Spec>
+static inline bool launch_qsa_attn_gqa8_ms(const Args& P, const MultiSlotDesc& ms, int ql, int T,
+                                           const float* qg_t, const int* pos_t,
+                                           const int* sel_base, const int* nsel_t, int sel_stride,
+                                           float* part_base, float* attn_o_t,
+                                           gxi::BlockQ8_1* attn_o_q8, hipStream_t s) {
+    if constexpr (Spec::kQsaHeadDim == 256 &&
+                  (Spec::kGqaRatio == 8 || Spec::kGqaRatio == 12) && Spec::kLocKvHeads <= 2) {
+        if (!qg_t || !pos_t || !part_base || !attn_o_t || T < 1 || T > kMaxBatchSlots) return false;
+        const dim3 grid(kS50QsaSplits, (Spec::kGqaRatio / 4) * Spec::kLocKvHeads, T);
+        k_qsa_attn_gqa8_ms<Spec><<<grid, 256, 0, s>>>(
+            P, ms, ql, qg_t, pos_t, sel_base, nsel_t, sel_stride, part_base);
+        k_qsa_attn_merge_s50<Spec><<<dim3(Spec::kLocQHeads, T), 256, 0, s>>>(
+            part_base, qg_t, attn_o_t, attn_o_q8);
+        return true;
+    }
+    (void)P; (void)ms; (void)ql; (void)T; (void)qg_t; (void)pos_t; (void)sel_base; (void)nsel_t;
+    (void)sel_stride; (void)part_base; (void)attn_o_t; (void)attn_o_q8; (void)s;
+    return false;
+}
+
 }  // namespace s50_fast

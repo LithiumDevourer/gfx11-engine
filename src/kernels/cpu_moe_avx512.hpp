@@ -37,6 +37,9 @@
 #include "common/model_spec.hpp"
 #include "common/quant_all.hpp"
 #include "kernels/kacq_s50.cuh"
+#if !defined(__HIP_DEVICE_COMPILE__)
+#include "kernels/cu_moe_bridge.hpp"
+#endif
 
 namespace gx {
 namespace cpumoe {
@@ -47,6 +50,7 @@ static constexpr int kFfn       = gx::ActiveSpec::kFfn;
 static constexpr int kTopK      = gx::ActiveSpec::kTopK;
 static constexpr int kMaxT      = (kEmbd <= 2048) ? 16 : 8;
 static constexpr int kMaxCold   = kMaxT * kTopK;   // <= kMaxT * kTopK unique cold local experts per layer
+static_assert(kMaxT == gx::nvmemoe::kT4MaxT, "kMaxT must match gx::nvmemoe::kT4MaxT");
 
 static inline bool cpu_moe_mirror_enabled() {
     static const bool v = []() {
@@ -83,6 +87,13 @@ struct alignas(4096) CpuMoeRing {
     // §50.5 Lever 1: per-token local expert IDs captured by tid==0 for 100%-DIFF=0 live adapt.
     uint8_t tok_nl[kMaxT][kMaxLayers];
     uint8_t tok_li[kMaxT][kMaxLayers][kTopK];
+    // Stage 6.5: Tier-4 NVMe-to-VRAM HipFile P2P staging pointers (nullptr/0 when --nvme-moe OFF).
+    gx::nvmemoe::T4Ring* t4_ring;
+    uint8_t*             t4_vram_uc;
+    float*               t4_hbuf;
+    uint32_t             t4_cap;
+    uint32_t             t4_pad0;
+    uint64_t             t4_layer_mask;
 };
 
 // Device-side descriptor stored inside gx::tp2::Args (POD, HIP-graph safe).
@@ -419,6 +430,7 @@ k_cpu_moe_wait_only(CpuMoeDev D, int* __restrict__ errflag) {
         __builtin_amdgcn_s_sleep(1);
         if ((long long)(wall_clock64() - t0) > lim) {
             if (errflag) *errflag = 1;
+            *D.pending_ep = 0u;
             return;
         }
     }
@@ -2152,15 +2164,60 @@ static inline void dot_row_avx512(const uint8_t* __restrict__ row, int K, uint32
 }
 #endif  // __x86_64__
 
+}  // namespace cpumoe
+}  // namespace gx
+
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__x86_64__)
+#include "kernels/cpu_moe_avx2.hpp"
+#endif
+
+namespace gx {
+namespace cpumoe {
+
 // ============================================================================================
 // SHARED LOCK-FREE 7800X3D WORKER POOL (serves BOTH GPU 0 and GPU 1 concurrently)
 // ============================================================================================
 struct LayerMeta {
-    const uint8_t* host_base = nullptr;  // plain CPU RAM base for layer L cold experts
+    const uint8_t* host_base = nullptr;  // plain CPU RAM base for layer L cold experts (anon mode)
+    // Stage 3A: zero-copy read-only GGUF mmap bases (0 B anonymous cold-expert RAM)
+    bool mmap_mode = false;
+    const uint8_t* mmap_g = nullptr;
+    const uint8_t* mmap_u = nullptr;
+    const uint8_t* mmap_d = nullptr;
+    uint16_t mmap_slot_ge[gx::ActiveSpec::kLocExp];
     int64_t stride = 0;
     int64_t ex_gb = 0, ex_ub = 0, ex_db = 0;
     int64_t ex_rbg = 0, ex_rbu = 0, ex_rbd = 0;
     uint32_t ex_gt = 0, ex_ut = 0, ex_dt = 0;
+    // §53 + Stage 6.5 4-way tiering:
+    //   cu_slot[hs] >= 0   => Tier 2 (4070 Ti CUDA)
+    //   nvme_slot[hs] >= 0 => Tier 4 (NVMe HipFile P2P -> XTX VRAM)
+    //   otherwise          => Tier 3 (DDR5 AVX-512)
+    // cu_slot_by_exp[li] / nvme_slot_by_exp[li]: immutable per-(L, li) slots for det-adapt consistency.
+    std::vector<int32_t> cu_slot;
+    std::vector<int32_t> nvme_slot;
+    std::vector<uint8_t> tier;
+    int32_t cu_slot_by_exp[gx::ActiveSpec::kLocExp];
+    int32_t nvme_slot_by_exp[gx::ActiveSpec::kLocExp];
+    LayerMeta() {
+        for (int i = 0; i < gx::ActiveSpec::kLocExp; ++i) {
+            cu_slot_by_exp[i] = -1;
+            nvme_slot_by_exp[i] = -1;
+            mmap_slot_ge[i] = 0u;
+        }
+    }
+    inline const uint8_t* gate_ptr(int hs) const {
+        return mmap_mode ? (mmap_g + (int64_t)mmap_slot_ge[hs] * ex_gb)
+                         : (host_base + (int64_t)hs * stride);
+    }
+    inline const uint8_t* up_ptr(int hs) const {
+        return mmap_mode ? (mmap_u + (int64_t)mmap_slot_ge[hs] * ex_ub)
+                         : (host_base + (int64_t)hs * stride + ex_gb);
+    }
+    inline const uint8_t* down_ptr(int hs) const {
+        return mmap_mode ? (mmap_d + (int64_t)mmap_slot_ge[hs] * ex_db)
+                         : (host_base + (int64_t)hs * stride + ex_gb + ex_ub);
+    }
 };
 
 struct CpuMoePool {
@@ -2178,6 +2235,10 @@ struct CpuMoePool {
         //   observing a stale epoch sees head >= old_end and does zero work and zero writes.
         alignas(64) std::atomic<uint64_t> state{0};
         alignas(64) std::atomic<uint32_t> claimed_ep{0};
+        alignas(64) std::atomic<uint32_t> cu_submit_ep{0};
+        int      cu_submit_rc = 0;
+        alignas(64) std::atomic<uint32_t> t4_submit_ep{0};
+        int      t4_submit_rc = 0;
         alignas(64) std::atomic<uint64_t> gu_head{0};
         alignas(64) std::atomic<uint64_t> gu_done{0};
         alignas(64) std::atomic<uint64_t> dn_head{0};
@@ -2189,6 +2250,19 @@ struct CpuMoePool {
         uint32_t cur_T = 0;
         uint32_t cur_ncold = 0;
         uint32_t cur_slot = 0;
+        // §53 + Stage 6.5 hybrid Tier-2 CUDA + Tier-3 DDR5 + Tier-4 NVMe P2P/Path-2 partitioning
+        bool     cur_has_cu = false;
+        bool     cur_has_t4 = false;
+        bool     cur_has_p1 = false;
+        uint32_t cur_ncpu = 0;
+        uint32_t cur_np2 = 0;
+        int32_t  cpu_u_map[kMaxCold];
+        uint8_t  u_is_cu[kMaxCold];
+        uint8_t  u_is_t4[kMaxCold];  // 0 = not T4, 1 = Path-1 HipFile P2P GPU, 2 = Path-2 io_uring CPU
+        const uint8_t* p2_g[kMaxCold];
+        const uint8_t* p2_u[kMaxCold];
+        const uint8_t* p2_d[kMaxCold];
+        int32_t  p2_b_slot[kMaxCold];
         // SwiGLU intermediate hbuf[u][t][kFfn] (80 * 8 * 640 * 4 = 1.6 MB -> fits in 3D V-Cache!)
         alignas(64) float hbuf[kMaxCold][kMaxT][kFfn];
         // Telemetry
@@ -2214,7 +2288,14 @@ struct CpuMoePool {
     std::atomic<bool> stop{false};
     std::vector<std::thread> workers;
     bool use_avx512 = false;
+    bool use_avx2 = false;
     int nthreads = 0;
+    gx::cumoe::CuMoeBridge* cu_bridge = nullptr;
+    gx::nvmemoe::NvmeMoeBridge* nvme_bridge = nullptr;
+    std::atomic<uint64_t> cu_hits{0};
+    std::atomic<uint64_t> cpu_fallbacks{0};
+    std::atomic<bool> cu_err_logged{false};
+    std::atomic<bool> t4_err_logged{false};
 
     static inline uint64_t now_ns() {
         struct timespec ts;
@@ -2229,6 +2310,10 @@ struct CpuMoePool {
             dot_row_avx512(row, K, type, ax, nact, out);
             return;
         }
+        if (use_avx2) {
+            dot_row_avx2(row, K, type, ax, nact, out);
+            return;
+        }
 #endif
         dot_row_scalar(row, K, type, ax, nact, out);
     }
@@ -2237,11 +2322,15 @@ struct CpuMoePool {
 
     void run_gu_chunk(int r, uint32_t chunk, uint32_t ep, uint64_t gu_end) {
         CardCtx& C = card[r];
-        const uint32_t u = chunk / kGuChunksPerExp;
+        const uint32_t cu_idx = chunk / kGuChunksPerExp;
+        const uint32_t u = (C.cur_has_cu || C.cur_has_t4) ? (uint32_t)C.cpu_u_map[cu_idx] : cu_idx;
         const int r0 = (int)(chunk % kGuChunksPerExp) * kRowChunk;
         const LayerMeta& M = C.lay[C.cur_L];
         const CpuMoeRing* R = C.ring;
-        const uint8_t* ex = M.host_base + (int64_t)R->cold_host_slot[u] * M.stride;
+        const int hs = R->cold_host_slot[u];
+        const bool is_p2 = (C.cur_has_t4 && C.u_is_t4[u] == 2u && C.p2_g[u] != nullptr);
+        const uint8_t* ex_g = is_p2 ? C.p2_g[u] : M.gate_ptr(hs);
+        const uint8_t* ex_u = is_p2 ? C.p2_u[u] : M.up_ptr(hs);
         const uint32_t mask = R->cold_mask[u];
         const float* ax[kMaxT];
         int at[kMaxT];
@@ -2262,8 +2351,8 @@ struct CpuMoePool {
                 const bool nta = cpu_moe_nta_enabled();
                 for (int row = r0; row < r0 + kRowChunk; ++row) {
                     float g0 = 0.0f, u0 = 0.0f;
-                    const uint8_t* pg = ex + (int64_t)row * M.ex_rbg;
-                    const uint8_t* pu = ex + M.ex_gb + (int64_t)row * M.ex_rbu;
+                    const uint8_t* pg = ex_g + (int64_t)row * M.ex_rbg;
+                    const uint8_t* pu = ex_u + (int64_t)row * M.ex_rbu;
                     if (M.ex_gt == gx::kT_IQ2_S) {
                         if (nta) dot_2row_iq2s_avx512_t1<true>(pg, pu, kEmbd, x0, g0, u0);
                         else     dot_2row_iq2s_avx512_t1<false>(pg, pu, kEmbd, x0, g0, u0);
@@ -2284,8 +2373,8 @@ struct CpuMoePool {
             {
                 float ag[kMaxT], au[kMaxT];
                 for (int row = r0; row < r0 + kRowChunk; ++row) {
-                    eval_dot(ex + (int64_t)row * M.ex_rbg, kEmbd, M.ex_gt, ax, nact, ag);
-                    eval_dot(ex + M.ex_gb + (int64_t)row * M.ex_rbu, kEmbd, M.ex_ut, ax, nact, au);
+                    eval_dot(ex_g + (int64_t)row * M.ex_rbg, kEmbd, M.ex_gt, ax, nact, ag);
+                    eval_dot(ex_u + (int64_t)row * M.ex_rbu, kEmbd, M.ex_ut, ax, nact, au);
                     for (int a = 0; a < nact; ++a)
                         C.hbuf[u][at[a]][row] = silu_h(ag[a]) * au[a];
                 }
@@ -2320,6 +2409,8 @@ struct CpuMoePool {
                                   M.ex_dt == gx::kT_Q5_1   || M.ex_dt == gx::kT_Q8_0);
 #endif
         for (uint32_t u = 0; u < ncold; ++u) {
+            if (C.cur_has_cu && C.u_is_cu[u]) continue;
+            if (C.cur_has_t4 && C.u_is_t4[u] == 1u) continue;
             const uint32_t mask = R->cold_mask[u];
             const float* ax[kMaxT];
             float aw[kMaxT];
@@ -2334,8 +2425,9 @@ struct CpuMoePool {
                 }
             }
             if (nact == 0) continue;
-            const uint8_t* ex_dn = M.host_base + (int64_t)R->cold_host_slot[u] * M.stride +
-                                   M.ex_gb + M.ex_ub;
+            const uint8_t* ex_dn = (C.cur_has_t4 && C.u_is_t4[u] == 2u && C.p2_d[u] != nullptr)
+                                       ? C.p2_d[u]
+                                       : M.down_ptr(R->cold_host_slot[u]);
 #if defined(__x86_64__)
             if (can_2row_dn && nact == 1) {
                 const int t0 = at[0];
@@ -2378,12 +2470,48 @@ struct CpuMoePool {
             for (int j = 0; j < kTopK; ++j) {
                 const int16_t u = R->cold_by_slot[t][j];
                 if (u < (int16_t)0) continue;
+                if (C.cur_has_cu && C.u_is_cu[(int)u]) continue;
+                if (C.cur_has_t4 && C.u_is_t4[(int)u] == 1u) continue;
                 const float* src = dotv[(int)u][t];
                 for (int i = 0; i < kRowChunk; ++i) acc[t][i] += src[i];
             }
             for (int i = 0; i < kRowChunk; ++i) dst[i] = acc[t][i];
         }
         if (C.dn_done.fetch_add(1ull, std::memory_order_acq_rel) + 1ull == dn_end) {
+            if (C.cur_has_cu && cu_bridge && cu_bridge->enabled()) {
+                while (C.cu_submit_ep.load(std::memory_order_acquire) != ep) {
+#if defined(__x86_64__)
+                    _mm_pause();
+#endif
+                }
+                if (C.cu_submit_rc == 0) {
+                    (void)cu_bridge->wait(r, (int)C.cur_T, R->cold_out[0], kEmbd, /*accumulate=*/1);
+                } else if (!cu_err_logged.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "!! [cuda-moe] submit_async failed (rc=%d, card=%d, L=%u, T=%u); skipping stale wait\n",
+                                 C.cu_submit_rc, r, C.cur_L, C.cur_T);
+                }
+            }
+            if (C.cur_has_p1 && nvme_bridge && nvme_bridge->enabled()) {
+                while (C.t4_submit_ep.load(std::memory_order_acquire) != ep) {
+#if defined(__x86_64__)
+                    _mm_pause();
+#endif
+                }
+                if (C.t4_submit_rc != 0 && !t4_err_logged.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "!! [nvme-moe] stage_p2p_sync failed (rc=%d, card=%d, L=%u, T=%u)\n",
+                                 C.t4_submit_rc, r, C.cur_L, C.cur_T);
+                }
+            }
+            if (C.cur_np2 > 0u && nvme_bridge && nvme_bridge->enabled()) {
+                for (uint32_t u = 0; u < C.cur_ncold; ++u) {
+                    if (C.u_is_t4[u] == 2u && C.p2_b_slot[u] >= 0) {
+                        nvme_bridge->release_path2_slot(r, C.p2_b_slot[u]);
+                        C.p2_b_slot[u] = -1;
+                        C.p2_g[u] = C.p2_u[u] = C.p2_d[u] = nullptr;
+                    }
+                }
+                C.cur_np2 = 0u;
+            }
             C.total_ns.fetch_add(now_ns() - C.t_start_ns, std::memory_order_relaxed);
             C.state.store(((uint64_t)ep << 2) | 0ull, std::memory_order_release);
             __atomic_store_n(&R->ack_epoch, ep, __ATOMIC_RELEASE);
@@ -2447,14 +2575,217 @@ struct CpuMoePool {
                         C.cold_experts.fetch_add((uint64_t)C.cur_ncold, std::memory_order_relaxed);
                         if (C.cur_ncold == 0u || C.cur_L >= (uint32_t)C.nlayers ||
                             C.cur_T == 0u || C.cur_T > kMaxT) {
+                            if (R->t4_ring) R->t4_ring->n4 = 0u;
                             C.state.store(((uint64_t)req << 2) | 0ull, std::memory_order_release);
                             __atomic_store_n(&R->ack_epoch, req, __ATOMIC_RELEASE);
                         } else {
+                            // §53 + Stage 6.5: Partition cold tasks into Tier-2 CUDA, Tier-3 DDR5, and Tier-4 NVMe P2P.
+                            C.cur_has_cu = false;
+                            C.cur_has_t4 = false;
+                            C.cur_has_p1 = false;
+                            C.cur_ncpu   = C.cur_ncold;
+                            C.cur_np2    = 0u;
+                            const bool have_cu = (cu_bridge && cu_bridge->enabled());
+                            const bool have_t4 = (nvme_bridge && nvme_bridge->enabled());
+                            GxCuTask cu_tasks[kMaxCold];
+                            gx::nvmemoe::T4TaskReq t4_p1_tasks[gx::nvmemoe::kMaxT4Slots];
+                            int n_cu = 0;
+                            int n_p1 = 0;
+                            int n_p2 = 0;
+                            if (have_cu || have_t4) {
+                                const LayerMeta& M = C.lay[C.cur_L];
+                                uint8_t u_rp1[kMaxCold][kMaxT];
+                                for (uint32_t u = 0; u < C.cur_ncold; ++u) {
+                                    C.u_is_cu[u] = 0u;
+                                    C.u_is_t4[u] = 0u;
+                                    C.p2_b_slot[u] = -1;
+                                    C.p2_g[u] = C.p2_u[u] = C.p2_d[u] = nullptr;
+                                    for (uint32_t tk = 0; tk < C.cur_T; ++tk) u_rp1[u][tk] = 0u;
+                                }
+                                for (uint32_t tk = 0; tk < C.cur_T; ++tk) {
+                                    for (int j = 0; j < kTopK && j < GX_CU_MAX_RANKS; ++j) {
+                                        const int16_t ui = R->cold_by_slot[tk][j];
+                                        if (ui >= (int16_t)0 && (uint32_t)ui < C.cur_ncold) {
+                                            u_rp1[(uint32_t)ui][tk] = (uint8_t)(j + 1);
+                                        }
+                                    }
+                                }
+                                uint32_t t4_raw_u[kMaxCold];
+                                int32_t  t4_raw_slot[kMaxCold];
+                                int      n_t4_raw = 0;
+                                uint32_t n_cpu = 0;
+                                uint32_t n_t3_only = 0;
+                                for (uint32_t u = 0; u < C.cur_ncold; ++u) {
+                                    const int32_t hs = R->cold_host_slot[u];
+                                    const int32_t cs = (have_cu && hs >= 0 && (size_t)hs < M.cu_slot.size())
+                                                           ? M.cu_slot[(size_t)hs] : -1;
+                                    if (cs >= 0) {
+                                        C.u_is_cu[u] = 1u;
+                                        GxCuTask& t = cu_tasks[n_cu++];
+                                        t.cu_slot = cs;
+                                        t.tok_mask = R->cold_mask[u];
+                                        for (uint32_t tk = 0; tk < C.cur_T; ++tk) {
+                                            t.weights[tk] = R->cold_w[u][tk];
+                                            t.rank_plus1[tk] = u_rp1[u][tk];
+                                        }
+                                        for (uint32_t tk = C.cur_T; tk < GX_CU_MAX_T; ++tk) {
+                                            t.weights[tk] = 0.0f;
+                                            t.rank_plus1[tk] = 0u;
+                                        }
+                                        continue;
+                                    }
+                                    const int32_t ns = (have_t4 && hs >= 0 && (size_t)hs < M.nvme_slot.size())
+                                                           ? M.nvme_slot[(size_t)hs] : -1;
+                                    if (ns >= 0) {
+                                        t4_raw_u[n_t4_raw] = u;
+                                        t4_raw_slot[n_t4_raw] = ns;
+                                        ++n_t4_raw;
+                                    } else {
+                                        C.cpu_u_map[n_cpu++] = (int32_t)u;
+                                        ++n_t3_only;
+                                    }
+                                }
+
+                                // Split Tier-4 misses into Path-1 (HipFile P2P -> XTX VRAM, up to slot_cap)
+                                // and Path-2 overflow / io_uring fallback (plain anon bounce -> AVX-512).
+                                if (n_t4_raw > 0) {
+                                    const bool p2p_ok = nvme_bridge->card[r].p2p_active;
+                                    const int cap = p2p_ok ? (int)nvme_bridge->card[r].slot_cap : 0;
+                                    int ord[kMaxCold];
+                                    for (int i = 0; i < n_t4_raw; ++i) ord[i] = i;
+                                    if (n_t4_raw > cap && cap > 0) {
+                                        // Prioritize highest active-token reuse experts for GPU Path-1.
+                                        std::stable_sort(ord, ord + n_t4_raw, [&](int a, int b) {
+                                            return __builtin_popcount(R->cold_mask[t4_raw_u[a]]) >
+                                                   __builtin_popcount(R->cold_mask[t4_raw_u[b]]);
+                                        });
+                                    }
+                                    const int want_p1 = (n_t4_raw < cap) ? n_t4_raw : cap;
+                                    for (int i = 0; i < want_p1; ++i) {
+                                        const int idx = ord[i];
+                                        const uint32_t u = t4_raw_u[idx];
+                                        C.u_is_t4[u] = 1u;
+                                        auto& tr = t4_p1_tasks[n_p1++];
+                                        tr.nvme_slot = t4_raw_slot[idx];
+                                        tr.orig_u    = u;
+                                        tr.tok_mask  = R->cold_mask[u];
+                                        for (uint32_t tk = 0; tk < C.cur_T; ++tk) {
+                                            tr.w[tk] = R->cold_w[u][tk];
+                                            tr.rank_plus1[tk] = u_rp1[u][tk];
+                                        }
+                                        for (uint32_t tk = C.cur_T; tk < (uint32_t)kMaxT; ++tk) {
+                                            tr.w[tk] = 0.0f;
+                                            tr.rank_plus1[tk] = 0u;
+                                        }
+                                    }
+                                    int32_t p2_slots[kMaxCold];
+                                    uint32_t p2_u_list[kMaxCold];
+                                    for (int i = want_p1; i < n_t4_raw; ++i) {
+                                        const int idx = ord[i];
+                                        const uint32_t u = t4_raw_u[idx];
+                                        C.u_is_t4[u] = 2u;
+                                        p2_slots[n_p2] = t4_raw_slot[idx];
+                                        p2_u_list[n_p2] = u;
+                                        C.cpu_u_map[n_cpu++] = (int32_t)u;
+                                        ++n_p2;
+                                    }
+                                    if (n_p2 > 0) {
+                                        const uint8_t* og[kMaxCold];
+                                        const uint8_t* ou[kMaxCold];
+                                        const uint8_t* od[kMaxCold];
+                                        int32_t ob[kMaxCold];
+                                        if (nvme_bridge->read_path2_batch(r, p2_slots, n_p2, og, ou, od, ob)) {
+                                            for (int i = 0; i < n_p2; ++i) {
+                                                const uint32_t u = p2_u_list[i];
+                                                C.p2_g[u] = og[i];
+                                                C.p2_u[u] = ou[i];
+                                                C.p2_d[u] = od[i];
+                                                C.p2_b_slot[u] = ob[i];
+                                            }
+                                            C.cur_np2 = (uint32_t)n_p2;
+                                        } else {
+                                            // Fall back to mmap/host pointers on io_uring read error (keeps DIFF=0).
+                                            for (int i = 0; i < n_p2; ++i) C.u_is_t4[p2_u_list[i]] = 0u;
+                                        }
+                                    }
+                                    C.cur_has_t4 = true;
+                                    C.cur_has_p1 = (n_p1 > 0);
+                                }
+
+                                if (n_cu > 0) cu_hits.fetch_add((uint64_t)n_cu, std::memory_order_relaxed);
+                                if (have_cu && n_t3_only > 0u) cpu_fallbacks.fetch_add((uint64_t)n_t3_only, std::memory_order_relaxed);
+                                if (n_p1 == 0 && R->t4_ring) R->t4_ring->n4 = 0u;
+
+                                if (n_cpu == 0u && (n_cu > 0 || n_p1 > 0)) {
+                                    // 100% Tier-2 CUDA and/or Tier-4 HipFile P2P: skip waking AVX-512 workers!
+                                    int sub_rc = 0;
+                                    if (n_cu > 0) {
+                                        sub_rc = cu_bridge->submit_async(r, (int)C.cur_L, (int)C.cur_T,
+                                                                         R->mixed_buf[C.cur_slot][0], kEmbd,
+                                                                         cu_tasks, n_cu);
+                                    }
+                                    int t4_rc = 0;
+                                    if (n_p1 > 0) {
+                                        t4_rc = nvme_bridge->stage_p2p_sync(
+                                            r, C.cur_T, /*overwrite_cold_out=*/(n_cu == 0),
+                                            t4_p1_tasks, n_p1);
+                                        if (t4_rc != 0) {
+                                            if (!t4_err_logged.exchange(true, std::memory_order_relaxed)) {
+                                                std::fprintf(stderr, "!! [nvme-moe] stage_p2p_sync failed (rc=%d, card=%d, L=%u, T=%u)\n",
+                                                             t4_rc, r, C.cur_L, C.cur_T);
+                                            }
+                                            if (n_cu == 0) {
+                                                for (uint32_t tk = 0; tk < C.cur_T; ++tk)
+                                                    std::memset(R->cold_out[tk], 0, (size_t)kEmbd * sizeof(float));
+                                            }
+                                        }
+                                    }
+                                    if (n_cu > 0) {
+                                        if (sub_rc == 0) {
+                                            (void)cu_bridge->wait(r, (int)C.cur_T, R->cold_out[0], kEmbd, /*accumulate=*/0);
+                                        } else {
+                                            if (!cu_err_logged.exchange(true, std::memory_order_relaxed)) {
+                                                std::fprintf(stderr, "!! [cuda-moe] submit_async failed (rc=%d, card=%d, L=%u, T=%u); zeroing cold_out\n",
+                                                             sub_rc, r, C.cur_L, C.cur_T);
+                                            }
+                                            for (uint32_t tk = 0; tk < C.cur_T; ++tk)
+                                                std::memset(R->cold_out[tk], 0, (size_t)kEmbd * sizeof(float));
+                                        }
+                                    }
+                                    C.total_ns.fetch_add(now_ns() - C.t_start_ns, std::memory_order_relaxed);
+                                    C.state.store(((uint64_t)req << 2) | 0ull, std::memory_order_release);
+                                    __atomic_store_n(&R->ack_epoch, req, __ATOMIC_RELEASE);
+                                    did = true;
+                                    continue;
+                                }
+                                C.cur_has_cu = (n_cu > 0);
+                                C.cur_ncpu = n_cpu;
+                            } else if (R->t4_ring) {
+                                R->t4_ring->n4 = 0u;
+                            }
+                            const int cu_L = (int)C.cur_L;
+                            const int cu_T = (int)C.cur_T;
+                            const uint32_t cu_slot = C.cur_slot;
                             C.gu_base = C.gu_end;
-                            C.gu_end  = C.gu_base + (uint64_t)C.cur_ncold * kGuChunksPerExp;
+                            C.gu_end  = C.gu_base + (uint64_t)C.cur_ncpu * kGuChunksPerExp;
                             C.dn_base = C.dn_end;
                             C.dn_end  = C.dn_base + (uint64_t)kDnChunks;
+                            // Publish phase 1 BEFORE submit_async() & HipFile P2P I/O so the other 7
+                            // AVX-512 cores immediately execute Tier-3 DDR5 gate/up concurrently with
+                            // both Tier-2 CUDA and Tier-4 Crucial T710 P2P DMA!
                             C.state.store(((uint64_t)req << 2) | 1ull, std::memory_order_release);
+                            if (n_cu > 0) {
+                                C.cu_submit_rc = cu_bridge->submit_async(r, cu_L, cu_T,
+                                                                         R->mixed_buf[cu_slot][0], kEmbd,
+                                                                         cu_tasks, n_cu);
+                                C.cu_submit_ep.store(req, std::memory_order_release);
+                            }
+                            if (n_p1 > 0) {
+                                C.t4_submit_rc = nvme_bridge->stage_p2p_sync(
+                                    r, (uint32_t)cu_T, /*overwrite_cold_out=*/false,
+                                    t4_p1_tasks, n_p1);
+                                C.t4_submit_ep.store(req, std::memory_order_release);
+                            }
                         }
                         did = true;
                         continue;
@@ -2505,9 +2836,13 @@ struct CpuMoePool {
     void start(int req_threads = 0) {
         if (!workers.empty()) return;
         stop.store(false, std::memory_order_relaxed);
-        use_avx512 = cpu_moe_avx512_supported();
 #if defined(__x86_64__)
-        if (use_avx512) (void)iq3s_f32_lut();
+        use_avx512 = (!cpu_moe_force_avx2()) && cpu_moe_avx512_supported();
+        use_avx2   = (!use_avx512) && cpu_moe_avx2_supported();
+        if (use_avx512 || use_avx2) (void)iq3s_f32_lut();
+#else
+        use_avx512 = false;
+        use_avx2   = false;
 #endif
         pin_cpus = gx::host_cpu_moe_cores();
         int nt = req_threads;
@@ -2526,9 +2861,12 @@ struct CpuMoePool {
         workers.reserve((size_t)nt);
         for (int i = 0; i < nt; ++i)
             workers.emplace_back([this, i]() { worker_loop(i); });
-        std::printf("  [cpu-moe] started %d AVX-512=%d nta=%d t1_threads=%d skip_core0=%d worker thread(s) (plain CPU RAM cold experts)\n",
-                    nthreads, use_avx512 ? 1 : 0, cpu_moe_nta_enabled() ? 1 : 0, cpu_moe_t1_threads(),
-                    gx::cpu_moe_core0_is_isolated() ? 1 : 0);
+        const char* isa_name = use_avx512 ? "AVX-512" : (use_avx2 ? "AVX2" : "scalar");
+        std::printf("  [cpu-moe] started %d ISA=%s (AVX-512=%d AVX2=%d) nta=%d t1_threads=%d skip_core0=%d worker thread(s) (%s cold experts)\n",
+                    nthreads, isa_name, use_avx512 ? 1 : 0, use_avx2 ? 1 : 0,
+                    cpu_moe_nta_enabled() ? 1 : 0, cpu_moe_t1_threads(),
+                    gx::cpu_moe_core0_is_isolated() ? 1 : 0,
+                    card[0].lay[0].mmap_mode ? "zero-copy mmap" : "plain CPU RAM");
         if (!cpu_no_pin() && !pin_cpus.empty()) {
             std::printf("  [cpu-moe] pinned to %zu physical core(s):", pin_cpus.size());
             for (size_t i = 0; i < pin_cpus.size(); ++i) std::printf(" %d", pin_cpus[i]);

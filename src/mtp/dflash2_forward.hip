@@ -245,15 +245,17 @@ struct DFlash2Ctx {
     int prefix_rows = 0;
     int high_pos[3] = {-1000000, -1000000, -1000000};
 
-    // Optional lossless `--draft-vocab` filter per card (0 MiB extra lm_head VRAM)
+    // Optional lossless `--draft-vocab` filter per card (Stage 3C: optional balanced 50/50 TP=2 Card-1 pack)
     bool use_dvocab = false;
     int32_t* d_dv_local[2] = {nullptr, nullptr};
     int32_t* d_dv_global[2] = {nullptr, nullptr};
+    uint8_t* d_dv_w_c1 = nullptr;
     int dv_n[2] = {0, 0};
 
-    // EVICT cost model + SAM ngram drafter
+    // EVICT cost model + SAM ngram drafter + Stage 4 (v0.2.0) 0-ULP exact burst arena
     mtp::EvictCost evict;
     mtp::NgramDrafter ngram;
+    tp2::burst_ex::BurstCtx burst;
 };
 
 static inline bool df2_ready(const DFlash2Ctx& D) { return D.ready; }
@@ -325,6 +327,7 @@ static inline void df2_free(Engine& E, DFlash2Ctx& D) {
     if (D.d_sel_scr) { (void)hipSetDevice(E.c[0].dev); (void)hipFree(D.d_sel_scr); D.d_sel_scr = nullptr; }
     if constexpr (gx::ActiveSpec::kTP > 1) {
         if (D.d_head_pref_c1) { (void)hipSetDevice(E.c[1].dev); (void)hipFree(D.d_head_pref_c1); D.d_head_pref_c1 = nullptr; }
+        if (D.d_dv_w_c1) { (void)hipSetDevice(E.c[1].dev); (void)hipFree(D.d_dv_w_c1); D.d_dv_w_c1 = nullptr; }
     }
     D.head_pref_split = 0;
     if (D.ev_out_ready) { (void)hipSetDevice(E.c[0].dev); (void)hipEventDestroy(D.ev_out_ready); D.ev_out_ready = nullptr; }
@@ -333,6 +336,7 @@ static inline void df2_free(Engine& E, DFlash2Ctx& D) {
     if (D.h_head_bq_pin) { (void)hipHostFree(D.h_head_bq_pin); D.h_head_bq_pin = nullptr; }
     if (D.h_emb0_pin) { (void)hipHostFree(D.h_emb0_pin); D.h_emb0_pin = nullptr; }
     if (D.h_out_pin) { (void)hipHostFree(D.h_out_pin); D.h_out_pin = nullptr; }
+    tp2::burst_ex::burst_free(D.burst);
     D.mod.free_all();
     D.ready = false;
 }
@@ -411,35 +415,134 @@ static inline bool df2_load_dvocab(const Engine& E, DFlash2Ctx& D, const char* p
         if (err) *err = "dflash2: --draft-vocab requires Q8_0/Q6_K/Q5_K/Q4_K/Q3_K/IQ4_XS lm_head";
         return false;
     }
+    std::vector<int32_t> loc[2], glob[2];
     int tot = 0;
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         const int lo = r * tp2::kHeadRowsLoc;
         const int hi = lo + tp2::kHeadRowsLoc;
-        std::vector<int32_t> loc, glob;
         for (uint32_t v : keep) {
             const int g = (int)v;
             if (g >= lo && g < hi) {
-                loc.push_back(g - lo);
-                glob.push_back(g);
+                loc[r].push_back(g - lo);
+                glob[r].push_back(g);
             }
         }
-        D.dv_n[r] = (int)loc.size();
-        tot += D.dv_n[r];
-        if (!loc.empty()) {
-            GXH(hipSetDevice(E.c[r].dev));
-            GXH(hipMalloc((void**)&D.d_dv_local[r], loc.size() * sizeof(int32_t)));
-            GXH(hipMalloc((void**)&D.d_dv_global[r], glob.size() * sizeof(int32_t)));
-            GXH(hipMemcpy(D.d_dv_local[r], loc.data(), loc.size() * sizeof(int32_t), hipMemcpyHostToDevice));
-            GXH(hipMemcpy(D.d_dv_global[r], glob.data(), glob.size() * sizeof(int32_t), hipMemcpyHostToDevice));
-        }
+        tot += (int)loc[r].size();
     }
     if (tot < 16) {
         if (err) *err = "dflash2: draft-vocab has fewer than 16 tokens";
         return false;
     }
+
+    // Stage 3C: Fix GUARDRAILS §3.8 98.9% Card-0 EN/code draft-vocab skew on TP=2 by packing a
+    // compact 50/50 Card-1 subset (d_dv_w_c1) via pinned-only D2H chunks (0 pageable D2H, 0-ULP exact).
+    bool balanced = false;
+    size_t bal_c1_bytes = 0;
+    if constexpr (gx::ActiveSpec::kTP > 1) {
+        const char* eb = std::getenv("GX_DF2_DVOCAB_BAL");
+        const bool bal_force = (eb && !std::strcmp(eb, "force"));
+        const bool bal_en = bal_force || (eb && eb[0] == '1');
+        const int n0 = (int)loc[0].size();
+        const int n1 = (int)loc[1].size();
+        if (bal_en && n0 > (n1 * 115) / 100 + 256 && E.c[0].P.head_rows != nullptr &&
+            E.c[1].P.head_rows != nullptr &&
+            std::is_sorted(loc[0].begin(), loc[0].end()) &&
+            std::is_sorted(loc[1].begin(), loc[1].end())) {
+            const int n_move = (n0 - n1) / 2;
+            const int m0_new = n0 - n_move;
+            const int m1_new = n_move + n1;
+            const size_t rb = (size_t)gx::row_bytes(hty, tp2::kEmbd);
+            const size_t c1_bytes = (size_t)m1_new * rb;
+            const size_t cap_bytes = bal_force ? (1024ull << 20) : (192ull << 20);
+            size_t free1 = 0, tot1 = 0;
+            GXH(hipSetDevice(E.c[1].dev));
+            if (rb > 0 && n_move > 0 && c1_bytes <= cap_bytes &&
+                hipMemGetInfo(&free1, &tot1) == hipSuccess &&
+                free1 >= c1_bytes + (1024ull << 20)) {
+                uint8_t* h_c1 = nullptr;
+                uint8_t* h_chk = nullptr;
+                const size_t chk_rows = std::max<size_t>(1u, (16ull << 20) / rb);
+                const size_t chk_bytes = chk_rows * rb;
+                if (hipHostMalloc((void**)&h_c1, c1_bytes, hipHostMallocPortable) == hipSuccess &&
+                    hipHostMalloc((void**)&h_chk, chk_bytes, hipHostMallocPortable) == hipSuccess) {
+                    auto gather_pinned = [&](int dev_id, const uint8_t* d_rows,
+                                             const int32_t* row_ids, int nrows, uint8_t* dst_base) -> bool {
+                        if (nrows <= 0) return true;
+                        GXH(hipSetDevice(dev_id));
+                        int idx = 0;
+                        while (idx < nrows) {
+                            const int r_lo = row_ids[idx];
+                            const int r_lim = r_lo + (int)chk_rows;
+                            int j = idx;
+                            while (j < nrows && row_ids[j] < r_lim) ++j;
+                            const int r_hi = row_ids[j - 1];
+                            const size_t span_rows = (size_t)(r_hi - r_lo + 1);
+                            if (hipMemcpy(h_chk, d_rows + (size_t)r_lo * rb, span_rows * rb,
+                                          hipMemcpyDeviceToHost) != hipSuccess)
+                                return false;
+                            for (int k = idx; k < j; ++k) {
+                                std::memcpy(dst_base + (size_t)k * rb,
+                                            h_chk + (size_t)(row_ids[k] - r_lo) * rb, rb);
+                            }
+                            idx = j;
+                        }
+                        return true;
+                    };
+                    bool ok_g = gather_pinned(E.c[0].dev, (const uint8_t*)E.c[0].P.head_rows,
+                                              loc[0].data() + m0_new, n_move, h_c1);
+                    if (ok_g && n1 > 0) {
+                        ok_g = gather_pinned(E.c[1].dev, (const uint8_t*)E.c[1].P.head_rows,
+                                             loc[1].data(), n1, h_c1 + (size_t)n_move * rb);
+                    }
+                    if (ok_g) {
+                        GXH(hipSetDevice(E.c[1].dev));
+                        if (hipMalloc((void**)&D.d_dv_w_c1, c1_bytes) == hipSuccess) {
+                            if (hipMemcpy(D.d_dv_w_c1, h_c1, c1_bytes, hipMemcpyHostToDevice) == hipSuccess) {
+                                std::vector<int32_t> g1_new;
+                                g1_new.reserve((size_t)m1_new);
+                                g1_new.insert(g1_new.end(), glob[0].begin() + m0_new, glob[0].end());
+                                g1_new.insert(g1_new.end(), glob[1].begin(), glob[1].end());
+                                loc[0].resize((size_t)m0_new);
+                                glob[0].resize((size_t)m0_new);
+                                loc[1].clear();
+                                glob[1].swap(g1_new);
+                                balanced = true;
+                                bal_c1_bytes = c1_bytes;
+                            } else {
+                                (void)hipFree(D.d_dv_w_c1);
+                                D.d_dv_w_c1 = nullptr;
+                            }
+                        }
+                    }
+                }
+                if (h_chk) (void)hipHostFree(h_chk);
+                if (h_c1) (void)hipHostFree(h_c1);
+            }
+            GXH(hipSetDevice(E.c[0].dev));
+        }
+    }
+
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        D.dv_n[r] = (int)glob[r].size();
+        if (!glob[r].empty()) {
+            GXH(hipSetDevice(E.c[r].dev));
+            if (!loc[r].empty()) {
+                GXH(hipMalloc((void**)&D.d_dv_local[r], loc[r].size() * sizeof(int32_t)));
+                GXH(hipMemcpy(D.d_dv_local[r], loc[r].data(), loc[r].size() * sizeof(int32_t), hipMemcpyHostToDevice));
+            }
+            GXH(hipMalloc((void**)&D.d_dv_global[r], glob[r].size() * sizeof(int32_t)));
+            GXH(hipMemcpy(D.d_dv_global[r], glob[r].data(), glob[r].size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        }
+    }
+    GXH(hipSetDevice(E.c[0].dev));
     D.use_dvocab = true;
-    std::printf("  dflash2 draft-vocab %s: total %d (card0 %d, card1 %d, 0 extra head VRAM)\n",
-                path, tot, D.dv_n[0], D.dv_n[1]);
+    if (balanced) {
+        std::printf("  dflash2 draft-vocab %s: total %d (balanced TP=2: card0 %d, card1 %d, +%.1f MiB c1)\n",
+                    path, tot, D.dv_n[0], D.dv_n[1], (double)bal_c1_bytes / 1048576.0);
+    } else {
+        std::printf("  dflash2 draft-vocab %s: total %d (card0 %d, card1 %d, 0 extra head VRAM)\n",
+                    path, tot, D.dv_n[0], D.dv_n[1]);
+    }
     return true;
 }
 
@@ -680,6 +783,24 @@ static inline bool df2_init(Engine& E, DFlash2Ctx& D, const char* path, std::str
         }
     }
 
+    // Stage 4 (v0.2.0): Allocate isolated 0-ULP exact burst arena BEFORE expert_pool_both()
+    // so --spec K and --spec 0 share identical nres and zero d0-borrow evictions occur.
+    if (burst_is_enabled()) {
+        int devs[2] = {E.c[0].dev, (gx::ActiveSpec::kTP > 1) ? E.c[1].dev : E.c[0].dev};
+        const int bmax = tp2::burst_ex::burst_max_t_cfg();
+        if (tp2::burst_ex::burst_alloc(D.burst, devs, bmax, C.n_taps)) {
+            std::printf("  [burst] alloc maxT=%d rb_vram=%d vram=%.1f/%.1f MiB host=%.1f/%.1f MiB\n",
+                        D.burst.maxt, (int)D.burst.c[0].rb_in_vram,
+                        D.burst.c[0].vram_bytes / 1048576.0,
+                        (gx::ActiveSpec::kTP > 1 ? D.burst.c[1].vram_bytes : 0u) / 1048576.0,
+                        D.burst.c[0].host_bytes / 1048576.0,
+                        (gx::ActiveSpec::kTP > 1 ? D.burst.c[1].host_bytes : 0u) / 1048576.0);
+        } else {
+            std::printf("  [burst] alloc skipped (insufficient memory; using standard T<=%d verify)\n",
+                        tp2::kMaxT);
+        }
+    }
+
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         size_t f1 = 0, t1 = 0;
         GXH(hipSetDevice(E.c[r].dev));
@@ -716,7 +837,11 @@ static inline bool df2_draft_block(Engine& E, DFlash2Ctx& D, int32_t anchor, int
     const float* d_out1_c0 = D.mod.d_out + (size_t)C.H;
     int m0 = D.use_dvocab ? D.dv_n[0] : tp2::kHeadRowsLoc;
     int m1 = (gx::ActiveSpec::kTP > 1) ? (D.use_dvocab ? D.dv_n[1] : tp2::kHeadRowsLoc) : 0;
-    const uint8_t* W1_head = (gx::ActiveSpec::kTP > 1) ? (const uint8_t*)E.c[1].P.head_rows : nullptr;
+    const uint8_t* W1_head = (gx::ActiveSpec::kTP > 1)
+                                 ? ((D.use_dvocab && D.d_dv_w_c1 != nullptr)
+                                        ? D.d_dv_w_c1
+                                        : (const uint8_t*)E.c[1].P.head_rows)
+                                 : nullptr;
     int base1_head = tp2::kHeadRowsLoc;
     int pref_idx = 0;
     const bool high_burst = ((pos_anchor - D.high_pos[2]) <= 256) &&
@@ -962,7 +1087,8 @@ static inline bool df2_draft_block(Engine& E, DFlash2Ctx& D, int32_t anchor, int
                 GXH(hipMemcpyAsync(D.d_head_bq[1], D.h_head_bq_pin, bq_bytes,
                                    hipMemcpyHostToDevice, E.st[1]));
                 df2_s50::launch_head_kq_s50(E.c[1].P.head_type, W1_head,
-                                            D.d_head_bq[1], D.use_dvocab ? D.d_dv_local[1] : nullptr,
+                                            D.d_head_bq[1],
+                                            (D.use_dvocab && !D.d_dv_w_c1) ? D.d_dv_local[1] : nullptr,
                                             E.c[1].bs.logits_loc, m1, tp2::kEmbd, n_draft, E.st[1]);
                 gx_df2::k_df2_topk16_s1<<<dim3((unsigned)gx_df2::kTopKBlk, (unsigned)n_draft), 256, 0, E.st[1]>>>(
                     E.c[1].bs.logits_loc, m1, base1_head,
@@ -1001,7 +1127,7 @@ static inline bool df2_draft_block(Engine& E, DFlash2Ctx& D, int32_t anchor, int
                 tp2::Args P1_h = E.c[1].P;
                 P1_h.head_rows = (void*)W1_head;
                 launch_df2_head(P1_h, D.d_out_c1, n_draft,
-                                D.use_dvocab ? D.d_dv_local[1] : nullptr, m1,
+                                (D.use_dvocab && !D.d_dv_w_c1) ? D.d_dv_local[1] : nullptr, m1,
                                 E.c[1].bs.logits_loc, D.d_head_xq[1], D.d_head_xsc[1], E.st[1]);
                 gx_df2::k_df2_topk16_s1<<<dim3((unsigned)gx_df2::kTopKBlk, (unsigned)n_draft), 256, 0, E.st[1]>>>(
                     E.c[1].bs.logits_loc, m1, base1_head,
@@ -1350,11 +1476,45 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
                 ec_live.verify_ms[T] = ec_live.t1_ms * 1.05;
     }
 
-    std::vector<int64_t> toks((size_t)tp2::kMaxT);
+    std::vector<int64_t> toks((size_t)tp2::burst_ex::kBurstMaxT);
     const int max_pos = E.c[0].P.kv_i8 ? E.c[0].P.kv_max : tp2::kMaxPos;
     const bool filt_dice = g_dice_cfg.is_filtered();
     const bool pure_dice = g_dice_cfg.is_stochastic() && !filt_dice;
     const bool env_trace = (std::getenv("GX_DF2_TRACE") != nullptr);
+    const bool burst_layers_ok = [&]() {
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r)
+            for (int L = 0; L < g_nlayers; ++L)
+                if (!tp2::burst_ex::burst_layer_supported(E.c[r].lay_h[(size_t)L])) return false;
+        return true;
+    }();
+    const bool burst_run_env = []() {
+        const char* e = std::getenv("GX_BURST_RUN");
+        return !(e && e[0] == '0');
+    }();
+    const bool burst_on = D.burst.ready && burst_is_enabled() && burst_run_env && use_sam && burst_layers_ok &&
+                          !E.c[0].P.gdn_i8 && !tp2::bt_seq_mode() &&
+                          !tp2::s50_fast::s50_q8moe_on<gx::ActiveSpec>() &&
+                          !pool_det_adapt_on();
+    const int b_min_mlen = []() {
+        const char* e = std::getenv("GX_BURST_MIN_MLEN");
+        return (e && *e) ? std::atoi(e) : 8;
+    }();
+    const int b_start_t = [&]() {
+        const char* e = std::getenv("GX_BURST_START_T");
+        int v = (e && *e) ? std::atoi(e) : (2 * tp2::kMaxT);
+        if (v < tp2::kMaxT + 1) v = tp2::kMaxT + 1;
+        if (v > D.burst.maxt) v = D.burst.maxt;
+        return v;
+    }();
+    const int b_need_streak = []() {
+        const char* e = std::getenv("GX_BURST_STREAK");
+        return (e && *e) ? std::atoi(e) : 2;
+    }();
+    int b_cur_T = b_start_t;
+    int b_sam_streak = 0;
+    int64_t b_wins = 0, b_drafted = 0, b_accepted = 0, b_max_a = 0;
+    int64_t b_hsl_run = 0, b_hsl_tot = 0;
+    double b_fwd_ms = 0.0, b_head_ms = 0.0, b_rb_ms = 0.0, b_peak_toks = 0.0;
     const bool step_lat_on = (std::getenv("GX_STEP_LAT") != nullptr &&
                               std::atoi(std::getenv("GX_STEP_LAT")) != 0);
     std::vector<double> win_lat_ms, tok_lat_ms;
@@ -1387,38 +1547,54 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
         const int det_kcap = (det_next_b > dec_fwd) ? (det_next_b - dec_fwd - 1) : max_sam;
         const int K_sam = std::min(det_kcap, std::min(max_sam, std::min(need, max_pos - pos - 2)));
         const int K_df2 = std::min(det_kcap, std::min(max_df2, std::min(need, max_pos - pos - 2)));
+        const int K_burst_cap = burst_on
+            ? std::min(D.burst.maxt - 1, std::min(need, max_pos - pos - 2))
+            : 0;
+        const int K_burst_try = burst_on ? std::min(K_burst_cap, b_cur_T - 1) : 0;
 
-        int32_t drafts[tp2::kMaxT] = {0};
+        int32_t drafts[tp2::burst_ex::kBurstMaxT] = {0};
         float probs[tp2::kMaxT] = {0.0f};
         int D_run = 0;
         bool sam_used = false;
+        bool use_burst_win = false;
 
         if (K_sam >= 1) {
-            int32_t sam_d[tp2::kMaxT] = {0};
+            int32_t sam_d[tp2::burst_ex::kBurstMaxT] = {0};
             int sam_n = 0;
-            const int mlen = use_sam ? D.ngram.query(K_sam, sam_d, &sam_n) : 0;
+            const int K_q = std::max(K_sam, K_burst_try);
+            const int mlen = use_sam ? D.ngram.query(K_q, sam_d, &sam_n) : 0;
             const bool sam_strong = (mlen >= 6 && sam_n >= 3) || (mlen >= 5 && sam_n >= 4);
             if (sam_strong) {
                 sam_used = true;
                 ++s.sam_wins;
-                D_run = sam_n;
-                if (use_evict && ec_live.ready) {
-                    const double p0 = (mlen >= 8) ? 0.97 : ((mlen >= 6) ? 0.92 : 0.85);
-                    const double q_c = (mlen >= 8) ? 0.97 : ((mlen >= 6) ? 0.94 : 0.90);
-                    double best_r = 1.0 / ec_live.t1_ms;
-                    int best_d = 0;
-                    double cprod = 1.0, etok = 1.0;
-                    for (int d = 1; d <= sam_n; ++d) {
-                        cprod *= (d == 1 ? p0 : q_c);
-                        etok += cprod;
-                        const double cost = ec_live.verify_ms[d + 1] + (1.0 - cprod) * ec_live.rb_ms;
-                        const double r = etok / cost;
-                        if (r > best_r) { best_r = r; best_d = d; }
+                const bool burst_trig = (b_sam_streak >= b_need_streak) || (mlen >= b_min_mlen + 12);
+                if (burst_on && mlen >= b_min_mlen && burst_trig &&
+                    sam_n >= tp2::kMaxT && K_burst_try >= tp2::kMaxT) {
+                    use_burst_win = true;
+                    D_run = std::min(sam_n, K_burst_try);
+                } else {
+                    const int sam_n_std = std::min(sam_n, K_sam);
+                    D_run = sam_n_std;
+                    if (use_evict && ec_live.ready) {
+                        const double p0 = (mlen >= 8) ? 0.97 : ((mlen >= 6) ? 0.92 : 0.85);
+                        const double q_c = (mlen >= 8) ? 0.97 : ((mlen >= 6) ? 0.94 : 0.90);
+                        double best_r = 1.0 / ec_live.t1_ms;
+                        int best_d = 0;
+                        double cprod = 1.0, etok = 1.0;
+                        for (int d = 1; d <= sam_n_std; ++d) {
+                            cprod *= (d == 1 ? p0 : q_c);
+                            etok += cprod;
+                            const double cost = ec_live.verify_ms[d + 1] + (1.0 - cprod) * ec_live.rb_ms;
+                            const double r = etok / cost;
+                            if (r > best_r) { best_r = r; best_d = d; }
+                        }
+                        D_run = best_d;
                     }
-                    D_run = best_d;
                 }
                 for (int i = 0; i < D_run; ++i) drafts[i] = sam_d[i];
             } else if (K_df2 >= 1) {
+                b_sam_streak = 0;
+                b_cur_T = b_start_t;
                 if (!df2_draft_block(E, D, tok, pos, K_df2, drafts, probs)) return false;
                 if (use_evict && conf_thr > 0.0f) {
                     int keep = 0;
@@ -1484,6 +1660,189 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
             GXH(hipSetDevice(E.c[0].dev));
             D.mod.ingest_context(D.d_tap_t1, 1, pos, E.st[0], use_graph, E.od[0].get());
             s.catch_ms += lap();
+        } else if (use_burst_win && D_run >= tp2::kMaxT) {
+            // Stage 4 (v0.2.0): Lossless 0-ULP Exact Burst Verify (`T = D_run + 1 > kMaxT`)
+            // + Early-Exit Sliced `lm_head` + Single-Launch All-Layer Rollback Commit!
+            const int T = D_run + 1;
+            toks[0] = tok;
+            for (int i = 0; i < D_run; ++i) toks[(size_t)(i + 1)] = drafts[i];
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                batch_snap_copy(g_snap[r], E.c[r].ssm_base, E.c[r].conv_base, E.c[r].P.ple_hist,
+                                true, E.st[r], E.c[r].P.idx_tail, E.c[r].P.idx_dead,
+                                E.c[r].ssm_q8_base, E.c[r].ssm_sc_base);
+            }
+            const double w_snap = lap();
+            s.snap_ms += w_snap;
+
+            const auto bf0 = std::chrono::steady_clock::now();
+            if (!burst_forward_exact(E, D.burst, toks.data(), T, pos, lazy)) return false;
+            const auto bf1 = std::chrono::steady_clock::now();
+
+            int vg[tp2::burst_ex::kBurstMaxT + 1] = {0};
+            int j = D_run;
+            if (filt_dice) ensure_topk_batch_pin();
+            const int tot_hsl = (T + tp2::kMaxT - 1) / tp2::kMaxT;
+            int run_hsl = 0;
+            for (int s0 = 0; s0 < T; s0 += tp2::kMaxT) {
+                const int cT = std::min(tp2::kMaxT, T - s0);
+                ++run_hsl;
+                burst_head_slice(E, D.burst, s0, cT);
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    if (filt_dice) {
+                        k_head_topk<<<cT, 1024, 2 * 1024 * sizeof(float), E.st[r]>>>(
+                            E.c[r].bs.logits_loc, tp2::kHeadRowsLoc,
+                            g_topk_pin_b + (size_t)r * (size_t)tp2::kMaxT, 1.0f / g_dice_cfg.temp);
+                    } else if (pure_dice) {
+                        gx_dice::k_row_gumbel_argmax<<<cT, 256, 0, E.st[r]>>>(
+                            E.c[r].bs.logits_loc, tp2::kHeadRowsLoc, r * tp2::kHeadRowsLoc,
+                            g_dice_cfg.seed, pos + 1 + s0, 1.0f / g_dice_cfg.temp, D.d_vscan[r]);
+                        GXH(hipMemcpyAsync(D.h_vfold[r], D.d_vscan[r], (size_t)cT * 2u * sizeof(float),
+                                           hipMemcpyDeviceToHost, E.st[r]));
+                    } else {
+                        mtp::k_mtp_row_argmax<<<cT, 256, 0, E.st[r]>>>(
+                            E.c[r].bs.logits_loc, tp2::kHeadRowsLoc, D.d_vscan[r]);
+                        GXH(hipMemcpyAsync(D.h_vfold[r], D.d_vscan[r], (size_t)cT * 2u * sizeof(float),
+                                           hipMemcpyDeviceToHost, E.st[r]));
+                    }
+                }
+                int* ep = g_err_pin();
+                ep[0] = ep[1] = 0;
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    GXH(hipStreamSynchronize(E.st[r]));
+                    GXH(hipMemcpy(ep + r, E.c[r].P.errflag, 4, hipMemcpyDeviceToHost));
+                }
+                if (ep[0] != 0 || (gx::ActiveSpec::kTP > 1 && ep[1] != 0) || kv_pager_has_io_error()) {
+                    std::printf("!! df2_spec_decode[burst]: peer/pager error pos=%d T=%d err=%d/%d io_err=%d\n",
+                                pos, T, ep[0], ep[1], (int)kv_pager_has_io_error());
+                    return false;
+                }
+                if (filt_dice) {
+                    float vbuf[2 * kHeadTopkOut];
+                    int ibuf[2 * kHeadTopkOut];
+                    for (int lt = 0; lt < cT; ++lt) {
+                        const TkPin* a0 = g_topk_pin_b + lt;
+                        const TkPin* b0 = (gx::ActiveSpec::kTP > 1) ? (g_topk_pin_b + tp2::kMaxT + lt) : a0;
+                        const double mx = (gx::ActiveSpec::kTP > 1)
+                                              ? (double)(a0->mx > b0->mx ? a0->mx : b0->mx)
+                                              : (double)a0->mx;
+                        const double sum = (gx::ActiveSpec::kTP > 1)
+                                               ? ((double)a0->sum * std::exp((double)a0->mx - mx) +
+                                                  (double)b0->sum * std::exp((double)b0->mx - mx))
+                                               : (double)a0->sum;
+                        int nc = 0;
+                        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                            const TkPin* p = (r == 0) ? a0 : b0;
+                            const int lim = std::max(0, std::min(p->n, kHeadTopkOut));
+                            for (int i = 0; i < lim; ++i) {
+                                if (p->idx[i] < 0) break;
+                                vbuf[nc] = p->val[i];
+                                ibuf[nc] = r * tp2::kHeadRowsLoc + p->idx[i];
+                                ++nc;
+                            }
+                        }
+                        vg[s0 + lt] = gx_dice::dice_select_topk(vbuf, ibuf, nc, mx, sum, g_dice_cfg, pos + 1 + s0 + lt);
+                    }
+                } else {
+                    const float* vf0 = D.h_vfold[0];
+                    const float* vf1 = D.h_vfold[1];
+                    for (int lt = 0; lt < cT; ++lt) {
+                        const int i0 = (int)vf0[lt * 2 + 1];
+                        if constexpr (gx::ActiveSpec::kTP > 1) {
+                            const float v0 = vf0[lt * 2 + 0];
+                            const float v1 = vf1[lt * 2 + 0];
+                            const int i1 = (int)vf1[lt * 2 + 1];
+                            vg[s0 + lt] = (v1 > v0) ? (tp2::kHeadRowsLoc + i1) : i0;
+                        } else {
+                            vg[s0 + lt] = i0;
+                        }
+                    }
+                }
+                bool stopped = false;
+                for (int lt = 0; lt < cT; ++lt) {
+                    const int gt = s0 + lt;
+                    if (gt < D_run && vg[gt] != (int)drafts[gt]) {
+                        j = gt;
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (stopped) break;
+            }
+            const auto bf2 = std::chrono::steady_clock::now();
+
+            a = j + 1;
+            tok_new = (int32_t)vg[j];
+            const double w_ver = lap();
+            s.verify_ms += w_ver;
+
+            for (int i = 1; i < a; ++i) {
+                const int32_t acc_t = (int32_t)toks[(size_t)i];
+                out->push_back(acc_t);
+                D.ngram.push(acc_t);
+                df2_note_tok(D, acc_t, pos + i);
+            }
+
+            const bool ovl_ctx = (D.ctx_st != nullptr);
+            if (ovl_ctx && D.burst.c[0].df2_tap != nullptr) {
+                GXH(hipSetDevice(E.c[0].dev));
+                // Eager (use_graph=false): `df2_tap + off*fk` varies across slices (never reuse D.d_tap_bt graph!)
+                for (int off = 0; off < a; off += gx_df2::kMaxBlock) {
+                    const int nb = std::min(gx_df2::kMaxBlock, a - off);
+                    D.mod.ingest_context(D.burst.c[0].df2_tap + (size_t)off * (size_t)fk,
+                                         nb, pos + off, D.ctx_st, false, nullptr);
+                }
+            }
+            if (!burst_rollback_exact(E, D.burst, a)) {
+                std::printf("!! df2_spec_decode[burst]: rollback failed (a=%d)\n", a);
+                return false;
+            }
+            E.hist.resize((size_t)(pos + a));
+            set_pos(E, pos + a);
+            const double w_rb = lap();
+            s.rollback_ms += w_rb;
+
+            GXH(hipSetDevice(E.c[0].dev));
+            if (ovl_ctx) {
+                GXH(hipStreamSynchronize(D.ctx_st));
+            } else if (D.burst.c[0].df2_tap != nullptr) {
+                for (int off = 0; off < a; off += gx_df2::kMaxBlock) {
+                    const int nb = std::min(gx_df2::kMaxBlock, a - off);
+                    D.mod.ingest_context(D.burst.c[0].df2_tap + (size_t)off * (size_t)fk,
+                                         nb, pos + off, E.st[0], false, nullptr);
+                }
+            }
+            const double w_cat = lap();
+            s.catch_ms += w_cat;
+
+            const double fm_cpu = std::chrono::duration<double, std::milli>(bf1 - bf0).count();
+            const double hm_tot = std::chrono::duration<double, std::milli>(bf2 - bf1).count();
+            const double w_tot = w_snap + w_ver + w_rb + w_cat;
+            ++b_wins;
+            b_drafted += D_run;
+            b_accepted += a;
+            if (a > b_max_a) b_max_a = a;
+            b_hsl_run += run_hsl;
+            b_hsl_tot += tot_hsl;
+            b_fwd_ms += fm_cpu;
+            b_head_ms += hm_tot;
+            b_rb_ms += w_rb;
+            if (w_tot > 0.0) {
+                const double w_toks = (double)a * 1000.0 / w_tot;
+                if (w_toks > b_peak_toks) b_peak_toks = w_toks;
+            }
+            // Adaptive geometric ramp on high accept, instant cool-down on miss (GUARDRAILS §3.9)
+            if (a >= (T * 3) / 4) {
+                ++b_sam_streak;
+                int next_T = (b_cur_T < 32) ? 32 : (b_cur_T * 2);
+                if (next_T > D.burst.maxt) next_T = D.burst.maxt;
+                b_cur_T = next_T;
+            } else if (a < T / 2) {
+                b_sam_streak = 0;
+                b_cur_T = b_start_t;
+            }
         } else {
             const int T = D_run + 1;
             toks[0] = tok;
@@ -1647,6 +2006,10 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
             }
             s.catch_ms += lap();
 
+            if (sam_used) {
+                if (a >= (T * 3) / 4) ++b_sam_streak;
+                else if (a < T / 2) { b_sam_streak = 0; b_cur_T = b_start_t; }
+            }
             if (env_trace && win_idx <= 5) {
                 std::printf("[df2] win %d pos %d sam=%d D=%d a=%d p0=%.2f drafts=%d,%d,%d,%d vg=%d,%d,%d,%d\n",
                             win_idx, pos, (int)sam_used, D_run, a, probs[0],
@@ -1698,6 +2061,17 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
         std::printf("  [step-lat] spec n=%zu win(ms) p50=%.3f p95=%.3f p99=%.3f max=%.3f | "
                     "tok(ms) p50=%.3f p95=%.3f p99=%.3f max=%.3f\n",
                     win_lat_ms.size(), wp50, wp95, wp99, wmax, tp50, tp95, tp99, tmax);
+    }
+    if (b_wins > 0) {
+        const double b_acc = b_drafted > 0 ? (100.0 * (double)(b_accepted - b_wins) / (double)b_drafted) : 0.0;
+        const double b_tot_ms = b_fwd_ms + b_head_ms + b_rb_ms;
+        const double b_avg_toks = b_tot_ms > 0.0 ? ((double)b_accepted * 1000.0 / b_tot_ms) : 0.0;
+        std::printf("  [burst] wins=%lld drafted=%lld acc=%.1f%% (%.2f tok/win, max_a=%lld) "
+                    "avg=%.1f tok/s peak=%.1f tok/s hsl=%lld/%lld (ver=%.1f ms rb=%.1f ms)\n",
+                    (long long)b_wins, (long long)b_drafted, b_acc,
+                    (double)b_accepted / (double)b_wins, (long long)b_max_a,
+                    b_avg_toks, b_peak_toks, (long long)b_hsl_run, (long long)b_hsl_tot,
+                    b_fwd_ms + b_head_ms, b_rb_ms);
     }
     if ((int)out->size() > ngen) out->resize((size_t)ngen);
     if (use_evict_med && ec_live.ready) {

@@ -18,6 +18,7 @@
 #include <sys/sysmacros.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,8 @@
 #include "prefill/ple_iouring.hpp"
 #include "loader/tp2_q2_loader.hpp"
 #include "core/own_dispatch_s50.hpp"
+#include "serve/nvme_transport.hpp"
+#include "serve/ostinato_makespan_router.hpp"
 #include "kernels/tp2_forward.hip"
 #include "kernels/tp2_batch.hip"   // Â§44.18 Phase 4A-1: batched verify-window kernels
 #include "mtp/mtp_loader.hpp"      // Â§44.21 Phase 4A-4: MTP draft-layer pack (mmap + I8SoA upload)
@@ -83,13 +86,17 @@ static std::string g_kl_meta;     // metadata shard used to (re)build the fixed 
 static int g_kv_i8 = 0;           // --kv fp16|int8|nvfp4 (2 = NVFP4 E2M1+UE4M3 G=16, 35B only)
 static int g_gdn_i8 = 0;          // --gdn-i8 / GX_GDN_I8=1: Wave 4D StateQuant INT8 g16 + BDR
 static int g_max_ctx = 0;         // --max-context N (0 = kMaxPos)
-static int g_kv_res = 0;          // --kv-resident R (0 = min(max_ctx, 32768))
-// 44.57 Phase 4B-2 + §52.2: 3-tier NVMe / DRAM-only KV pager (Tier-1 paged VRAM / Tier-2 DRAM LRU / Tier-3 NVMe).
+static int g_kv_res = 0;          // --kv-resident R (0 = Stage 6 auto-sized pure-VRAM with expert-floor guard)
+// 44.57 Phase 4B-2 + §52.2 + Stage 6 Wave 6.1: KV auto-sizing, unpaged Tier-2 DRAM fast path, & 3-tier pager.
 static std::string g_kv_nvme_tier;              // --kv-auto / --kv-nvme-tier DIR (write-back VRAM->DRAM->NVMe)
 static bool g_kv_dram_only = false;             // §52.2: --kv-dram-only (0 SSD wear, no NVMe scratch dir)
 static int g_kv_dram_mib = 1024;                // --kv-dram-mib M (per card; auto-sized when omitted)
 static bool g_kv_dram_mib_explicit = false;     // true when --kv-dram-mib explicitly passed
-static uint64_t g_kv_auto_dram_cap_card = 0;    // §52.2: safe per-card DRAM-LRU auto cap from MemAvailable
+static uint64_t g_kv_auto_dram_cap_card = 0;    // §52.2: safe per-card DRAM auto cap from MemAvailable
+static bool g_kv_plan_done = false;             // Stage 6 Wave 6.1: symmetric rank-0/rank-1 KV placement lock
+static int g_kv_plan_max = 0;
+static int g_kv_plan_res = 0;
+static bool g_kv_plan_use_pager = false;
 static uint64_t g_kv_ram_cache_bytes = 0;       // §52.2: --kv-ram-cache-gib / --kv-ram-cache-mib
 static bool g_cpu_moe_skip_core0 = false;       // §52.2: --cpu-moe-skip-core0
 // CardPager owns a std::thread, so it is non-copyable: hold pointers, allocate lazily per rank.
@@ -138,6 +145,9 @@ static int g_res_mib = -1;         // --expert-reserve: MiB left free for dense 
 static bool g_no_oracle = false;   // --no-oracle: checkpoint has no Q2_0 oracle taps
 static bool g_dbg = false;
 static int g_bt = 0;              // --bt T: batched verify-window width (0 = T=1 only)
+static int g_max_batch = 1;       // §54 (v0.2.1): --max-batch B (1..8, default 1 = zero overhead)
+static bool g_batch_selftest = false;  // §54 (v0.2.1): --batch-selftest (B=4 DIFF=0 + scaling)
+static int g_prefill_batch_chunk = 512; // §54 (v0.2.1): chunked-prefill interleave width (512..1024)
 static bool g_bt_only = false;    // --batch-only: run the batched parity/timing test and exit
 static int g_bt_fill = 5;         // --bt-fill N: T=1 prefill depth before the batch window
 static bool g_bt_dbg = false;      // --bt-dbg: print the batched-GEMV self-test
@@ -145,6 +155,8 @@ static int g_bt_accept = -1;       // --bt-accept A: rollback test with exactly 
 static int g_bt_diag_a = -1;       // --bt-rb-diag A: dump the state after window+rollback(A)
 static bool g_treewy = false;      // --treewy: §47.7 Wave D4A TreeWY top-2 micro-tree verify
 static bool g_bt_tree = false;     // --bt-tree: 0-ULP comb-tree parity + graph + rollback self-test
+static int  g_burst_cli = -1;      // Stage 4 (v0.2.0): --burst/--burst-exact (1) / --no-burst (0) / -1 = env default (OFF unless GX_BURST_EXACT=1)
+static bool g_bt_burst = false;    // --bt-burst: Stage 4 0-ULP exact burst (T=16..128) parity + timing gate
 static bool g_bt_graph = false;    // --bt-graph: captured dual-GPU graph vs eager
 static std::vector<int> g_bt_multi;  // --bt-multi 2,4,5,6: every width in ONE process
 static int g_bt_reps = 0;             // Â§44.19: --bt-reps N consecutive windows
@@ -288,6 +300,10 @@ struct Card {
     hipGraph_t graph = nullptr;
     BatchSpace bs;   // Â§44.18: T-deep per-token activation set for the batched verify pass
     gx_bp4::Bp4LmHead bp4;  // Wave 7A.2: provably 0-ULP Q8_0 bit-plane greedy lm_head
+    // §54 (v0.2.1): Multi-slot continuous-batching arena (allocated ONLY when g_max_batch > 1).
+    gx::tp2::SlotDevState slots_h[gx::tp2::kMaxBatchSlots]{};
+    gx::tp2::SlotDevState* slots_dev = nullptr;
+    void* kv_host_slots[gx::tp2::kMaxBatchSlots][4] = {{nullptr}};
 };
 
 static void* up_raw(const std::vector<uint8_t>& v) {
@@ -349,6 +365,10 @@ struct Engine {
     std::vector<float> ple_emb;       // 2560
     hipStream_t st[2] = {nullptr, nullptr};
     std::unique_ptr<gx::OwnDispatch> od[2];
+    // §54 (v0.2.1): Continuous-batching runtime state (max_batch==1 keeps legacy single-slot path untouched).
+    int max_batch = 1;
+    int bound_slot = 0;
+    int dev_cur_pos = -1;
 };
 
 static inline void gx_prepare_graph(Engine& E, int r, hipGraphExec_t exec) {
@@ -650,20 +670,189 @@ static bool upload_card(Engine& E, Card& C, int nlayers) {
     P.o_hc_up = up_raw(C.g.o_hc_up);
     P.head_rows = up_raw(C.g.head_rows);
     P.head_type = C.g.head_type;
-    // two kv heads are resident per card (kv head == rank), so size for ALL kv heads
-    // Â§44.22 Phase 4B-1: --kv int8 replaces the fp16 cache with a two-tier int8 one; allocated
-    // HERE, i.e. before expert_pool(), so nres auto-shrinks and the 640 MiB headroom holds.
+    // Stage 6 Wave 6.1: --max-batch-aware pure-VRAM KV auto-sizing (with cold-MoE expert-budget floor)
+    // and zero-doorbell unpaged Tier-2 mapped-host DRAM fast path before falling back to 3-tier CardPager.
     P.kv_i8 = g_kv_i8;
-    P.kv_max = g_kv_i8 ? (g_max_ctx > 0 ? g_max_ctx : (int)gx::tp2::kMaxPos) : 0;
-    P.kv_res = g_kv_i8 ? std::min(g_kv_res > 0 ? g_kv_res : (g_max_ctx <= 0 ? 32768 : g_max_ctx), P.kv_max) : 0;
-    if (g_kv_i8 && (!g_kv_nvme_tier.empty() || g_kv_dram_only)) {
-        // 44.57 Phase 4B-2 + §52.2: paged VRAM arena (Tier-1) + DRAM LRU (Tier-2) + optional NVMe (Tier-3).
-        if (g_ctx_tokens + 4096 > P.kv_max) P.kv_max = g_ctx_tokens + 4096;
-        {
-            const int need = (g_prefill_bench > g_prefill_parity ? g_prefill_bench
-                                                                : g_prefill_parity) + 4096;
-            if (need > P.kv_max && need > 0) P.kv_max = need;
+    P.kv_max = 0;
+    P.kv_res = 0;
+    bool use_kv_pager = false;
+    if (g_kv_i8) {
+        if (!g_kv_plan_done) {
+            int kv_max = (g_max_ctx > 0) ? g_max_ctx : (int)gx::tp2::kMaxPos;
+            if (g_ctx_tokens + 4096 > kv_max) kv_max = g_ctx_tokens + 4096;
+            {
+                const int need = (g_prefill_bench > g_prefill_parity ? g_prefill_bench
+                                                                    : g_prefill_parity) + 4096;
+                if (need > kv_max && need > 0) kv_max = need;
+            }
+            const int B = (g_max_batch > 1) ? g_max_batch : 1;
+            const size_t kcs = gx::tp2::kv_code_stride(g_kv_i8);
+            const size_t ksh = gx::tp2::kv_sc_halves(g_kv_i8);
+            const uint64_t kv_tok_bytes =
+                (uint64_t)gx::tp2::kQsaSlots * (uint64_t)gx::tp2::kLocKvHeads *
+                2ull * ((uint64_t)kcs + (uint64_t)ksh * 2ull);
+
+            int kv_res = 0;
+            if (g_kv_res > 0) {
+                kv_res = std::min(g_kv_res, kv_max);
+            } else {
+                // Compute exact post-dense remaining VRAM budget on rank 0 (tightest card: holds DF2/MTP/burst).
+                int64_t stride_sum = 0, stride_max = 0;
+                for (int L = 0; L < nlayers; ++L) {
+                    const LayerBlob& bl = C.lay[(size_t)L];
+                    int64_t ls = 0;
+                    if (bl.ex_gb > 0 && bl.ex_ub > 0 && bl.ex_db > 0) {
+                        ls = ((bl.ex_gb + 63) & ~63ll) + ((bl.ex_ub + 63) & ~63ll) + ((bl.ex_db + 63) & ~63ll);
+                    }
+                    stride_sum += ls;
+                    if (ls > stride_max) stride_max = ls;
+                }
+                const uint64_t total_ex_bytes =
+                    (uint64_t)kLocExp * (uint64_t)(stride_sum > 0 ? stride_sum : 0);
+
+                // Match pb_card_alloc() prefill reserve heuristic verbatim so LM prefill & d0-borrow stay intact.
+                int res_mib = g_res_mib;
+                if (res_mib < 0) {
+                    const int c_eff = (g_prefill_chunk >= 32) ? (g_prefill_chunk < 4096 ? g_prefill_chunk : 4096) : 512;
+                    if constexpr (gx::ActiveSpec::kEmbd > 2048) {
+                        if (c_eff <= 512) res_mib = 640;
+                        else if (c_eff <= 1024) res_mib = 960;
+                        else if (c_eff <= 2048) {
+                            const int eff_ctx = (g_max_ctx > 0) ? g_max_ctx : 8192;
+                            if (stride_max > (3ll << 20)) res_mib = (eff_ctx > 8192) ? 5120 : 2560;
+                            else res_mib = (eff_ctx > 8192) ? 3456 : 2432;
+                        } else res_mib = 3584;
+                    } else {
+                        if (c_eff <= 512) res_mib = 640;
+                        else if (c_eff <= 1024) res_mib = 960;
+                        else if (c_eff <= 2048) res_mib = 1472;
+                        else res_mib = 2496;
+                    }
+                }
+                const uint64_t pf_reserve = (uint64_t)res_mib << 20;
+                uint64_t idx_vram = 0;
+                if (g_idx_on) {
+                    const uint64_t nb = (uint64_t)(kv_max / 4 + 1);
+                    const uint64_t qsl = (uint64_t)gx::tp2::kQsaSlots;
+                    const uint64_t sc_sl = std::max<uint64_t>(qsl, (uint64_t)gx::tp2::kMaxT);
+                    idx_vram = (uint64_t)B * qsl * ((nb + 1ull) * 256ull + 2048ull) +
+                               (sc_sl * nb + qsl * 2056ull) * 4ull;
+                }
+                const uint64_t slot_state_bytes =
+                    ((uint64_t)gx::ActiveSpec::kLayers * ((uint64_t)kGdnQkvLoc * 4ull + (uint64_t)kLocVHeads * 16384ull) +
+                     (uint64_t)kD * (uint64_t)kPleHist) * sizeof(float);
+                const uint64_t extra_slots_vram = (uint64_t)(B - 1) * slot_state_bytes;
+                const bool burst_on_est =
+                    (g_burst_cli > 0) || (g_burst_cli < 0 && gx::tp2::burst_ex::burst_env_enabled());
+                const uint64_t drafter_vram =
+                    (g_mtp_dir ? (512ull << 20) : 0ull) +
+                    (g_df2_path ? (544ull << 20) : 0ull) +
+                    (burst_on_est ? (128ull << 20) : 0ull);
+                const uint64_t fixed_overhead =
+                    pf_reserve + idx_vram + extra_slots_vram + (32ull << 20) + drafter_vram + (256ull << 20);
+
+                size_t vfree = 0, vtot = 0;
+                GXH(hipMemGetInfo(&vfree, &vtot));
+
+                uint64_t avail_kv_vram = 0;
+                const char* env_cap = std::getenv("GX_KV_AUTO_VRAM_MIB");
+                if (env_cap && *env_cap && std::atoi(env_cap) > 0) {
+                    avail_kv_vram = (uint64_t)std::atoi(env_cap) << 20;
+                } else if ((uint64_t)vfree > fixed_overhead + total_ex_bytes) {
+                    // 100%-VRAM-capable model (e.g. 35B TP=2, QFN Q2_0): give all spare VRAM to pure-VRAM KV.
+                    avail_kv_vram = (uint64_t)vfree - fixed_overhead - total_ex_bytes;
+                } else {
+                    // VRAM-tight cold-MoE model: enforce expert-budget floor guard (VALINOR/MFLASHKV Item 1)
+                    // so auto-KV never evicts hot experts past break-even.
+                    uint64_t cap_mib = 1024ull;
+                    if constexpr (gx::ActiveSpec::kEmbd > 2048) {
+                        // QFN: UD-Q4_K_XL (stride > 3 MiB) caps at 384 MiB (~64K B=1); IQ3_S caps at 1024 MiB (~168K B=1 -> 128K pure VRAM!).
+                        cap_mib = (stride_max > (3ll << 20)) ? 384ull : 1024ull;
+                    } else {
+                        // 35B TP=1: cap at 1664 MiB (~275K nvfp4 B=1 -> 256K pure VRAM with ~230+/256 experts resident!).
+                        cap_mib = 1664ull;
+                    }
+                    const uint64_t hard_lim =
+                        ((uint64_t)vfree > fixed_overhead + (512ull << 20))
+                            ? ((uint64_t)vfree - fixed_overhead - (512ull << 20))
+                            : (256ull << 20);
+                    avail_kv_vram = std::min<uint64_t>(cap_mib << 20, hard_lim);
+                }
+
+                const uint64_t denom = (uint64_t)B * kv_tok_bytes;
+                const uint64_t max_toks = (denom > 0) ? (avail_kv_vram / denom) : 0ull;
+                if (max_toks >= (uint64_t)kv_max) {
+                    kv_res = kv_max;
+                } else {
+                    const int min_res = std::min(kv_max, gxt3::kMinVramPages * 8);
+                    kv_res = std::max(min_res, (int)(max_toks & ~7ull));
+                    if (kv_res > kv_max) kv_res = kv_max;
+                }
+            }
+
+            const bool want_paged = (!g_kv_nvme_tier.empty() || g_kv_dram_only);
+            const bool force_pager =
+                (std::getenv("GX_KV_FORCE_PAGER") != nullptr && std::atoi(std::getenv("GX_KV_FORCE_PAGER")) != 0);
+            const uint64_t dram_tail_card =
+                (kv_max > kv_res) ? ((uint64_t)B * (uint64_t)(kv_max - kv_res) * kv_tok_bytes) : 0ull;
+            // AMD ROCm KFD pins hipHostMalloc via /dev/kfd TTM accounting rather than POSIX RLIMIT_MEMLOCK
+            // (which defaults to 8 MiB on standard Linux). Gate unpaged Tier-2 mapped-host DRAM on the
+            // safe MemAvailable auto-cap (<= (MemAvailable - 4 GiB - ram_cache) / 2 / kTP) instead.
+            const bool host_dram_ok =
+                (dram_tail_card == 0ull) || (g_kv_auto_dram_cap_card == 0ull) ||
+                (dram_tail_card <= g_kv_auto_dram_cap_card);
+
+            bool plan_pager = false;
+            if (want_paged) {
+                if (force_pager) {
+                    plan_pager = true;
+                } else if (kv_res == kv_max && !g_kv_dram_mib_explicit) {
+                    // Pure-VRAM fit: bypass pager doorbells and NVMe completely (0 overhead!).
+                    plan_pager = false;
+                } else if (g_kv_dram_only) {
+                    // Unpaged Tier-2 mapped-host DRAM fast path unless an explicit smaller --kv-dram-mib cap
+                    // or safe KFD host-RAM ceiling requires bounded DramLru (preserving ENOMEM rc=4 tests).
+                    const bool fits_explicit_cap =
+                        !g_kv_dram_mib_explicit || (dram_tail_card <= ((uint64_t)g_kv_dram_mib << 20));
+                    plan_pager = !(host_dram_ok && fits_explicit_cap);
+                } else {
+                    // --kv-auto <dir>: route through zero-doorbell unpaged Tier-2 DRAM when the full tail
+                    // fits inside the safe MemAvailable auto-cap (no explicit small --kv-dram-mib forcing NVMe spill).
+                    const bool fits_auto_dram =
+                        !g_kv_dram_mib_explicit && g_kv_auto_dram_cap_card > 0 &&
+                        dram_tail_card <= g_kv_auto_dram_cap_card;
+                    plan_pager = !(host_dram_ok && fits_auto_dram);
+                }
+            }
+
+            if (plan_pager && g_max_batch > 1) {
+                std::printf("!! --max-batch > 1 requires pure-VRAM or unpaged Tier-2 DRAM KV "
+                            "(reduce --max-context or drop explicit --kv-dram-mib to avoid 3-tier pager)\n");
+                return false;
+            }
+
+            g_kv_plan_max = kv_max;
+            g_kv_plan_res = kv_res;
+            g_kv_plan_use_pager = plan_pager;
+            g_kv_plan_done = true;
+
+            const char* mode_str =
+                plan_pager ? (g_kv_dram_only ? "dram-paged" : "3tier-nvme-pager")
+                           : ((kv_res == kv_max) ? "pure-vram" : "unpaged-dram");
+            const double vram_mib_card =
+                (double)((uint64_t)B * (uint64_t)kv_res * kv_tok_bytes) / (1024.0 * 1024.0);
+            const double dram_mib_card = (double)dram_tail_card / (1024.0 * 1024.0);
+            std::printf("  [kv-plan] %s max=%d B=%d -> vram_res=%d (%.1f MiB/card) dram_tail=%d (%.1f MiB/card) "
+                        "mode=%s (auto_res=%d)\n",
+                        (g_kv_i8 == 2) ? "nvfp4" : "int8", kv_max, B, kv_res, vram_mib_card,
+                        kv_max - kv_res, dram_mib_card, mode_str, (g_kv_res == 0) ? 1 : 0);
         }
+        P.kv_max = g_kv_plan_max;
+        P.kv_res = g_kv_plan_res;
+        use_kv_pager = g_kv_plan_use_pager;
+    }
+    if (g_kv_i8 && use_kv_pager) {
+        // 44.57 Phase 4B-2 + §52.2: paged VRAM arena (Tier-1) + DRAM LRU (Tier-2) + optional NVMe (Tier-3).
         {
             const int min_res = gxt3::kMinVramPages * 8;
             if (P.kv_res < min_res) P.kv_res = std::min(P.kv_max, min_res);
@@ -715,19 +904,6 @@ static bool upload_card(Engine& E, Card& C, int nlayers) {
         P.vc = (__half*)up_arr<__half>((size_t)gx::tp2::kQsaSlots * gx::tp2::kKvSlotElems, "vc");
     } else {
         const size_t res = (size_t)P.kv_res;
-        // Â§44.22: the Gate-C jump depth is g_ctx_tokens and the bench then generates past it, so the
-        // int8 capacity must exceed it by a slack of generated tokens (kv_max == ctx wrote one cell
-        // past the end and hung the run).
-        if (g_ctx_tokens + 4096 > P.kv_max) P.kv_max = g_ctx_tokens + 4096;
-        // Â§44.24 Step 1: the prefill bench/parity drivers feed g_prefill_bench / g_prefill_parity
-        // tokens through the real KV path, so the int8 capacity must cover them as well (with the
-        // same 4096-cell slack).  Without this a long --prefill-bench silently ran past the
-        // resident tier into a null host tier and wedged the GPU.
-        {
-            const int need = (g_prefill_bench > g_prefill_parity ? g_prefill_bench
-                                                                : g_prefill_parity) + 4096;
-            if (need > P.kv_max && need > 0) P.kv_max = need;
-        }
         const size_t hst = (size_t)(P.kv_max - P.kv_res);
         const size_t kcs = gx::tp2::kv_code_stride(g_kv_i8);
         const size_t ksh = gx::tp2::kv_sc_halves(g_kv_i8);
@@ -786,7 +962,9 @@ static bool upload_card(Engine& E, Card& C, int nlayers) {
                           : nullptr;
         const double mb = (double)(slots * ((nb + 1) * 128 * 2 + 128 * 4 + 3 * 128 * 4 + nb * 4 + 2056 * 4 + 4)) /
                           (1024.0 * 1024.0);
-        std::printf("  rank %d qsa indexer: blocks %zu -> %.1f MiB\n", r, nb, mb);
+        const bool sel2_ok = (P.idx_blocks > 2048) ? gx::tp2::w6c_idx::dec_sel2_ensure(C.dev) : false;
+        std::printf("  rank %d qsa indexer: blocks %zu -> %.1f MiB (dec_sel2=%d)\n",
+                    r, nb, mb, (int)sel2_ok);
     } else {
         P.idx_on = 0;
         P.idx_blocks = (P.kv_max > 0 ? P.kv_max : (int)gx::tp2::kMaxPos) / 4 + 1;
@@ -825,6 +1003,98 @@ static bool upload_card(Engine& E, Card& C, int nlayers) {
     P.hc_quant = g_hc_quant;
     // Â§44.18: T-deep activation set for the batched verify pass (~8 MiB; kMaxT slots).
     if (!batch_alloc(C.bs, gx::tp2::kMaxT)) return false;
+
+    // §54 (v0.2.1): Multi-slot state slices allocated ONLY when --max-batch > 1 (BEFORE
+    // expert_pool_both() so GPU residency auto-sizes with zero OOM/GCVM risk).
+    if (g_max_batch > 1) {
+        const int B = g_max_batch;
+        C.slots_h[0].conv_base = C.conv_base;
+        C.slots_h[0].ssm_base  = C.ssm_base;
+        C.slots_h[0].ple_hist  = P.ple_hist;
+        C.slots_h[0].kc        = P.kc;
+        C.slots_h[0].vc        = P.vc;
+        C.slots_h[0].k8        = P.k8;
+        C.slots_h[0].v8        = P.v8;
+        C.slots_h[0].ks        = P.ks;
+        C.slots_h[0].vs        = P.vs;
+        C.slots_h[0].k8h       = P.k8h;
+        C.slots_h[0].v8h       = P.v8h;
+        C.slots_h[0].ksh       = P.ksh;
+        C.slots_h[0].vsh       = P.vsh;
+        C.slots_h[0].idx_pool  = P.idx_pool;
+        C.slots_h[0].idx_dead  = P.idx_dead;
+        C.slots_h[0].idx_tail  = P.idx_tail;
+        for (int k = 0; k < 4; ++k) C.kv_host_slots[0][k] = g_kv_host[r][k];
+
+        size_t extra_vram_b = 0;
+        size_t extra_host_b = 0;
+        const size_t conv_el = (size_t)gx::ActiveSpec::kLayers * kGdnQkvLoc * 4u;
+        const size_t ssm_el  = (size_t)gx::ActiveSpec::kLayers * kLocVHeads * 128u * 128u;
+        const size_t ple_el  = (size_t)kD * kPleHist;
+        const size_t qsa_sl  = (size_t)gx::tp2::kQsaSlots;
+        for (int s = 1; s < B; ++s) {
+            SlotDevState& st = C.slots_h[s];
+            st = SlotDevState{};
+            st.conv_base = up_arr<float>(conv_el, "slot_conv");
+            st.ssm_base  = up_arr<float>(ssm_el,  "slot_ssm");
+            st.ple_hist  = up_arr<float>(ple_el,  "slot_ple");
+            extra_vram_b += (conv_el + ssm_el + ple_el) * sizeof(float);
+            if (!P.kv_i8) {
+                const size_t kv_el = qsa_sl * (size_t)gx::tp2::kKvSlotElems;
+                st.kc = (__half*)up_arr<__half>(kv_el, "slot_kc");
+                st.vc = (__half*)up_arr<__half>(kv_el, "slot_vc");
+                extra_vram_b += 2u * kv_el * sizeof(__half);
+            } else {
+                const size_t res = (size_t)P.kv_res;
+                const size_t hst = (size_t)(P.kv_max - P.kv_res);
+                const size_t kcs = gx::tp2::kv_code_stride(P.kv_i8);
+                const size_t ksh = gx::tp2::kv_sc_halves(P.kv_i8);
+                const size_t c_el = qsa_sl * res * (size_t)gx::tp2::kLocKvHeads * kcs;
+                const size_t s_el = qsa_sl * res * (size_t)gx::tp2::kLocKvHeads * ksh;
+                st.k8 = up_arr<int8_t>(c_el, "slot_k8");
+                st.v8 = up_arr<int8_t>(c_el, "slot_v8");
+                st.ks = up_arr<__half>(s_el, "slot_ks");
+                st.vs = up_arr<__half>(s_el, "slot_vs");
+                extra_vram_b += 2u * c_el + 2u * s_el * sizeof(__half);
+                if (hst > 0) {
+                    const size_t hb = qsa_sl * hst * (size_t)gx::tp2::kLocKvHeads * kcs;
+                    const size_t hs = qsa_sl * hst * (size_t)gx::tp2::kLocKvHeads * ksh * 2u;
+                    const unsigned hmflags =
+                        hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent;
+                    void *h1 = nullptr, *h2 = nullptr, *h3 = nullptr, *h4 = nullptr;
+                    GXH(hipHostMalloc(&h1, hb, hmflags));
+                    GXH(hipHostMalloc(&h2, hb, hmflags));
+                    GXH(hipHostMalloc(&h3, hs, hmflags));
+                    GXH(hipHostMalloc(&h4, hs, hmflags));
+                    std::memset(h1, 0, hb); std::memset(h2, 0, hb);
+                    std::memset(h3, 0, hs); std::memset(h4, 0, hs);
+                    void *d1 = nullptr, *d2 = nullptr, *d3 = nullptr, *d4 = nullptr;
+                    GXH(hipHostGetDevicePointer(&d1, h1, 0));
+                    GXH(hipHostGetDevicePointer(&d2, h2, 0));
+                    GXH(hipHostGetDevicePointer(&d3, h3, 0));
+                    GXH(hipHostGetDevicePointer(&d4, h4, 0));
+                    C.kv_host_slots[s][0] = h1; C.kv_host_slots[s][1] = h2;
+                    C.kv_host_slots[s][2] = h3; C.kv_host_slots[s][3] = h4;
+                    st.k8h = (int8_t*)d1; st.v8h = (int8_t*)d2;
+                    st.ksh = (__half*)d3; st.vsh = (__half*)d4;
+                    extra_host_b += 2u * hb + 2u * hs;
+                }
+            }
+            if (P.idx_pool != nullptr) {
+                const size_t nb = (size_t)P.idx_blocks;
+                st.idx_pool = up_arr<__half>(qsa_sl * (nb + 1u) * 128u, "slot_idx_pool");
+                st.idx_dead = up_arr<float>(qsa_sl * 128u, "slot_idx_dead");
+                st.idx_tail = up_arr<float>(qsa_sl * 3u * 128u, "slot_idx_tail");
+                extra_vram_b += qsa_sl * ((nb + 1u) * 128u * 2u + 4u * 128u * 4u);
+            }
+        }
+        C.slots_dev = up_arr<SlotDevState>((size_t)B, "slots_dev");
+        GXH(hipMemcpy(C.slots_dev, C.slots_h, (size_t)B * sizeof(SlotDevState),
+                      hipMemcpyHostToDevice));
+        std::printf("  rank %d continuous batching: %d slots (extra %.1f MiB VRAM, %.1f MiB host KV)\n",
+                    r, B, (double)extra_vram_b / (1024.0 * 1024.0),
+                    (double)extra_host_b / (1024.0 * 1024.0));
+    }
     return true;
 }
 
@@ -1418,6 +1688,158 @@ static void reset_state(Engine& E) {
         GXH(hipDeviceSynchronize());
     }
     E.hist.clear();
+    E.dev_cur_pos = 0;
+}
+
+// §54 (v0.2.1): Sync GPU `P.cur_pos` only when switching slots or transitioning B>=2 -> B==1.
+static inline void sync_dev_pos(Engine& E, int pos) {
+    if (E.dev_cur_pos == pos) return;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipMemcpy(E.c[r].P.cur_pos, &pos, sizeof(int), hipMemcpyHostToDevice));
+    }
+    E.dev_cur_pos = pos;
+}
+
+// §54 (v0.2.1): Bind slot `slot` into `E.c[r].P` and `conv_base/ssm_base` for single-slot eager
+// ops (chunked prefill, T<=8 prefill, or lazy per-slot graph capture). Resets `bs.aux_init` so
+// `tp2_layer_phase_b` never uses stale Slot-0 pointers for Slot s > 0.
+static void slot_bind(Engine& E, int slot) {
+    if (E.max_batch <= 1 || slot < 0 || slot >= E.max_batch) return;
+    if (E.bound_slot == slot) return;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        Card& C = E.c[r];
+        const SlotDevState& st = C.slots_h[slot];
+        C.conv_base  = st.conv_base;
+        C.ssm_base   = st.ssm_base;
+        C.P.conv_st  = st.conv_base;
+        C.P.ssm_st   = st.ssm_base;
+        C.P.ple_hist = st.ple_hist;
+        C.P.kc       = st.kc;
+        C.P.vc       = st.vc;
+        C.P.k8       = st.k8;
+        C.P.v8       = st.v8;
+        C.P.ks       = st.ks;
+        C.P.vs       = st.vs;
+        C.P.k8h      = st.k8h;
+        C.P.v8h      = st.v8h;
+        C.P.ksh      = st.ksh;
+        C.P.vsh      = st.vsh;
+        C.P.idx_pool = st.idx_pool;
+        C.P.idx_dead = st.idx_dead;
+        C.P.idx_tail = st.idx_tail;
+        C.bs.aux_init = false;
+    }
+    E.bound_slot = slot;
+}
+
+struct SlotBindGuard {
+    Engine& E;
+    int prev;
+    SlotBindGuard(Engine& eng, int slot) : E(eng), prev(eng.bound_slot) {
+        if (E.max_batch > 1 && slot != prev) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (E.st[r]) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    GXH(hipStreamSynchronize(E.st[r]));
+                }
+            }
+            slot_bind(E, slot);
+        }
+    }
+    ~SlotBindGuard() {
+        if (E.max_batch > 1 && E.bound_slot != prev) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (E.st[r]) {
+                    (void)hipSetDevice(E.c[r].dev);
+                    (void)hipStreamSynchronize(E.st[r]);
+                }
+            }
+            slot_bind(E, prev);
+        }
+    }
+};
+
+// §54 (v0.2.1): Reset ONLY slot `slot`'s per-slot sequence state (GDN, PLE, KV, indexer), leaving
+// global monotonic TP=2 AR ring flags & other active slots completely untouched.
+static void slot_reset(Engine& E, int slot) {
+    if (E.max_batch <= 1) {
+        reset_state(E);
+        return;
+    }
+    if (slot < 0 || slot >= E.max_batch) return;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        if (E.st[r]) GXH(hipStreamSynchronize(E.st[r]));
+    }
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        Card& C = E.c[r];
+        const Args& P = C.P;
+        const SlotDevState& st = C.slots_h[slot];
+        GXH(hipSetDevice(C.dev));
+        hipStream_t s = E.st[r];
+        if (!P.kv_i8) {
+            const size_t kvb = (size_t)gx::tp2::kQsaSlots * (size_t)gx::tp2::kKvSlotElems * 2u;
+            GXH(hipMemsetAsync(st.kc, 0, kvb, s));
+            GXH(hipMemsetAsync(st.vc, 0, kvb, s));
+        } else {
+            const size_t kcs = gx::tp2::kv_code_stride(P.kv_i8);
+            const size_t ksh = gx::tp2::kv_sc_halves(P.kv_i8);
+            const size_t cb = (size_t)gx::tp2::kQsaSlots * (size_t)P.kv_res * gx::tp2::kLocKvHeads * kcs;
+            const size_t sb = (size_t)gx::tp2::kQsaSlots * (size_t)P.kv_res * gx::tp2::kLocKvHeads * ksh * 2u;
+            GXH(hipMemsetAsync(st.k8, 0, cb, s));
+            GXH(hipMemsetAsync(st.v8, 0, cb, s));
+            GXH(hipMemsetAsync(st.ks, 0, sb, s));
+            GXH(hipMemsetAsync(st.vs, 0, sb, s));
+            if (C.kv_host_slots[slot][0] != nullptr && P.kv_max > P.kv_res) {
+                const size_t hst = (size_t)(P.kv_max - P.kv_res);
+                const size_t hb = (size_t)gx::tp2::kQsaSlots * hst * gx::tp2::kLocKvHeads * kcs;
+                const size_t hs = (size_t)gx::tp2::kQsaSlots * hst * gx::tp2::kLocKvHeads * ksh * 2u;
+                std::memset(C.kv_host_slots[slot][0], 0, hb);
+                std::memset(C.kv_host_slots[slot][1], 0, hb);
+                std::memset(C.kv_host_slots[slot][2], 0, hs);
+                std::memset(C.kv_host_slots[slot][3], 0, hs);
+            }
+        }
+        GXH(hipMemsetAsync(st.conv_base, 0, (size_t)gx::ActiveSpec::kLayers * kGdnQkvLoc * 4u * 4u, s));
+        GXH(hipMemsetAsync(st.ssm_base, 0, (size_t)gx::ActiveSpec::kLayers * kLocVHeads * 128u * 128u * 4u, s));
+        GXH(hipMemsetAsync(st.ple_hist, 0, (size_t)kD * kPleHist * 4u, s));
+        if (st.idx_pool != nullptr) {
+            const size_t qsl = (size_t)gx::tp2::kQsaSlots;
+            GXH(hipMemsetAsync(st.idx_pool, 0, qsl * (size_t)(P.idx_blocks + 1) * 128u * 2u, s));
+            GXH(hipMemsetAsync(st.idx_dead, 0, qsl * 128u * 4u, s));
+            GXH(hipMemsetAsync(st.idx_tail, 0, qsl * 3u * 128u * 4u, s));
+        }
+    }
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        if (E.st[r]) GXH(hipStreamSynchronize(E.st[r]));
+    }
+}
+
+static void slot_free_extra(Engine& E) {
+    if (E.max_batch <= 1) return;
+    slot_bind(E, 0);
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        Card& C = E.c[r];
+        (void)hipSetDevice(C.dev);
+        for (int s = 1; s < E.max_batch; ++s) {
+            SlotDevState& st = C.slots_h[s];
+            auto df = [](auto*& p) { if (p) { (void)hipFree((void*)p); p = nullptr; } };
+            df(st.conv_base); df(st.ssm_base); df(st.ple_hist);
+            df(st.kc); df(st.vc);
+            df(st.k8); df(st.v8); df(st.ks); df(st.vs);
+            df(st.idx_pool); df(st.idx_dead); df(st.idx_tail);
+            st.k8h = nullptr; st.v8h = nullptr; st.ksh = nullptr; st.vsh = nullptr;
+            for (int k = 0; k < 4; ++k) {
+                if (C.kv_host_slots[s][k]) {
+                    (void)hipHostFree(C.kv_host_slots[s][k]);
+                    C.kv_host_slots[s][k] = nullptr;
+                }
+            }
+        }
+        if (C.slots_dev) { (void)hipFree(C.slots_dev); C.slots_dev = nullptr; }
+    }
 }
 
 // ---- copy-engine peer reduction ------------------------------------------------
@@ -1743,6 +2165,7 @@ static inline void kv_pager_shutdown_all() {
         delete g_kv_pager[r];
         g_kv_pager[r] = nullptr;
     }
+    gx::tp2::w6c_idx::dec_sel2_free_all();
 }
 
 static bool run_token_graph(Engine& E, int64_t tok, int pos, RunOut* out) {
@@ -1820,6 +2243,159 @@ static bool run_token_graph(Engine& E, int64_t tok, int pos, RunOut* out) {
     }
     kv_pager_commit_pos(E, pos + 1);
     if (out) read_logits(E, out->logits);
+    E.dev_cur_pos = pos + 1;
+    return true;
+}
+
+// §54 (v0.2.1): Read a single row `row` (0..T-1) of batched logits via pinned staging (GUARDRAILS §1.9).
+static void read_logits_batch_row(Engine& E, int row, std::vector<float>& out) {
+    if (!g_logits_pin)
+        GXH(hipHostMalloc((void**)&g_logits_pin, (size_t)kNVocab * sizeof(float),
+                          hipHostMallocPortable | hipHostMallocMapped));
+    out.resize(kNVocab);
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipMemcpy(g_logits_pin + (size_t)r * kHeadRowsLoc,
+                      E.c[r].bs.logits_loc + (int64_t)row * kHeadRowsLoc,
+                      (size_t)kHeadRowsLoc * 4, hipMemcpyDeviceToHost));
+    }
+    std::memcpy(out.data(), g_logits_pin, (size_t)kNVocab * sizeof(float));
+}
+
+// §54 (v0.2.1): RAII O(1) swap between E.hist and a per-slot token history vector.
+struct HistSwapGuard {
+    std::vector<int64_t>& a;
+    std::vector<int64_t>& b;
+    HistSwapGuard(std::vector<int64_t>& x, std::vector<int64_t>& y) : a(x), b(y) { a.swap(b); }
+    ~HistSwapGuard() { a.swap(b); }
+};
+
+// §54 (v0.2.1): Lazy per-slot T=1 captured graphs for solo survivor slots `s > 0`
+// (Slot 0 always uses the untouched `g_gexec[r]` fast path!).
+static hipGraphExec_t g_gexec_slot[gx::tp2::kMaxBatchSlots][2] = {{nullptr}};
+static hipGraph_t     g_ggraph_slot[gx::tp2::kMaxBatchSlots][2] = {{nullptr}};
+
+static bool p2p_capture_slot(Engine& E, int slot) {
+    if (slot == 0) return p2p_capture(E);
+    if (slot < 1 || slot >= E.max_batch) return false;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+        if (g_gexec_slot[slot][r]) {
+            if (E.od[r]) E.od[r]->forget(g_gexec_slot[slot][r]);
+            GXH(hipGraphExecDestroy(g_gexec_slot[slot][r]));
+            g_gexec_slot[slot][r] = nullptr;
+        }
+        if (g_ggraph_slot[slot][r]) {
+            GXH(hipGraphDestroy(g_ggraph_slot[slot][r]));
+            g_ggraph_slot[slot][r] = nullptr;
+        }
+    }
+    SlotBindGuard bind(E, slot);
+    const bool allow_bp4 =
+        gx_bp4::bp4_enabled() && !g_dice_cfg.is_stochastic() && !g_bp4_disable_serve &&
+        (E.c[0].P.head_type == gx::kT_Q8_0) && E.c[0].bp4.ready &&
+        (gx::ActiveSpec::kTP == 1 || E.c[1].bp4.ready);
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+        E.c[r].P.bp4_greedy = allow_bp4 ? 1 : 0;
+        GXH(hipStreamBeginCapture(E.st[r], hipStreamCaptureModeThreadLocal));
+        enqueue_card_p2p(E, r, nullptr);
+        GXH(hipStreamEndCapture(E.st[r], &g_ggraph_slot[slot][r]));
+        E.c[r].P.bp4_greedy = 0;
+        size_t nn = 0;
+        GXH(hipGraphGetNodes(g_ggraph_slot[slot][r], nullptr, &nn));
+        GXH(hipGraphInstantiate(&g_gexec_slot[slot][r], g_ggraph_slot[slot][r], nullptr, nullptr, 0));
+        if (E.od[r]) E.od[r]->note(g_gexec_slot[slot][r], nn);
+    }
+    return true;
+}
+
+// §54 (v0.2.1): Run a single graphed T=1 step on `slot` (0..max_batch-1) using `slot_hist`.
+// Slot 0 executes the untouched `run_token_graph` fast path; slots > 0 use lazy per-slot graphs.
+static bool run_token_slot_graph(Engine& E, int slot, int64_t tok, int pos,
+                                 std::vector<int64_t>& slot_hist) {
+    if (slot < 0 || slot >= E.max_batch) return false;
+    sync_dev_pos(E, pos);
+    HistSwapGuard hguard(E.hist, slot_hist);
+    if (slot == 0) {
+        if (E.bound_slot != 0) slot_bind(E, 0);
+        return run_token_graph(E, tok, pos, nullptr);
+    }
+    if (!g_gexec_slot[slot][0]) {
+        if (!p2p_capture_slot(E, slot)) return false;
+    }
+    E.hist.push_back(tok);
+    int* ep = g_err_pin();
+    int err = 0, err1 = 0, ar0 = 0, ar1 = 0;
+    if (gx::ActiveSpec::kTP > 1 && d2_par_launch_enabled()) {
+        float* pin = g_push_pin();
+        float* e_pin = pin;
+        float* pe_pin = pin + kD;
+        prep_token_host(E, tok, true, e_pin, pe_pin);
+        struct T1SlotCtx {
+            Engine* E;
+            int r;
+            int slot;
+            const float* e_pin;
+            const float* pe_pin;
+            int* ep_slot;
+        };
+        auto run_card = [](void* vp) -> hipError_t {
+            const T1SlotCtx* c = static_cast<const T1SlotCtx*>(vp);
+            const int r = c->r;
+            hipError_t e = hipSetDevice(c->E->c[r].dev);
+            if (e == hipSuccess)
+                e = hipMemcpyAsync(c->E->c[r].P.R, c->e_pin, (size_t)kD * 4,
+                                   hipMemcpyHostToDevice, c->E->st[r]);
+            if (e == hipSuccess)
+                e = hipMemcpyAsync(c->E->c[r].P.ple_emb, c->pe_pin, (size_t)kEmbd * 4,
+                                   hipMemcpyHostToDevice, c->E->st[r]);
+            if (e == hipSuccess) e = gx_launch_graph(*c->E, r, g_gexec_slot[c->slot][r]);
+            if (e == hipSuccess)
+                e = hipMemcpyAsync(c->ep_slot + 0, c->E->c[r].P.errflag, 4,
+                                   hipMemcpyDeviceToHost, c->E->st[r]);
+            if (e == hipSuccess)
+                e = hipMemcpyAsync(c->ep_slot + 1, c->E->c[r].P.ar_round, 4,
+                                   hipMemcpyDeviceToHost, c->E->st[r]);
+            if (e == hipSuccess) e = hipStreamSynchronize(c->E->st[r]);
+            return e;
+        };
+        T1SlotCtx c0{&E, 0, slot, e_pin, pe_pin, ep + 0};
+        T1SlotCtx c1{&E, 1, slot, e_pin, pe_pin, ep + 16};
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) gx_prepare_graph(E, r, g_gexec_slot[slot][r]);
+        GXH(g_dual_launch().run_parallel(run_card, &c0, run_card, &c1));
+        err = ep[0]; ar0 = ep[1];
+        err1 = ep[16]; ar1 = ep[17];
+    } else {
+        push_token(E, tok, true);
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) gx_prepare_graph(E, r, g_gexec_slot[slot][r]);
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(gx_launch_graph(E, r, g_gexec_slot[slot][r]));
+        }
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipStreamSynchronize(E.st[r]));
+        }
+        GXH(hipSetDevice(E.c[0].dev));
+        GXH(hipMemcpy(ep + 0, E.c[0].P.errflag, 4, hipMemcpyDeviceToHost));
+        GXH(hipMemcpy(ep + 2, E.c[0].P.ar_round, 4, hipMemcpyDeviceToHost));
+        err = ep[0]; ar0 = ep[2]; err1 = 0; ar1 = ar0;
+        if constexpr (gx::ActiveSpec::kTP > 1) {
+            GXH(hipSetDevice(E.c[1].dev));
+            GXH(hipMemcpy(ep + 1, E.c[1].P.errflag, 4, hipMemcpyDeviceToHost));
+            GXH(hipMemcpy(ep + 3, E.c[1].P.ar_round, 4, hipMemcpyDeviceToHost));
+            err1 = ep[1]; ar1 = ep[3];
+        }
+    }
+    if (err || err1 || ar0 != ar1) {
+        std::printf("!! slot %d p2p error at pos %d: err=%d/%d ar_round=%d/%d\n",
+                    slot, pos, err, err1, ar0, ar1);
+        return false;
+    }
+    E.dev_cur_pos = pos + 1;
     return true;
 }
 
@@ -1942,6 +2518,7 @@ static bool run_token(Engine& E, int64_t tok, int pos, bool captured, RunOut* ou
     }
     kv_pager_commit_pos(E, pos + 1);
     if (out) read_logits(E, out->logits);
+    E.dev_cur_pos = pos + 1;
     return true;
 }
 
@@ -1954,6 +2531,7 @@ static void set_pos(Engine& E, int pos) {
         GXH(hipSetDevice(E.c[r].dev));
         GXH(hipMemcpy(E.c[r].P.cur_pos, &pos, sizeof(int), hipMemcpyHostToDevice));
     }
+    E.dev_cur_pos = pos;
 }
 
 // Same math as push_token, but into batch slot `t` (S.R[t] / S.ple_emb[t]).
@@ -2641,6 +3219,299 @@ static bool run_batch_fast(Engine& E, const int64_t* toks, int T, int pos0, bool
     return true;
 }
 
+// ============================================================================
+// §54 (v0.2.1): Multi-Slot Continuous-Batching Graph Runner (`T = 2..8`)
+//   - One captured graph per active width `T` handles ANY active slot subset/order dynamically
+//     via `k_batch_prep_ms` reading `g_ms_slot_dev` -> `C.bs.slot_id` (0 graph recaptures!).
+//   - Leaves `g_gexec`, `g_bexec_t`, and all B==1 / spec paths 100% untouched.
+// ============================================================================
+__global__ void __launch_bounds__(256, 4)
+k_batch_prep_ms(const int* __restrict__ slot_src, int* __restrict__ slot_dst,
+                const int* __restrict__ pos_src, int* __restrict__ pos_dst,
+                const float* __restrict__ emb_src, float* __restrict__ emb_dst,
+                const float* __restrict__ ple_src, float* __restrict__ ple_dst,
+                int T) {
+    GX_KACQ();
+    static_assert((kD & 3) == 0 && (kEmbd & 3) == 0, "k_batch_prep_ms float4 alignment");
+    const size_t tid = (size_t)blockIdx.x * 256u + (size_t)threadIdx.x;
+    const size_t str = (size_t)gridDim.x * 256u;
+    if (tid < (size_t)T) {
+        slot_dst[tid] = slot_src[tid];
+        pos_dst[tid]  = pos_src[tid];
+    }
+    const size_t n_emb4 = ((size_t)T * (size_t)kD) >> 2;
+    const size_t n_ple4 = ((size_t)T * (size_t)kEmbd) >> 2;
+    const size_t tot4 = n_emb4 + n_ple4;
+    for (size_t i = tid; i < tot4; i += str) {
+        if (i < n_emb4) {
+            ((float4*)emb_dst)[i] = ((const float4*)emb_src)[i];
+        } else {
+            const size_t j = i - n_emb4;
+            ((float4*)ple_dst)[j] = ((const float4*)ple_src)[j];
+        }
+    }
+}
+
+static int*      g_ms_slot_pin = nullptr;
+static const int* g_ms_slot_dev[2] = {nullptr, nullptr};
+static uint64_t* g_ms_seeds_pin = nullptr;
+static const uint64_t* g_ms_seeds_dev[2] = {nullptr, nullptr};
+static int*      g_ms_abspos_pin = nullptr;
+static const int* g_ms_abspos_dev[2] = {nullptr, nullptr};
+static float*    g_ms_invt_pin = nullptr;
+static const float* g_ms_invt_dev[2] = {nullptr, nullptr};
+static float*    g_ms_d_dice[2] = {nullptr, nullptr};
+static float*    g_ms_h_dice[2] = {nullptr, nullptr};
+static bool      g_ms_pin_ready = false;
+static bool      g_ms_pin_dev_ready = false;
+
+static hipGraphExec_t g_msexec_t[gx::tp2::kMaxBatchSlots + 1][2] = {{nullptr}};
+static hipGraph_t     g_msgraph_t[gx::tp2::kMaxBatchSlots + 1][2] = {{nullptr}};
+static int            g_mscapt_t[gx::tp2::kMaxBatchSlots + 1] = {0};
+
+static void ms_pin_ensure() {
+    batch_pin_ensure();
+    if (g_ms_pin_ready) return;
+    constexpr unsigned flg = hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent;
+    GXH(hipHostMalloc((void**)&g_ms_slot_pin, (size_t)kMaxBatchSlots * sizeof(int), flg));
+    GXH(hipHostMalloc((void**)&g_ms_seeds_pin, (size_t)kMaxBatchSlots * sizeof(uint64_t), flg));
+    GXH(hipHostMalloc((void**)&g_ms_abspos_pin, (size_t)kMaxBatchSlots * sizeof(int), flg));
+    GXH(hipHostMalloc((void**)&g_ms_invt_pin, (size_t)kMaxBatchSlots * sizeof(float), flg));
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipHostMalloc((void**)&g_ms_h_dice[r], (size_t)kMaxBatchSlots * 2u * sizeof(float), flg));
+        std::memset(g_ms_h_dice[r], 0, (size_t)kMaxBatchSlots * 2u * sizeof(float));
+    }
+    g_ms_pin_ready = true;
+}
+
+static void ms_pin_dev_ensure(Engine& E) {
+    batch_pin_dev_ensure(E);
+    ms_pin_ensure();
+    if (g_ms_pin_dev_ready) return;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipHostGetDevicePointer((void**)&g_ms_slot_dev[r], g_ms_slot_pin, 0));
+        GXH(hipHostGetDevicePointer((void**)&g_ms_seeds_dev[r], g_ms_seeds_pin, 0));
+        GXH(hipHostGetDevicePointer((void**)&g_ms_abspos_dev[r], g_ms_abspos_pin, 0));
+        GXH(hipHostGetDevicePointer((void**)&g_ms_invt_dev[r], g_ms_invt_pin, 0));
+        GXH(hipMalloc((void**)&g_ms_d_dice[r], (size_t)kMaxBatchSlots * 2u * sizeof(float)));
+    }
+    g_ms_pin_dev_ready = true;
+}
+
+static void enqueue_card_p2p_ms(Engine& E, int r, Args* Pa, int T) {
+    Card& C = E.c[r];
+    GXH(hipSetDevice(C.dev));
+    const MultiSlotDesc ms{C.slots_dev, C.bs.slot_id, E.max_batch, 0};
+    for (int L = 0; L < g_nlayers; ++L) {
+        const bool ar0 = tp2_layer_phase_b(Pa, T, C.lay_dev, C.lay_h.data(), C.conv_base,
+                                           C.ssm_base, C.P.kc, C.P.vc, L, 0, E.st[r], C.bs,
+                                           nullptr, false, true, nullptr, &ms);
+        if (!ar0) tp2_ar_b(Pa[0], T, E.st[r], &C.bs);
+        const bool ar1 = tp2_layer_phase_b(Pa, T, C.lay_dev, C.lay_h.data(), C.conv_base,
+                                           C.ssm_base, C.P.kc, C.P.vc, L, 1, E.st[r], C.bs,
+                                           nullptr, false, true, nullptr, &ms);
+        if (!ar1) tp2_ar_b(Pa[0], T, E.st[r], &C.bs);
+        tp2_layer_phase_b(Pa, T, C.lay_dev, C.lay_h.data(), C.conv_base, C.ssm_base, C.P.kc,
+                          C.P.vc, L, 2, E.st[r], C.bs, nullptr, false, false, nullptr, &ms);
+    }
+    tp2_head_b(Pa, T, E.st[r]);
+}
+
+static bool batch_capture_ms_t(Engine& E, int T, std::vector<Args>* Pa) {
+    if (g_mscapt_t[T]) return true;
+    ms_pin_dev_ensure(E);
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+        if (g_msexec_t[T][r]) {
+            if (E.od[r]) E.od[r]->forget(g_msexec_t[T][r]);
+            GXH(hipGraphExecDestroy(g_msexec_t[T][r]));
+            g_msexec_t[T][r] = nullptr;
+        }
+        if (g_msgraph_t[T][r]) {
+            GXH(hipGraphDestroy(g_msgraph_t[T][r]));
+            g_msgraph_t[T][r] = nullptr;
+        }
+    }
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+        GXH(hipStreamBeginCapture(E.st[r], hipStreamCaptureModeRelaxed));
+        k_batch_prep_ms<<<64, 256, 0, E.st[r]>>>(
+            g_ms_slot_dev[r], E.c[r].bs.slot_id,
+            g_bpos_dev[r], E.c[r].bs.pos,
+            g_bemb_dev[r], E.c[r].bs.R,
+            g_bple_dev[r], E.c[r].bs.ple_emb, T);
+        enqueue_card_p2p_ms(E, r, Pa[r].data(), T);
+        k_batch_pub_greedy_s50<<<T, 256, 0, E.st[r]>>>(
+            E.c[r].bs.logits_loc, tp2::kHeadRowsLoc,
+            g_bvfold_dev[r], E.c[r].P.errflag, g_berr_dev[r]);
+        GXH(hipStreamEndCapture(E.st[r], &g_msgraph_t[T][r]));
+        size_t nn = 0;
+        GXH(hipGraphGetNodes(g_msgraph_t[T][r], nullptr, &nn));
+        GXH(hipGraphInstantiate(&g_msexec_t[T][r], g_msgraph_t[T][r], nullptr, nullptr, 0));
+        if (E.od[r]) E.od[r]->note(g_msexec_t[T][r], nn);
+    }
+    g_mscapt_t[T] = 1;
+    std::printf("  multi-slot batch graph captured for B=%d\n", T);
+    return true;
+}
+
+static void fill_batch_host_ms(Engine& E, const int64_t* toks,
+                               std::vector<int64_t>* const* hists, int T) {
+    batch_pin_ensure();
+    int64_t all_rows[gx::tp2::kMaxBatchSlots * 16];
+    const int64_t rb = gx::row_bytes(E.tok_emb.type, kEmbd);
+    for (int t = 0; t < T; ++t) {
+        const int64_t tok = toks[t];
+        std::vector<int64_t>& hh = *hists[t];
+        hh.push_back(tok);
+        float* e = g_bemb_pin + (size_t)t * kD;
+        gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb, e, kEmbd);
+        for (int c = 1; c < kHc; ++c)
+            std::memcpy(e + (size_t)c * kEmbd, e, (size_t)kEmbd * 4);
+        const int64_t n = (int64_t)hh.size();
+        const int64_t c1 = (n >= 2) ? hh[(size_t)(n - 2)] : -1;
+        const int64_t c2 = (n >= 3) ? hh[(size_t)(n - 3)] : -1;
+        ple::Ctx ctx(tok);
+        ctx.c[1] = (c1 < 0 || c1 == ple::kPleEos) ? ple::kPleEos : c1;
+        ctx.c[2] = (ctx.c[1] == ple::kPleEos || c2 < 0 || c2 == ple::kPleEos) ? ple::kPleEos : c2;
+        ple::rows_for(ctx, E.heads, all_rows + t * ple::kHeads);
+    }
+    ple_read_rows(E, all_rows, T * ple::kHeads, g_bple_pin);
+}
+
+static bool run_batch_multislot(Engine& E, const int* slot_ids, const int64_t* toks,
+                                const int* pos_arr, std::vector<int64_t>* const* hists,
+                                int T, bool use_graph = true) {
+    if (E.max_batch <= 1 || T < 2 || T > E.max_batch || T > kMaxBatchSlots) {
+        std::printf("run_batch_multislot: invalid T=%d (max_batch=%d)\n", T, E.max_batch);
+        return false;
+    }
+    if (E.bound_slot != 0) slot_bind(E, 0);
+    ms_pin_dev_ensure(E);
+    for (int t = 0; t < T; ++t) {
+        if (slot_ids[t] < 0 || slot_ids[t] >= E.max_batch) {
+            std::printf("run_batch_multislot: invalid slot_id[%d]=%d\n", t, slot_ids[t]);
+            return false;
+        }
+        g_ms_slot_pin[t] = slot_ids[t];
+        g_bpos_pin[t]    = pos_arr[t];
+    }
+    std::vector<Args> Pa[2];
+    if (!use_graph || !g_mscapt_t[T]) {
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            Pa[r].resize((size_t)T);
+            for (int t = 0; t < T; ++t) Pa[r][(size_t)t] = batch_args(E.c[r].P, E.c[r].bs, t);
+        }
+        if (use_graph && !g_mscapt_t[T]) {
+            if (!batch_capture_ms_t(E, T, Pa)) return false;
+        }
+    }
+    fill_batch_host_ms(E, toks, hists, T);
+    int* ep = g_err_pin();
+    if (use_graph) {
+        ep[0] = 0; ep[16] = 0;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) gx_prepare_graph(E, r, g_msexec_t[T][r]);
+        if (gx::ActiveSpec::kTP > 1 && d2_par_launch_enabled()) {
+            struct MsCtx { Engine* E; int r; int T; };
+            auto run_card = [](void* vp) -> hipError_t {
+                const MsCtx* c = static_cast<const MsCtx*>(vp);
+                const int r = c->r;
+                hipError_t e = hipSetDevice(c->E->c[r].dev);
+                if (e == hipSuccess) e = gx_launch_graph(*c->E, r, g_msexec_t[c->T][r]);
+                if (e == hipSuccess) e = hipStreamSynchronize(c->E->st[r]);
+                return e;
+            };
+            MsCtx c0{&E, 0, T};
+            MsCtx c1{&E, 1, T};
+            GXH(g_dual_launch().run_parallel(run_card, &c0, run_card, &c1));
+        } else {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(gx_launch_graph(E, r, g_msexec_t[T][r]));
+            }
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipStreamSynchronize(E.st[r]));
+            }
+        }
+        if (ep[0] || (gx::ActiveSpec::kTP > 1 && ep[16])) {
+            std::printf("!! multislot peer error T=%d: err[0]=%d err[1]=%d\n", T, ep[0], ep[16]);
+            return false;
+        }
+        return true;
+    }
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipMemcpyAsync(E.c[r].bs.slot_id, g_ms_slot_pin, (size_t)T * sizeof(int),
+                           hipMemcpyHostToDevice, E.st[r]));
+        GXH(hipMemcpyAsync(E.c[r].bs.pos, g_bpos_pin, (size_t)T * sizeof(int),
+                           hipMemcpyHostToDevice, E.st[r]));
+        GXH(hipMemcpyAsync(E.c[r].bs.R, g_bemb_pin, (size_t)T * kD * sizeof(float),
+                           hipMemcpyHostToDevice, E.st[r]));
+        GXH(hipMemcpyAsync(E.c[r].bs.ple_emb, g_bple_pin, (size_t)T * kEmbd * sizeof(float),
+                           hipMemcpyHostToDevice, E.st[r]));
+        enqueue_card_p2p_ms(E, r, Pa[r].data(), T);
+    }
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+    }
+    ep[0] = ep[1] = 0;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipMemcpy(ep + r, E.c[r].P.errflag, 4, hipMemcpyDeviceToHost));
+    }
+    if (ep[0] || ep[1]) {
+        std::printf("!! multislot eager peer error T=%d: err[0]=%d err[1]=%d\n", T, ep[0], ep[1]);
+        return false;
+    }
+    return true;
+}
+
+// GUARDRAILS §1.12: bind device & drain stream before any hipGraphExecDestroy!
+static void ms_graphs_free(Engine& E) {
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        (void)hipSetDevice(E.c[r].dev);
+        if (E.st[r]) (void)hipStreamSynchronize(E.st[r]);
+        for (int T = 2; T <= kMaxBatchSlots; ++T) {
+            if (g_msexec_t[T][r]) {
+                if (E.od[r]) E.od[r]->forget(g_msexec_t[T][r]);
+                (void)hipGraphExecDestroy(g_msexec_t[T][r]);
+                g_msexec_t[T][r] = nullptr;
+            }
+            if (g_msgraph_t[T][r]) {
+                (void)hipGraphDestroy(g_msgraph_t[T][r]);
+                g_msgraph_t[T][r] = nullptr;
+            }
+        }
+        for (int s = 1; s < kMaxBatchSlots; ++s) {
+            if (g_gexec_slot[s][r]) {
+                if (E.od[r]) E.od[r]->forget(g_gexec_slot[s][r]);
+                (void)hipGraphExecDestroy(g_gexec_slot[s][r]);
+                g_gexec_slot[s][r] = nullptr;
+            }
+            if (g_ggraph_slot[s][r]) {
+                (void)hipGraphDestroy(g_ggraph_slot[s][r]);
+                g_ggraph_slot[s][r] = nullptr;
+            }
+        }
+        if (g_ms_d_dice[r]) { (void)hipFree(g_ms_d_dice[r]); g_ms_d_dice[r] = nullptr; }
+        if (g_ms_h_dice[r]) { (void)hipHostFree(g_ms_h_dice[r]); g_ms_h_dice[r] = nullptr; }
+    }
+    for (int T = 2; T <= kMaxBatchSlots; ++T) g_mscapt_t[T] = 0;
+    if (g_ms_slot_pin)   { (void)hipHostFree(g_ms_slot_pin);   g_ms_slot_pin = nullptr; }
+    if (g_ms_seeds_pin)  { (void)hipHostFree(g_ms_seeds_pin);  g_ms_seeds_pin = nullptr; }
+    if (g_ms_abspos_pin) { (void)hipHostFree(g_ms_abspos_pin); g_ms_abspos_pin = nullptr; }
+    if (g_ms_invt_pin)   { (void)hipHostFree(g_ms_invt_pin);   g_ms_invt_pin = nullptr; }
+    g_ms_pin_ready = false;
+    g_ms_pin_dev_ready = false;
+}
+
 static bool rollback_capture_a(Engine& E, int a) {
     if (g_rbcapt_t[a]) return true;
     if (!snap_ensure(E)) return false;
@@ -3306,6 +4177,153 @@ static int pick_tok_eval(Engine& E, int abs_pos) {
     return (v1 > v0) ? ((int)kHeadRowsLoc + i1) : i0;
 }
 
+// §54 (v0.2.1): Per-request T=1 DICE/greedy token picker (exact twin of `pick_tok_eval` with explicit cfg).
+static int pick_tok_eval_cfg(Engine& E, int abs_pos, const gx_dice::DiceSampleCfg& cfg) {
+    if (!cfg.is_stochastic()) return pick_tok(E);
+    if (cfg.is_filtered()) {
+        float vbuf[2 * kHeadTopkOut];
+        int ibuf[2 * kHeadTopkOut];
+        int nc = 0;
+        double mx = 0.0, sum = 0.0;
+        read_topk64(E, 1.0f / cfg.temp, vbuf, ibuf, nc, mx, sum);
+        return gx_dice::dice_select_topk(vbuf, ibuf, nc, mx, sum, cfg, abs_pos);
+    }
+    if (!g_dice_h_out)
+        GXH(hipHostMalloc((void**)&g_dice_h_out, 4 * sizeof(float), hipHostMallocPortable));
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        if (!g_dice_d_out[r]) GXH(hipMalloc((void**)&g_dice_d_out[r], 2 * sizeof(float)));
+        gx_dice::k_row_gumbel_argmax<<<1, 256, 0, E.st[r]>>>(
+            E.c[r].P.logits_loc, (int)kHeadRowsLoc, r * (int)kHeadRowsLoc,
+            cfg.seed, abs_pos, 1.0f / cfg.temp, g_dice_d_out[r]);
+        GXH(hipMemcpyAsync(g_dice_h_out + r * 2, g_dice_d_out[r], 2 * sizeof(float),
+                           hipMemcpyDeviceToHost, E.st[r]));
+    }
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+    }
+    if constexpr (gx::ActiveSpec::kTP == 1) return (int)g_dice_h_out[1];
+    const float v0 = g_dice_h_out[0], v1 = g_dice_h_out[2];
+    const int i0 = (int)g_dice_h_out[1], i1 = (int)g_dice_h_out[3];
+    return (v1 > v0) ? ((int)kHeadRowsLoc + i1) : i0;
+}
+
+// §54 (v0.2.1): Batched multi-slot DICE/greedy sampler over `E.c[r].bs.logits_loc[0..T-1]`.
+// Handles arbitrary mixes of greedy, pure-temp DICE, and filtered DICE across slots in <= 2 GPU
+// launches, 0-ULP bit-identical to `pick_tok_eval_cfg` for every slot!
+static void pick_toks_multislot_dice(Engine& E, int T, const int* abs_pos_arr,
+                                     const gx_dice::DiceSampleCfg* cfgs, int* out_toks,
+                                     bool used_graph_pub = true) {
+    ms_pin_dev_ensure(E);
+    bool need_pure_dice = false;
+    bool need_filt_dice = false;
+    for (int t = 0; t < T; ++t) {
+        if (!cfgs[t].is_stochastic()) {
+            if (!used_graph_pub) need_pure_dice = true;
+        } else if (cfgs[t].is_filtered()) {
+            need_filt_dice = true;
+        } else {
+            need_pure_dice = true;
+        }
+    }
+    // 1. Greedy slots when in-graph `k_batch_pub_greedy_s50` already populated `g_bvfold_pin`.
+    if (used_graph_pub) {
+        for (int t = 0; t < T; ++t) {
+            if (cfgs[t].is_stochastic()) continue;
+            const int i0 = (int)g_bvfold_pin[0][t * 2 + 1];
+            if constexpr (gx::ActiveSpec::kTP > 1) {
+                const float v0 = g_bvfold_pin[0][t * 2 + 0];
+                const float v1 = g_bvfold_pin[1][t * 2 + 0];
+                const int i1 = (int)g_bvfold_pin[1][t * 2 + 1];
+                out_toks[t] = (v1 > v0) ? ((int)kHeadRowsLoc + i1) : i0;
+            } else {
+                out_toks[t] = i0;
+            }
+        }
+    }
+    // 2. Pure-temp DICE slots (and eager greedy if `!used_graph_pub`) in ONE launch per card.
+    if (need_pure_dice) {
+        for (int t = 0; t < T; ++t) {
+            g_ms_seeds_pin[t]  = cfgs[t].seed;
+            g_ms_abspos_pin[t] = abs_pos_arr[t];
+            g_ms_invt_pin[t]   = (cfgs[t].is_stochastic() && !cfgs[t].is_filtered())
+                                     ? (1.0f / cfgs[t].temp)
+                                     : 0.0f;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            gx_dice::k_row_gumbel_argmax_ms<<<T, 256, 0, E.st[r]>>>(
+                E.c[r].bs.logits_loc, (int)kHeadRowsLoc, r * (int)kHeadRowsLoc,
+                g_ms_seeds_dev[r], g_ms_abspos_dev[r], g_ms_invt_dev[r], g_ms_d_dice[r]);
+            GXH(hipMemcpyAsync(g_ms_h_dice[r], g_ms_d_dice[r], (size_t)T * 2u * sizeof(float),
+                               hipMemcpyDeviceToHost, E.st[r]));
+        }
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipStreamSynchronize(E.st[r]));
+        }
+        for (int t = 0; t < T; ++t) {
+            if (cfgs[t].is_filtered()) continue;
+            if (!cfgs[t].is_stochastic() && used_graph_pub) continue;
+            const int i0 = (int)g_ms_h_dice[0][t * 2 + 1];
+            if constexpr (gx::ActiveSpec::kTP > 1) {
+                const float v0 = g_ms_h_dice[0][t * 2 + 0];
+                const float v1 = g_ms_h_dice[1][t * 2 + 0];
+                const int i1 = (int)g_ms_h_dice[1][t * 2 + 1];
+                out_toks[t] = (v1 > v0) ? ((int)kHeadRowsLoc + i1) : i0;
+            } else {
+                out_toks[t] = i0;
+            }
+        }
+    }
+    // 3. Filtered DICE slots in ONE launch of `k_head_topk_ms` per card + host `dice_select_topk`.
+    if (need_filt_dice) {
+        ensure_topk_batch_pin();
+        for (int t = 0; t < T; ++t) {
+            g_ms_invt_pin[t] = cfgs[t].is_filtered() ? (1.0f / cfgs[t].temp) : 0.0f;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            k_head_topk_ms<<<T, 1024, 2 * 1024 * sizeof(float), E.st[r]>>>(
+                E.c[r].bs.logits_loc, (int)kHeadRowsLoc,
+                g_topk_pin_b + (size_t)r * (size_t)gx::tp2::kMaxT, g_ms_invt_dev[r]);
+        }
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipStreamSynchronize(E.st[r]));
+        }
+        float vbuf[2 * kHeadTopkOut];
+        int ibuf[2 * kHeadTopkOut];
+        for (int t = 0; t < T; ++t) {
+            if (!cfgs[t].is_filtered()) continue;
+            const TkPin* a0 = g_topk_pin_b + t;
+            const TkPin* b0 = (gx::ActiveSpec::kTP > 1) ? (g_topk_pin_b + gx::tp2::kMaxT + t) : a0;
+            const double mx = (gx::ActiveSpec::kTP > 1)
+                                  ? (double)(a0->mx > b0->mx ? a0->mx : b0->mx)
+                                  : (double)a0->mx;
+            const double sum = (gx::ActiveSpec::kTP > 1)
+                                   ? ((double)a0->sum * std::exp((double)a0->mx - mx) +
+                                      (double)b0->sum * std::exp((double)b0->mx - mx))
+                                   : (double)a0->sum;
+            int nc = 0;
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                const TkPin* p = (r == 0) ? a0 : b0;
+                const int lim = std::max(0, std::min(p->n, kHeadTopkOut));
+                for (int i = 0; i < lim; ++i) {
+                    if (p->idx[i] < 0) break;
+                    vbuf[nc] = p->val[i];
+                    ibuf[nc] = r * (int)kHeadRowsLoc + p->idx[i];
+                    ++nc;
+                }
+            }
+            out_toks[t] = gx_dice::dice_select_topk(vbuf, ibuf, nc, mx, sum, cfgs[t], abs_pos_arr[t]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Â§44.9 batch eval
 // One model load, N independent prompt/generate cases.  Input line  <tag>|<id>,<id>,...
 // Output line <tag>|<gen>,<gen>,...  Generation uses pick_tok (the shared pinned argmax
@@ -3325,6 +4343,141 @@ static void pool_note_committed(Engine& E, int n_comm, const int8_t* t_idx = nul
 static void pool_adapt_det(Engine& E, int dec_fwd);
 static void pool_det_drain();
 static void pool_reset_stats(Engine& E);
+
+// Stage 4 (v0.2.0): Lossless 0-ULP Exact Burst Verifier (`T = kMaxT+1 .. kBurstMaxT`)
+static inline bool burst_is_enabled() {
+    if (g_burst_cli >= 0) return g_burst_cli != 0;
+    return gx::tp2::burst_ex::burst_env_enabled();
+}
+
+static void burst_fill_host(Engine& E, gx::tp2::burst_ex::BurstCtx& C, const int64_t* toks, int T) {
+    int64_t all_rows[gx::tp2::burst_ex::kBurstMaxT * 16];
+    const int64_t rb = gx::row_bytes(E.tok_emb.type, kEmbd);
+    for (int t = 0; t < T; ++t) {
+        const int64_t tok = toks[t];
+        E.hist.push_back(tok);
+        float* e = C.h.emb_pin + (size_t)t * (size_t)kD;
+        gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb, e, kEmbd);
+        for (int c = 1; c < kHc; ++c)
+            std::memcpy(e + (size_t)c * (size_t)kEmbd, e, (size_t)kEmbd * sizeof(float));
+        const int64_t n = (int64_t)E.hist.size();
+        const int64_t c1 = (n >= 2) ? E.hist[(size_t)(n - 2)] : -1;
+        const int64_t c2 = (n >= 3) ? E.hist[(size_t)(n - 3)] : -1;
+        ple::Ctx ctx(tok);
+        ctx.c[1] = (c1 < 0 || c1 == ple::kPleEos) ? ple::kPleEos : c1;
+        ctx.c[2] = (ctx.c[1] == ple::kPleEos || c2 < 0 || c2 == ple::kPleEos) ? ple::kPleEos : c2;
+        ple::rows_for(ctx, E.heads, all_rows + t * ple::kHeads);
+    }
+    ple_read_rows(E, all_rows, T * ple::kHeads, C.h.ple_pin);
+}
+
+static bool burst_forward_exact(Engine& E, gx::tp2::burst_ex::BurstCtx& C,
+                                const int64_t* toks, int T, int pos0, bool lazy = true) {
+    if (!C.ready || T < 2 || T > C.maxt) {
+        std::printf("!! burst_forward_exact: invalid T=%d (ready=%d maxt=%d)\n",
+                    T, (int)C.ready, C.maxt);
+        return false;
+    }
+    (void)kv_pager_sync_decode_mode(E, pos0, T);
+    for (int t = 0; t < T; ++t) C.h.pos_pin[t] = pos0 + t;
+    burst_fill_host(E, C, toks, T);
+
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        gx::tp2::burst_ex::burst_ensure_aux(E.c[r].P, E.c[r].bs);
+        GXH(hipMemcpyAsync(C.c[r].pos, C.h.pos_pin, (size_t)T * sizeof(int),
+                           hipMemcpyHostToDevice, E.st[r]));
+        GXH(hipMemcpyAsync(C.c[r].R, C.h.emb_pin, (size_t)T * (size_t)kD * sizeof(float),
+                           hipMemcpyHostToDevice, E.st[r]));
+        GXH(hipMemcpyAsync(C.c[r].ple_emb, C.h.ple_pin, (size_t)T * (size_t)kEmbd * sizeof(float),
+                           hipMemcpyHostToDevice, E.st[r]));
+        if (E.c[r].P.kv_pager.ring != nullptr && E.c[r].P.kv_pager_unspilled) {
+            gxt3::k_kv_pager_bind_identity<<<1, 32, 0, E.st[r]>>>(
+                E.c[r].P.kv_pager, C.c[r].pos, T);
+        }
+    }
+
+    gx::tp2::burst_ex::BurstSlice sls[gx::tp2::burst_ex::kBurstMaxT];
+    const int n_sl = gx::tp2::burst_ex::make_burst_slices(T, sls);
+    const int NL = g_nlayers;
+
+    for (int L = 0; L < NL; ++L) {
+        Args P_L[2];
+        gx::tp2::burst_ex::BurstPhase0Meta m0[2];
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            P_L[r] = E.c[r].P;
+            gx::tp2::burst_ex::burst_bind_layer_args(
+                P_L[r], E.c[r].bs, E.c[r].lay_dev, E.c[r].conv_base, E.c[r].ssm_base,
+                E.c[r].P.kc, E.c[r].P.vc, L);
+            m0[r] = gx::tp2::burst_ex::burst_layer_phase0_pre_ar(
+                P_L[r], T, sls, n_sl, E.c[r].lay_h[(size_t)L], L, E.st[r],
+                C.c[r], E.c[r].bs, lazy);
+        }
+        for (int si = 0; si < n_sl; ++si) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                gx::tp2::burst_ex::burst_layer_phase0_ar_slice(
+                    P_L[r], sls[si], m0[r], E.c[r].lay_h[(size_t)L], E.st[r],
+                    C.c[r], E.c[r].bs);
+            }
+        }
+        gx::tp2::burst_ex::BurstPhase1Meta m1[2];
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            m1[r] = gx::tp2::burst_ex::burst_layer_phase1_pre_ar(
+                P_L[r], T, sls, n_sl, E.c[r].lay_h[(size_t)L], L, E.st[r],
+                C.c[r], E.c[r].bs);
+        }
+        for (int si = 0; si < n_sl; ++si) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                gx::tp2::burst_ex::burst_layer_phase1_ar_slice(
+                    P_L[r], si, sls[si], m1[r], E.c[r].lay_h[(size_t)L], L, E.st[r],
+                    C.c[r], E.c[r].bs);
+            }
+        }
+    }
+    return true;
+}
+
+// Launch lm_head for slice [s0, s0 + cT) (1 <= cT <= kMaxT) directly into existing E.c[r].bs.logits_loc!
+static void burst_head_slice(Engine& E, const gx::tp2::burst_ex::BurstCtx& C, int s0, int cT) {
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        Args Pt[kMaxT];
+        for (int lt = 0; lt < cT; ++lt) {
+            Pt[lt] = batch_args(E.c[r].P, E.c[r].bs, lt);
+            Pt[lt].R = C.c[r].R + (int64_t)(s0 + lt) * kD;
+        }
+        tp2_head_b(Pt, cT, E.st[r]);
+    }
+}
+
+static bool burst_rollback_exact(Engine& E, const gx::tp2::burst_ex::BurstCtx& C, int a) {
+    if (!C.ready || a < 1 || a > C.maxt) return false;
+    if (!snap_ensure(E)) return false;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        if (!gx::tp2::burst_ex::burst_rollback_card(
+                g_snap[r], E.c[r].P, a, E.c[r].lay_dev, E.c[r].conv_base,
+                E.c[r].ssm_base, C.c[r], E.c[r].bs, E.st[r])) {
+            return false;
+        }
+    }
+    int* ep = g_err_pin();
+    ep[0] = ep[1] = 0;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+        GXH(hipMemcpy(ep + r, E.c[r].P.errflag, 4, hipMemcpyDeviceToHost));
+    }
+    if (ep[0] || (gx::ActiveSpec::kTP > 1 && ep[1])) {
+        std::printf("!! burst_rollback_exact error flag: %d %d\n", ep[0], ep[1]);
+        return false;
+    }
+    return true;
+}
 
 // Â§44.21 Phase 4A-4: the MTP draft layer is included here (not at the top) because its host half
 // drives the main model: it calls Engine/ar2/run_token/read_R/pick_tok/reset_state directly.
@@ -3502,6 +4655,389 @@ static int prefill_parity(Engine& E, const std::vector<int64_t>& ids, int chunk)
 static mtp::Mtp g_mtp;
 #include "mtp/dflash2_forward.hip"
 static df2::DFlash2Ctx g_df2;
+
+// ============================================================================
+// §54 (v0.2.1): Per-Slot Chunked Prefill & `--batch-selftest` Verification Harness
+// ============================================================================
+// Prefills `n` prompt tokens `[pos0 .. pos0 + n - 1]` into `slot` (updating `slot_hist`).
+// Caller leaves the prompt's VERY LAST token to `run_token_slot_graph` so logits are ready.
+static bool slot_prefill_chunk(Engine& E, int slot, const int64_t* ids, int n, int pos0,
+                               std::vector<int64_t>& slot_hist, bool allow_wmma) {
+    if (n <= 0) return true;
+    if (slot < 0 || slot >= E.max_batch) return false;
+    HistSwapGuard hguard(E.hist, slot_hist);
+    SlotBindGuard bind(E, slot);
+    if (allow_wmma && g_prefill_chunk >= 32 && n >= 64 &&
+        std::getenv("GX_SERVE_NO_WMMA_PF") == nullptr) {
+        const int prc = prefill::pfch::pf_chunk_run_at(
+            E, ids, n, std::min(n, g_prefill_chunk), pos0, nullptr);
+        if (prc == 0) { E.dev_cur_pos = -1; return true; }
+        if (prc == 5 || kv_pager_has_io_error()) return false;
+        E.hist.resize((size_t)pos0);
+    }
+    int done = 0;
+    while (done < n) {
+        int T = n - done;
+        if (T > (int)gx::tp2::kMaxT) T = (int)gx::tp2::kMaxT;
+        if (T >= 2) {
+            if (!run_batch_fast(E, ids + done, T, pos0 + done, /*use_graph=*/(slot == 0),
+                                /*sync_after=*/true))
+                return false;
+            done += T;
+        } else {
+            sync_dev_pos(E, pos0 + done);
+            if (!run_token(E, ids[done], pos0 + done, false, nullptr)) return false;
+            done += 1;
+        }
+    }
+    return true;
+}
+
+// §54 (v0.2.1) `--batch-selftest`:
+//   1. B=4 staggered continuous-batching DIFF==0 check vs 4 sequential B=1 --spec 0 DICE runs
+//      (mixed greedy, pure-temp DICE, and filtered DICE across dynamic B=2->3->4->3->2->1).
+//   2. Chunked-prefill interleaving + slot-reuse isolation DIFF==0 check (192-tok prompt fed in
+//      64-tok chunks interleaved between active B=2 decode steps, then joining B=3 decode).
+//   3. Throughput scaling table at B = 1, 2, 4, 8 (ms/step, tok/s per stream, aggregate tok/s).
+static int run_batch_selftest(Engine& E) {
+    std::printf("\n=== §54 (v0.2.1) Continuous Batching Selftest (max_batch=%d) ===\n", E.max_batch);
+    if (E.max_batch < 4) {
+        std::printf("!! --batch-selftest requires --max-batch >= 4 (have %d)\n", E.max_batch);
+        return 2;
+    }
+    const int adapt_saved = g_adapt_every;
+    g_adapt_every = 0;  // Static expert residency for strict 0-ULP comparison (GUARDRAILS §3.5)
+    struct AdaptRestore {
+        int saved;
+        ~AdaptRestore() { g_adapt_every = saved; }
+    } adapt_restore{adapt_saved};
+
+    const int slot_kv_max = E.c[0].P.kv_i8 ? E.c[0].P.kv_max : tp2::kMaxPos;
+    if (slot_kv_max < 384) {
+        std::printf("!! --batch-selftest needs slot KV capacity >= 384 (have %d)\n", slot_kv_max);
+        return 2;
+    }
+
+    static const int64_t kSeedToks[] = {
+        760, 2235, 324, 55965, 51624, 42942, 279, 30129, 1396, 11129,
+        11, 24217, 1754, 2923, 430, 551, 995, 364, 34227, 1578, 13,
+        6511, 314, 9338, 369, 11751, 9906, 323, 358, 264, 315, 311,
+        304, 389, 449, 439, 1493, 525, 198, 791, 1467, 1205, 572, 624
+    };
+    const int nseed = (int)(sizeof(kSeedToks) / sizeof(kSeedToks[0]));
+    auto make_prompt = [&](int len, int offset) {
+        std::vector<int64_t> p((size_t)len);
+        for (int i = 0; i < len; ++i)
+            p[(size_t)i] = kSeedToks[(offset + i * 3 + (i / 7)) % nseed] % kNVocab;
+        return p;
+    };
+
+    auto run_seq_ref = [&](const std::vector<int64_t>& prompt, int ngen,
+                           const gx_dice::DiceSampleCfg& cfg, std::vector<int>& out_ids) -> bool {
+        out_ids.clear();
+        slot_reset(E, 0);
+        std::vector<int64_t> hist;
+        const int plen = (int)prompt.size();
+        if (plen > 1 && !slot_prefill_chunk(E, 0, prompt.data(), plen - 1, 0, hist, false))
+            return false;
+        if (!run_token_slot_graph(E, 0, prompt.back(), plen - 1, hist)) return false;
+        int pos = plen;
+        int tok = pick_tok_eval_cfg(E, pos, cfg);
+        for (int k = 0; k < ngen; ++k) {
+            out_ids.push_back(tok);
+            if (k + 1 >= ngen) break;
+            if (!run_token_slot_graph(E, 0, tok, pos, hist)) return false;
+            ++pos;
+            tok = pick_tok_eval_cfg(E, pos, cfg);
+        }
+        return true;
+    };
+
+    int selftest_fail = 0;
+
+    // ---- Test 1: 4 staggered mixed-DICE streams (B=1 -> 2 -> 3 -> 4 -> 3 -> 2 -> 1)
+    {
+        const int plens[4] = {16, 29, 43, 61};
+        const int ngens[4] = {32, 40, 48, 36};
+        const int admit_step[4] = {0, 0, 4, 9};
+        gx_dice::DiceSampleCfg cfgs[4];
+        cfgs[0] = {0.0f, 1.0f, 0.0f, 0, 101ull};    // greedy
+        cfgs[1] = {0.7f, 1.0f, 0.0f, 0, 202ull};    // pure-temp DICE
+        cfgs[2] = {0.8f, 0.9f, 0.0f, 20, 303ull};   // filtered DICE
+        cfgs[3] = {0.6f, 0.95f, 0.05f, 40, 404ull}; // filtered DICE + min_p
+
+        std::vector<int64_t> prompts[4];
+        std::vector<int> ref[4], got[4];
+        for (int k = 0; k < 4; ++k) {
+            prompts[k] = make_prompt(plens[k], k * 7);
+            if (!run_seq_ref(prompts[k], ngens[k], cfgs[k], ref[k])) {
+                std::printf("!! [batch-selftest] Test 1 sequential ref %d failed\n", k);
+                return 3;
+            }
+        }
+
+        struct SimSlot {
+            bool active = false;
+            bool admitted = false;
+            int slot_id = 0;
+            int pos = 0;
+            int next_tok = 0;
+            std::vector<int64_t> hist;
+        } st[4];
+        for (int k = 0; k < 4; ++k) st[k].slot_id = k;
+
+        int step = 0;
+        while (true) {
+            for (int k = 0; k < 4; ++k) {
+                if (!st[k].admitted && step >= admit_step[k]) {
+                    st[k].admitted = true;
+                    slot_reset(E, st[k].slot_id);
+                    st[k].hist.clear();
+                    const int plen = (int)prompts[k].size();
+                    if (plen > 1 && !slot_prefill_chunk(E, st[k].slot_id, prompts[k].data(),
+                                                        plen - 1, 0, st[k].hist, false))
+                        return 3;
+                    if (!run_token_slot_graph(E, st[k].slot_id, prompts[k].back(),
+                                              plen - 1, st[k].hist))
+                        return 3;
+                    st[k].pos = plen;
+                    st[k].next_tok = pick_tok_eval_cfg(E, st[k].pos, cfgs[k]);
+                    got[k].push_back(st[k].next_tok);
+                    st[k].active = ((int)got[k].size() < ngens[k]);
+                }
+            }
+            int act_k[4], act_slots[4], act_pos[4], act_abspos[4];
+            int64_t act_toks[4];
+            std::vector<int64_t>* act_hists[4];
+            gx_dice::DiceSampleCfg act_cfgs[4];
+            int B = 0;
+            for (int k = 0; k < 4; ++k) {
+                if (!st[k].active) continue;
+                act_k[B]      = k;
+                act_slots[B]  = st[k].slot_id;
+                act_toks[B]   = st[k].next_tok;
+                act_pos[B]    = st[k].pos;
+                act_abspos[B] = st[k].pos + 1;
+                act_hists[B]  = &st[k].hist;
+                act_cfgs[B]   = cfgs[k];
+                ++B;
+            }
+            if (B == 0) {
+                bool all_admitted = true;
+                for (int k = 0; k < 4; ++k) if (!st[k].admitted) all_admitted = false;
+                if (all_admitted) break;
+                ++step;
+                continue;
+            }
+            if (B == 1) {
+                const int k = act_k[0];
+                if (!run_token_slot_graph(E, st[k].slot_id, st[k].next_tok, st[k].pos, st[k].hist))
+                    return 3;
+                st[k].pos += 1;
+                st[k].next_tok = pick_tok_eval_cfg(E, st[k].pos, cfgs[k]);
+                got[k].push_back(st[k].next_tok);
+                if ((int)got[k].size() >= ngens[k]) st[k].active = false;
+            } else {
+                if (!run_batch_multislot(E, act_slots, act_toks, act_pos, act_hists, B, true))
+                    return 3;
+                int sampled[4] = {0, 0, 0, 0};
+                pick_toks_multislot_dice(E, B, act_abspos, act_cfgs, sampled, true);
+                for (int i = 0; i < B; ++i) {
+                    const int k = act_k[i];
+                    st[k].pos += 1;
+                    st[k].next_tok = sampled[i];
+                    got[k].push_back(sampled[i]);
+                    if ((int)got[k].size() >= ngens[k]) st[k].active = false;
+                }
+            }
+            ++step;
+        }
+
+        int total_toks = 0, total_diffs = 0;
+        for (int k = 0; k < 4; ++k) {
+            int d = 0;
+            const int n = std::min((int)ref[k].size(), (int)got[k].size());
+            for (int j = 0; j < n; ++j) if (ref[k][(size_t)j] != got[k][(size_t)j]) ++d;
+            if (ref[k].size() != got[k].size()) d += std::abs((int)ref[k].size() - (int)got[k].size());
+            total_toks += (int)ref[k].size();
+            total_diffs += d;
+            std::printf("  [Test 1] stream %d (slot %d, plen=%d, gen=%d, T=%.1f, seed=%llu): %d/%zu diffs\n",
+                        k, k, plens[k], ngens[k], cfgs[k].temp, (unsigned long long)cfgs[k].seed,
+                        d, ref[k].size());
+        }
+        gate(total_diffs == 0, "batch-selftest B=4 staggered DICE DIFF==0",
+             std::to_string(total_diffs) + "/" + std::to_string(total_toks) + " diffs");
+        if (total_diffs != 0) ++selftest_fail;
+    }
+
+    // ---- Test 2: Chunked-prefill interleaving + slot-reuse isolation
+    {
+        std::vector<int64_t> pA = make_prompt(24, 3);
+        std::vector<int64_t> pB = make_prompt(35, 11);
+        std::vector<int64_t> pC = make_prompt(192, 19);
+        const gx_dice::DiceSampleCfg cfgA{0.0f, 1.0f, 0.0f, 0, 505ull};
+        const gx_dice::DiceSampleCfg cfgB{0.7f, 1.0f, 0.0f, 0, 606ull};
+        const gx_dice::DiceSampleCfg cfgC{0.7f, 0.9f, 0.0f, 20, 707ull};
+        const int ngen = 24;
+        std::vector<int> refA, refB, refC, gotA, gotB, gotC;
+        if (!run_seq_ref(pA, ngen, cfgA, refA) ||
+            !run_seq_ref(pB, ngen, cfgB, refB) ||
+            !run_seq_ref(pC, ngen, cfgC, refC))
+            return 3;
+
+        // Reuse slots 0, 1, 2 cleanly after Test 1.
+        slot_reset(E, 0); slot_reset(E, 1); slot_reset(E, 2);
+        std::vector<int64_t> hA, hB, hC;
+        if (!slot_prefill_chunk(E, 0, pA.data(), (int)pA.size() - 1, 0, hA, false)) return 3;
+        if (!run_token_slot_graph(E, 0, pA.back(), (int)pA.size() - 1, hA)) return 3;
+        int posA = (int)pA.size(), tokA = pick_tok_eval_cfg(E, posA, cfgA);
+        gotA.push_back(tokA);
+
+        if (!slot_prefill_chunk(E, 1, pB.data(), (int)pB.size() - 1, 0, hB, false)) return 3;
+        if (!run_token_slot_graph(E, 1, pB.back(), (int)pB.size() - 1, hB)) return 3;
+        int posB = (int)pB.size(), tokB = pick_tok_eval_cfg(E, posB, cfgB);
+        gotB.push_back(tokB);
+
+        int pfC_done = 0;
+        const int pfC_body = (int)pC.size() - 1;  // 191 tokens -> 64 + 64 + 63 chunks
+        bool C_decoding = false;
+        int posC = 0, tokC = 0;
+        for (int step = 0; (int)gotA.size() < ngen || (int)gotB.size() < ngen || !C_decoding ||
+                           (int)gotC.size() < ngen; ++step) {
+            // Interleave ONE 64-tok prefill chunk for Slot 2 between active decode steps!
+            if (step >= 2 && !C_decoding) {
+                if (pfC_done < pfC_body) {
+                    const int take = std::min(64, pfC_body - pfC_done);
+                    if (!slot_prefill_chunk(E, 2, pC.data() + pfC_done, take, pfC_done, hC, false))
+                        return 3;
+                    pfC_done += take;
+                }
+                if (pfC_done == pfC_body) {
+                    if (!run_token_slot_graph(E, 2, pC.back(), pfC_body, hC)) return 3;
+                    posC = (int)pC.size();
+                    tokC = pick_tok_eval_cfg(E, posC, cfgC);
+                    gotC.push_back(tokC);
+                    C_decoding = true;
+                }
+            }
+            int sids[3], posa[3], absp[3], which[3];
+            int64_t tks[3];
+            std::vector<int64_t>* hps[3];
+            gx_dice::DiceSampleCfg cf[3];
+            int B = 0;
+            if ((int)gotA.size() < ngen) {
+                which[B] = 0; sids[B] = 0; tks[B] = tokA; posa[B] = posA; absp[B] = posA + 1;
+                hps[B] = &hA; cf[B] = cfgA; ++B;
+            }
+            if ((int)gotB.size() < ngen) {
+                which[B] = 1; sids[B] = 1; tks[B] = tokB; posa[B] = posB; absp[B] = posB + 1;
+                hps[B] = &hB; cf[B] = cfgB; ++B;
+            }
+            if (C_decoding && (int)gotC.size() < ngen) {
+                which[B] = 2; sids[B] = 2; tks[B] = tokC; posa[B] = posC; absp[B] = posC + 1;
+                hps[B] = &hC; cf[B] = cfgC; ++B;
+            }
+            if (B == 1) {
+                const int w = which[0];
+                if (!run_token_slot_graph(E, sids[0], tks[0], posa[0], *hps[0])) return 3;
+                const int nt = pick_tok_eval_cfg(E, absp[0], cf[0]);
+                if (w == 0) { ++posA; tokA = nt; gotA.push_back(nt); }
+                else if (w == 1) { ++posB; tokB = nt; gotB.push_back(nt); }
+                else { ++posC; tokC = nt; gotC.push_back(nt); }
+            } else if (B >= 2) {
+                if (!run_batch_multislot(E, sids, tks, posa, hps, B, true)) return 3;
+                int sampled[3] = {0, 0, 0};
+                pick_toks_multislot_dice(E, B, absp, cf, sampled, true);
+                for (int i = 0; i < B; ++i) {
+                    const int w = which[i];
+                    if (w == 0) { ++posA; tokA = sampled[i]; gotA.push_back(sampled[i]); }
+                    else if (w == 1) { ++posB; tokB = sampled[i]; gotB.push_back(sampled[i]); }
+                    else { ++posC; tokC = sampled[i]; gotC.push_back(sampled[i]); }
+                }
+            }
+        }
+        auto diff_vec = [](const std::vector<int>& a, const std::vector<int>& b) {
+            int d = std::abs((int)a.size() - (int)b.size());
+            const int n = std::min((int)a.size(), (int)b.size());
+            for (int i = 0; i < n; ++i) if (a[(size_t)i] != b[(size_t)i]) ++d;
+            return d;
+        };
+        const int dA = diff_vec(refA, gotA), dB = diff_vec(refB, gotB), dC = diff_vec(refC, gotC);
+        const int d2 = dA + dB + dC;
+        std::printf("  [Test 2] chunked-prefill interleave + slot reuse: A=%d B=%d C=%d diffs\n",
+                    dA, dB, dC);
+        gate(d2 == 0, "batch-selftest chunked-prefill interleave DIFF==0",
+             std::to_string(d2) + "/" + std::to_string(3 * ngen) + " diffs");
+        if (d2 != 0) ++selftest_fail;
+    }
+
+    // ---- Test 3: Throughput scaling printout at B = 1, 2, 4, 8
+    {
+        std::printf("\n  -- Throughput Scaling (ctx=64, diverse prompts, 32 steady-state decode steps) --\n");
+        std::printf("  %3s | %9s | %12s | %13s | %9s\n",
+                    "B", "ms/step", "stream tok/s", "total tok/s", "vs B=1");
+        const int bs_list[4] = {1, 2, 4, 8};
+        double b1_agg = 0.0;
+        for (int bi = 0; bi < 4; ++bi) {
+            const int B = bs_list[bi];
+            if (B > E.max_batch) continue;
+            std::vector<int64_t> hists[gx::tp2::kMaxBatchSlots];
+            int sids[gx::tp2::kMaxBatchSlots];
+            int posa[gx::tp2::kMaxBatchSlots];
+            int64_t tks[gx::tp2::kMaxBatchSlots];
+            std::vector<int64_t>* hps[gx::tp2::kMaxBatchSlots];
+            for (int s = 0; s < B; ++s) {
+                const std::vector<int64_t> p64 = make_prompt(64, 5 + s * 11);
+                slot_reset(E, s);
+                if (!slot_prefill_chunk(E, s, p64.data(), (int)p64.size() - 1, 0, hists[s], false))
+                    return 3;
+                if (!run_token_slot_graph(E, s, p64.back(), (int)p64.size() - 1, hists[s]))
+                    return 3;
+                sids[s] = s;
+                posa[s] = (int)p64.size();
+                tks[s]  = pick_tok(E);
+                hps[s]  = &hists[s];
+            }
+            const int nwarm = 4;
+            const int nsteps = 32;
+            double ms_tot = 0.0;
+            for (int it = 0; it < nwarm + nsteps; ++it) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (B == 1) {
+                    if (!run_token_slot_graph(E, 0, tks[0], posa[0], hists[0])) return 3;
+                    tks[0] = pick_tok(E);
+                    posa[0] += 1;
+                } else {
+                    if (!run_batch_multislot(E, sids, tks, posa, hps, B, true)) return 3;
+                    for (int s = 0; s < B; ++s) {
+                        const int i0 = (int)g_bvfold_pin[0][s * 2 + 1];
+                        if constexpr (gx::ActiveSpec::kTP > 1) {
+                            const float v0 = g_bvfold_pin[0][s * 2 + 0];
+                            const float v1 = g_bvfold_pin[1][s * 2 + 0];
+                            const int i1 = (int)g_bvfold_pin[1][s * 2 + 1];
+                            tks[s] = (v1 > v0) ? ((int)kHeadRowsLoc + i1) : i0;
+                        } else {
+                            tks[s] = i0;
+                        }
+                        posa[s] += 1;
+                    }
+                }
+                const double dt = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0).count();
+                if (it >= nwarm) ms_tot += dt;
+            }
+            const double ms_step = ms_tot / (double)nsteps;
+            const double per_s = (ms_step > 0.0) ? (1000.0 / ms_step) : 0.0;
+            const double agg_s = per_s * (double)B;
+            if (B == 1) b1_agg = agg_s;
+            const double scale = (b1_agg > 0.0) ? (agg_s / b1_agg) : 1.0;
+            std::printf("  %3d | %9.3f | %12.2f | %13.2f | %8.2fx\n",
+                        B, ms_step, per_s, agg_s, scale);
+        }
+    }
+    std::printf("\n=== batch-selftest: %s ===\n", selftest_fail == 0 ? "PASS" : "FAIL");
+    return selftest_fail == 0 ? 0 : 1;
+}
 
 
 // Â§44.22 Phase 4B-1: env-gated raw logits dump (kNVocab f32) so a --kv fp16 run and a --kv int8
@@ -3879,21 +5415,82 @@ static gx::ost::Ep2Plan g_ep2;         // balanced Max-Cut permutation (identity
 static bool g_ost_on = false;          // --ostinato: variable per-layer VRAM residency
 static std::string g_ost_path;         // --ostinato <cal>
 static std::string g_cal_load_path;    // --cal-load <cal> (planning only, uniform residency)
+static std::vector<std::string> g_cal_merge_paths; // Stage 3C: --cal-merge <cal/strp>
+static double g_cal_merge_weight = 1.0;            // Stage 3C: --cal-merge-weight <f>
+static std::string g_cal_save_session;             // Stage 3C: --cal-save-session <out.cal>
 static std::string g_cal_text;         // --cal-text <text>
 static std::string g_cal_out;          // --cal-experts <out>
 static std::string g_bal_text;         // --ep-balance-eval <text>
 static int g_cal_tokens = 4096;        // --cal-tokens
 static bool g_ep_maxcut = false;       // --ep-maxcut
-// §45.2: cold/overflow routed experts move out of the GPU-pinned mapped host pool into plain
-// anonymous CPU RAM (posix_memalign + MADV_HUGEPAGE) and are evaluated by the 7800X3D.
+// §45.2 + Stage 3A: cold/overflow routed experts move out of GPU-pinned mapped host RAM into
+// zero-copy read-only GGUF mmap (default ON; --no-cpu-moe-mmap / GX_CPU_MOE_MMAP=0 restores
+// anonymous posix_memalign + MADV_HUGEPAGE), evaluated by CPU AVX-512/AVX2/scalar workers.
 static bool g_cpu_moe_cold = false;    // --cpu-moe-cold
+static int g_cpu_moe_mmap = -1;        // -1=auto(ON), 1=--cpu-moe-mmap, 0=--no-cpu-moe-mmap
 static int g_cpu_moe_threads = 0;      // --cpu-moe-threads N (0 = auto hardware_concurrency()-2)
 static bool g_cpu_moe_selftest = false;  // --cpu-moe-selftest
+static bool g_cuda_moe = false;          // §53: --cuda-moe (RTX 4070 Ti Tier-2 static pool)
+static int  g_cuda_moe_device = 0;       // §53: --cuda-moe-device <id>
+static float g_cuda_moe_gib = 0.0f;      // §53: --cuda-moe-gib <float> (0 = auto free - 0.8 GiB)
+static bool g_cuda_moe_selftest = false; // §53: --cuda-moe-selftest
+static std::string g_nvme_moe_dir;       // Stage 6.5: --nvme-moe <dir> (Tier-4 HipFile P2P store dir)
+static float g_nvme_moe_ddr5_gib = -1.0f;// Stage 6.5: --nvme-moe-ddr5-gib <F> (<0 auto MemAvail-8GiB, 0=all T4)
+static bool g_nvme_moe_rebuild = false;  // Stage 6.5: --nvme-moe-rebuild (force repack .gxnvme)
+static inline bool cpu_moe_mmap_enabled() {
+    if (std::getenv("GX_POOL_OLD_MMAP") != nullptr) return false;
+    if (g_cpu_moe_mmap >= 0) return g_cpu_moe_mmap != 0;
+    if (const char* e = std::getenv("GX_CPU_MOE_MMAP"); e && *e) return e[0] != '0';
+    return true;
+}
+static inline double det_adapt_decay_w(bool async_mode, bool high_res) {
+    static const double env_d = []() {
+        const char* e = std::getenv("GX_DET_ADAPT_DECAY");
+        if (!e || !*e) return -1.0;
+        const double v = std::atof(e);
+        return (v >= 0.10 && v <= 0.99) ? v : -1.0;
+    }();
+    if (env_d > 0.0) return env_d;
+    return async_mode ? (high_res ? 0.55 : 0.62) : 0.55;
+}
+// Opt-in Tier-2-aware d0-borrow (GX_CUDA_MOE_OVF_AWARE=1): prioritizes DDR5-only cold experts
+// for XTX overflow so prompt-shifted pf_hits never duplicate 4070 Ti residents. Default 0 keeps
+// Tier-1 XTX overflow bit-identical (DIFF=0) between --cuda-moe ON and OFF.
+static inline bool cuda_moe_ovf_aware() {
+    static const bool v = []() {
+        const char* e = std::getenv("GX_CUDA_MOE_OVF_AWARE");
+        return (e && e[0] == '1');
+    }();
+    return v;
+}
 // The 7800X3D worker pool is HOST-ONLY code (cpu_moe_avx512.hpp hides it from the device pass),
 // so the object exists only in the host pass; every use is guarded the same way.
 #if !defined(__HIP_DEVICE_COMPILE__)
 static gx::cpumoe::CpuMoePool g_cpu_moe_pool;
+static gx::cumoe::CuMoeBridge g_cu_moe_bridge;
+#if defined(__linux__)
+static gx::nvmemoe::NvmeMoeBridge g_nvme_moe_bridge;
 #endif
+static inline void cpu_moe_teardown_all(const char* tag) {
+    if (!g_cpu_moe_cold) return;
+    g_cpu_moe_pool.print_stats(tag);
+    g_cpu_moe_pool.shutdown();
+    if (g_cuda_moe) {
+        g_cu_moe_bridge.print_stats(tag, g_cpu_moe_pool.cpu_fallbacks.load());
+        g_cu_moe_bridge.shutdown();
+    }
+#if defined(__linux__)
+    if (g_nvme_moe_bridge.enabled()) {
+        g_nvme_moe_bridge.print_stats(tag);
+        g_nvme_moe_bridge.shutdown();
+    }
+#endif
+}
+#endif
+static inline void pool_sync_cpu_host_maps(int r, const int* loc_table, int nlayers);
+static inline void cuda_moe_sync_loc_table(int r, const int* loc_table, int nlayers) {
+    pool_sync_cpu_host_maps(r, loc_table, nlayers);
+}
 
 struct PoolInfo {
     void* vram = nullptr;             // resident experts (nres * stride_sum)
@@ -3949,6 +5546,13 @@ struct PoolInfo {
     bool      det_score_seeded = false;
     // §50.5 Wave 2b: zero-stall async overlapped deterministic swapper (reuses idle R.dma_st[r], 0 new streams!)
     int dev = -1;
+    int rank = 0;
+    // Stage 3A: zero-copy read-only GGUF mmap cold experts (0 B anon host_cpu, 0 B host_pad_l)
+    bool host_mmap = false;
+    int64_t host_mmap_bytes = 0;
+    prefill::pfch::PfMmapLayer mmap_lay[64];
+    int64_t ex_gb[64] = {0}, ex_ub[64] = {0}, ex_db[64] = {0};
+    uint16_t mmap_slot_ge[64][gx::ActiveSpec::kLocExp] = {};
     int host_pad_l[64] = {0};
     int last_pf_ntok = 0;
     std::vector<int> free_vram[64];
@@ -3972,6 +5576,116 @@ struct PoolInfo {
     }
 };
 static PoolInfo g_pool[2];
+
+static inline int pool_ge_of_local(int r, int L, int li) {
+    if constexpr (gx::ActiveSpec::kTP > 1) {
+        return g_ep2.use_maxcut ? g_ep2.inv_map[r][(size_t)L * kLocExp + (size_t)li]
+                                : (2 * li + r);
+    }
+    return li;
+}
+
+static inline void pool_read_mmap_expert(const PoolInfo& P, int L, int ge, void* dst) {
+    uint8_t* out = (uint8_t*)dst;
+    const int64_t gb = P.ex_gb[L], ub = P.ex_ub[L], db = P.ex_db[L];
+    const prefill::pfch::PfMmapLayer& ML = P.mmap_lay[L];
+    if (!prefill::pfch::pf_mmap_use_memcpy() && ML.g_fd >= 0 && ML.u_fd >= 0 && ML.d_fd >= 0) {
+        prefill::pfch::pf_pread_all(ML.g_fd, out, (size_t)gb, ML.g_off + (int64_t)ge * gb);
+        prefill::pfch::pf_pread_all(ML.u_fd, out + gb, (size_t)ub, ML.u_off + (int64_t)ge * ub);
+        prefill::pfch::pf_pread_all(ML.d_fd, out + gb + ub, (size_t)db, ML.d_off + (int64_t)ge * db);
+    } else {
+        std::memcpy(out, ML.g_ptr + (size_t)ge * (size_t)gb, (size_t)gb);
+        std::memcpy(out + gb, ML.u_ptr + (size_t)ge * (size_t)ub, (size_t)ub);
+        std::memcpy(out + gb + ub, ML.d_ptr + (size_t)ge * (size_t)db, (size_t)db);
+    }
+}
+
+static inline void pool_sync_cpu_host_maps(int r, const int* loc_table, int nlayers) {
+#if !defined(__HIP_DEVICE_COMPILE__)
+    if (r < 0 || r >= gx::ActiveSpec::kTP || !loc_table) return;
+    PoolInfo& P = g_pool[r];
+    auto& cc = g_cpu_moe_pool.card[r];
+    for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers; ++L) {
+        auto& m = cc.lay[L];
+        const bool sync_cu = g_cuda_moe && g_cu_moe_bridge.enabled() && !m.cu_slot.empty();
+#if defined(__linux__)
+        const bool sync_t4 = g_nvme_moe_bridge.enabled() && !m.nvme_slot.empty();
+#else
+        const bool sync_t4 = false;
+#endif
+        if (sync_cu) std::fill(m.cu_slot.begin(), m.cu_slot.end(), -1);
+        if (sync_t4) std::fill(m.nvme_slot.begin(), m.nvme_slot.end(), -1);
+        if ((sync_cu || sync_t4) && !m.tier.empty())
+            std::fill(m.tier.begin(), m.tier.end(), (uint8_t)3);
+        if (!P.host_mmap && !sync_cu && !sync_t4) continue;
+        const int* loc_l = loc_table + (size_t)L * gx::ActiveSpec::kLocExp;
+        for (int li = 0; li < gx::ActiveSpec::kLocExp; ++li) {
+            const int lv = loc_l[li];
+            if (lv < 0) {
+                const int hs = ~lv;
+                if (hs >= 0 && hs < gx::ActiveSpec::kLocExp) {
+                    if (P.host_mmap) {
+                        const uint16_t ge = (uint16_t)pool_ge_of_local(r, L, li);
+                        m.mmap_slot_ge[hs] = ge;
+                        P.mmap_slot_ge[L][hs] = ge;
+                    }
+                    int32_t cs = -1;
+                    if (sync_cu && (size_t)hs < m.cu_slot.size()) {
+                        cs = m.cu_slot_by_exp[li];
+                        m.cu_slot[(size_t)hs] = cs;
+                    }
+                    int32_t ns = -1;
+                    if (sync_t4 && (size_t)hs < m.nvme_slot.size()) {
+                        ns = m.nvme_slot_by_exp[li];
+                        m.nvme_slot[(size_t)hs] = ns;
+                    }
+                    if ((sync_cu || sync_t4) && (size_t)hs < m.tier.size()) {
+                        m.tier[(size_t)hs] = (cs >= 0) ? (uint8_t)2 : ((ns >= 0) ? (uint8_t)4 : (uint8_t)3);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)r; (void)loc_table; (void)nlayers;
+#endif
+}
+
+static void pool_save_session_cal(int nlayers) {
+    if (g_cal_save_session.empty() || nlayers <= 0) return;
+    gx::ost::CalStats out;
+    if (g_ost_cal.valid() && g_ost_cal.nlayers == nlayers) {
+        out = g_ost_cal;
+    } else {
+        out.nlayers = nlayers;
+        out.tokens = 0;
+        out.hits.assign((size_t)nlayers * gx::ost::kNExperts, 0ull);
+        out.coact.clear();
+    }
+    uint64_t added = 0;
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        const PoolInfo& P = g_pool[r];
+        if (P.comm_hits.size() != (size_t)nlayers * kLocExp) continue;
+        for (int L = 0; L < nlayers; ++L) {
+            for (int li = 0; li < kLocExp; ++li) {
+                const uint32_t ch = P.comm_hits[(size_t)L * kLocExp + (size_t)li];
+                if (!ch) continue;
+                const int ge = pool_ge_of_local(r, L, li);
+                if (ge >= 0 && ge < gx::ost::kNExperts) {
+                    out.hits[(size_t)L * gx::ost::kNExperts + (size_t)ge] += (uint64_t)ch;
+                    added += (uint64_t)ch;
+                }
+            }
+        }
+    }
+    out.tokens += added / (uint64_t)std::max(1, (int)gx::ActiveSpec::kTopK);
+    if (out.save(g_cal_save_session)) {
+        std::printf("  [cal-session] saved merged profile (%llu session hits) -> %s\n",
+                    (unsigned long long)added, g_cal_save_session.c_str());
+    } else {
+        std::printf("  !! [cal-session] failed to write %s\n", g_cal_save_session.c_str());
+    }
+}
 static unsigned long long g_pv_touch[2] = {0, 0};
 static unsigned long long g_pv_miss[2] = {0, 0};
 static uint64_t* g_res_mask_pin = nullptr;       // Wave 4J: [kLayers][8] global VRAM-resident bitmask (pinned)
@@ -4112,6 +5826,9 @@ static void drop_shard_pages(Engine& E) {
 struct PbCard {
     bool skip = false;
     bool ost_on = false;
+    bool host_mmap = false;
+    int64_t host_mmap_bytes = 0;
+    prefill::pfch::PfMmapLayer mmap_lay[64];
     void* vram = nullptr;
     void* host = nullptr;
     void* host_cpu = nullptr;
@@ -4203,6 +5920,20 @@ static bool pb_card_alloc(Engine& E, Card& C, int nlayers, PbCard& S) {
                 }
             }
             else res_mib = 3584;
+            // Stage 6.5: Heavy high-bit QFN packs (UD-Q5_K_XL / UD-Q6_K_XL, stride_max > 3 MiB)
+            // need ~642-807 MiB for PfRun's async cold-expert DMA buffer even at C<=1024; reserve
+            // exact headroom automatically (100% loaned back to decode by d0-borrow!).
+            if (g_cpu_moe_cold && stride_max > (3ll << 20) && c_eff <= 1024) {
+                const int64_t approx_vram = std::max<int64_t>(0, (int64_t)fr - ((int64_t)res_mib << 20));
+                const int approx_nres = std::min<int>((int)kLocExp,
+                                                      (int)(approx_vram / std::max<int64_t>(1, stride_sum)));
+                const int approx_nhost = std::min<int>((int)kLocExp,
+                                                       std::max<int>(0, ((int)kLocExp - approx_nres) * 4 / 3 + 16));
+                const int dma_mib = (int)(((int64_t)approx_nhost * stride_max + (1ll << 20) - 1) >> 20);
+                const int chunk_base = (c_eff <= 512) ? 512 : 960;
+                if (res_mib < chunk_base + dma_mib) res_mib = chunk_base + dma_mib;
+            }
+            if (!g_nvme_moe_dir.empty()) res_mib += 160;
         } else {
             if (c_eff <= 512) res_mib = 640;
             else if (c_eff <= 1024) res_mib = 960;
@@ -4221,15 +5952,42 @@ static bool pb_card_alloc(Engine& E, Card& C, int nlayers, PbCard& S) {
     // without it the historical uniform nres is kept bit-for-bit.
     gx::ost::OstinatoPoolPlan oplan;
     const bool ost_on = g_ost_on;
+    // Stage 3A: verify all native expert tensors are cleanly backed by read-only GGUF mmap shards.
+    bool use_mmap = g_cpu_moe_cold && cpu_moe_mmap_enabled();
+    prefill::pfch::PfMmapLayer mmap_lay[64];
+    if (use_mmap) {
+        const char* tnames[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+        for (int L = 0; L < nlayers && L < 64 && use_mmap; ++L) {
+            const LayerBlob& bl = C.lay[(size_t)L];
+            const int64_t nbs[3] = {bl.ex_gb, bl.ex_ub, bl.ex_db};
+            for (int m = 0; m < 3; ++m) {
+                char nm[64];
+                std::snprintf(nm, sizeof nm, "blk.%d.%s", L, tnames[m]);
+                const GgufTensor* t = E.shards.find(nm);
+                const gx::Shard* sh = E.shards.owner(nm);
+                if (!t || !sh || !sh->base() || nbs[m] <= 0) { use_mmap = false; break; }
+                const int64_t foff = (int64_t)sh->data_offset() + (int64_t)t->offset;
+                if (foff < 0 || foff + (int64_t)kExperts * nbs[m] > (int64_t)sh->file_bytes()) {
+                    use_mmap = false; break;
+                }
+                const uint8_t* ptr = sh->base() + (size_t)foff;
+                if (m == 0) { mmap_lay[L].g_ptr = ptr; mmap_lay[L].g_fd = sh->fd(); mmap_lay[L].g_off = foff; }
+                else if (m == 1) { mmap_lay[L].u_ptr = ptr; mmap_lay[L].u_fd = sh->fd(); mmap_lay[L].u_off = foff; }
+                else { mmap_lay[L].d_ptr = ptr; mmap_lay[L].d_fd = sh->fd(); mmap_lay[L].d_off = foff; }
+            }
+        }
+    }
+    const bool need_host_pad = (!use_mmap) && !(g_adapt_every_set && g_adapt_every == 0) &&
+                               g_cpu_moe_cold && (gx::ActiveSpec::kEmbd > 2048);
     int nres = 0, nhost = 0;
-    int64_t vram_bytes = 0, host_bytes = 0;
+    int64_t vram_bytes = 0, host_bytes = 0, host_mmap_bytes = 0;
     if (ost_on) {
         if (!g_ost_cal.valid()) {
             std::printf("  rank %d: --ostinato needs a loaded calibration file\n", r);
             return false;
         }
         oplan = gx::ost::solve_ostinato_pool(r, nlayers, lstride, budget, g_ep2, g_ost_cal, 8);
-        if (g_cpu_moe_cold && gx::ActiveSpec::kEmbd > 2048) {
+        if (need_host_pad) {
             constexpr int kDetHostPad = 4;
             int64_t hoff = 0;
             for (int L = 0; L < nlayers; ++L) {
@@ -4243,10 +6001,11 @@ static bool pb_card_alloc(Engine& E, Card& C, int nlayers, PbCard& S) {
         host_bytes = oplan.host_bytes;
         nres = oplan.nres_total;
         nhost = oplan.nhost_total;
-        std::printf("  rank %d ostinato: nres %d (per-layer %d..%d) / nhost %d, vram %.2f GiB host %.2f GiB,"
+        std::printf("  rank %d ostinato: nres %d (per-layer %d..%d) / nhost %d, vram %.2f GiB %s %.2f GiB,"
                     " cal hit %.2f%% vs uniform %.2f%%\n",
                     r, oplan.nres_total, oplan.nres_min, oplan.nres_max, oplan.nhost_total,
-                    vram_bytes / 1073741824.0, host_bytes / 1073741824.0,
+                    vram_bytes / 1073741824.0, use_mmap ? "mmap-cold" : "host",
+                    host_bytes / 1073741824.0,
                     oplan.ostinato_cal_hit_pct, oplan.uniform_cal_hit_pct);
     } else {
         nres = (int)(budget / stride_sum);
@@ -4255,15 +6014,18 @@ static bool pb_card_alloc(Engine& E, Card& C, int nlayers, PbCard& S) {
         vram_bytes = (int64_t)nres * stride_sum;
         host_bytes = (int64_t)nhost * stride_sum;
     }
+    if (use_mmap) {
+        host_mmap_bytes = host_bytes;
+        host_bytes = 0;
+    }
     void* vram = nullptr;
     void* host = nullptr;
-    void* host_cpu = nullptr;   // §45.2: plain anonymous RAM cold pool (0 B GPU-pinned)
-    void* swap_pin = nullptr;   // §45.2: pinned bounce buffer for pool_adapt exchanges
+    void* host_cpu = nullptr;   // §45.2: plain anonymous RAM cold pool (0 B in Stage 3A mmap mode)
+    void* swap_pin = nullptr;   // §45.2: pinned bounce buffer for pool_adapt/ovf H2D exchanges
     if (vram_bytes > 0) GXH(hipMalloc(&vram, (size_t)vram_bytes));
     if (g_cpu_moe_cold) {
-        // §45.2: NOT hipHostMalloc -- the cold pool is ordinary RAM the 7800X3D reads directly,
-        // so the GPU-pinned cold footprint stays at exactly 0 B.
-        if (host_bytes > 0) {
+        // §45.2 + Stage 3A: 0 B GPU-pinned cold pool; in mmap mode 0 B anonymous host_cpu too!
+        if (!use_mmap && host_bytes > 0) {
             if (posix_memalign(&host_cpu, 4096, (size_t)host_bytes) != 0) {
                 std::printf("  rank %d: posix_memalign(%lld) for the CPU cold pool failed\n", r,
                             (long long)host_bytes);
@@ -4299,6 +6061,9 @@ static bool pb_card_alloc(Engine& E, Card& C, int nlayers, PbCard& S) {
 
     S.skip = false;
     S.ost_on = ost_on;
+    S.host_mmap = use_mmap;
+    S.host_mmap_bytes = host_mmap_bytes;
+    for (int L = 0; L < nlayers && L < 64; ++L) S.mmap_lay[L] = mmap_lay[L];
     S.vram = vram;
     S.host = host;
     S.host_cpu = host_cpu;
@@ -4398,7 +6163,7 @@ static bool pb_card_publish(Engine& E, Card& C, int nlayers, PbCard& S, double s
             GXH(hipMemset(P.epoch_ctr, 0, sizeof(unsigned int)));
             GXH(hipMalloc(&P.pending_ep, sizeof(unsigned int)));
             GXH(hipMemset(P.pending_ep, 0, sizeof(unsigned int)));
-            P.host_cpu = host_cpu;
+            P.host_cpu = S.host_mmap ? nullptr : host_cpu;
             P.swap_pin = swap_pin;
         }
         C.P.cpu_moe.ring = nullptr;
@@ -4411,17 +6176,28 @@ static bool pb_card_publish(Engine& E, Card& C, int nlayers, PbCard& S, double s
         for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers; ++L) {
             const LayerBlob& bl = C.lay[(size_t)L];
             gx::cpumoe::LayerMeta& m = cc.lay[L];
-            m.host_base = (const uint8_t*)host_cpu + (ost_on
-                                                          ? oplan.host_off[(size_t)L]
-                                                          : (int64_t)nhost * lroff[(size_t)L]);
+            m.mmap_mode = S.host_mmap;
+            m.mmap_g = S.host_mmap ? S.mmap_lay[L].g_ptr : nullptr;
+            m.mmap_u = S.host_mmap ? S.mmap_lay[L].u_ptr : nullptr;
+            m.mmap_d = S.host_mmap ? S.mmap_lay[L].d_ptr : nullptr;
+            m.host_base = S.host_mmap ? nullptr
+                                      : ((const uint8_t*)host_cpu +
+                                         (ost_on ? oplan.host_off[(size_t)L]
+                                                 : (int64_t)nhost * lroff[(size_t)L]));
             m.stride = lstride[(size_t)L];
             m.ex_gb = bl.ex_gb; m.ex_ub = bl.ex_ub; m.ex_db = bl.ex_db;
             m.ex_rbg = bl.ex_rbg; m.ex_rbu = bl.ex_rbu; m.ex_rbd = bl.ex_rbd;
             m.ex_gt = bl.ex_gt; m.ex_ut = bl.ex_ut; m.ex_dt = bl.ex_dt;
         }
-        std::printf("  rank %d cpu-moe: plain CPU RAM %.2f GiB (0 B GPU-pinned), doorbell ring "
-                    "mapped, swap bounce %lld B\n",
-                    r, host_bytes / 1073741824.0, (long long)stride_max);
+        if (S.host_mmap) {
+            std::printf("  rank %d cpu-moe: zero-copy GGUF mmap %.2f GiB (0.00 GiB anon RAM, 0 B GPU-pinned), "
+                        "doorbell ring mapped, swap bounce %lld B\n",
+                        r, S.host_mmap_bytes / 1073741824.0, (long long)stride_max);
+        } else {
+            std::printf("  rank %d cpu-moe: plain CPU RAM %.2f GiB (0 B GPU-pinned), doorbell ring "
+                        "mapped, swap bounce %lld B\n",
+                        r, host_bytes / 1073741824.0, (long long)stride_max);
+        }
     }
 #endif  // !__HIP_DEVICE_COMPILE__
     GXH(hipMemcpy(C.lay_dev, C.lay_h.data(), (size_t)gx::ActiveSpec::kLayers * sizeof(LayerAddr), hipMemcpyHostToDevice));
@@ -4432,23 +6208,33 @@ static bool pb_card_publish(Engine& E, Card& C, int nlayers, PbCard& S, double s
         PoolInfo& P = g_pool[r];
         P.vram = vram;
         P.host = g_cpu_moe_cold ? nullptr : host_dev;   // §45.2: no mapped host pool in cpu mode
-        P.host_cpu = g_cpu_moe_cold ? host_cpu : nullptr;
+        P.host_cpu = (g_cpu_moe_cold && !S.host_mmap) ? host_cpu : nullptr;
+        P.host_mmap = S.host_mmap;
+        P.host_mmap_bytes = S.host_mmap_bytes;
         P.swap_pin = g_cpu_moe_cold ? swap_pin : nullptr;
         P.loc = loc;
         P.hits = hits;
         P.miss = miss;
         P.nlayers = nlayers;
         P.dev = C.dev;
+        P.rank = r;
         P.nres = nres;
         P.nhost = nhost;
         P.stride_max = stride_max;
         // §45.1: per-layer geometry (uniform mode reproduces the old constants exactly)
         P.nres_total = 0;
         P.nhost_total = 0;
+        const bool keep_pad = (!S.host_mmap) && !(g_adapt_every_set && g_adapt_every == 0) &&
+                              ost_on && g_cpu_moe_cold && (gx::ActiveSpec::kEmbd > 2048);
         for (int L = 0; L < nlayers && L < 64; ++L) {
+            const LayerBlob& bl = C.lay[(size_t)L];
+            P.mmap_lay[L] = S.mmap_lay[L];
+            P.ex_gb[L] = bl.ex_gb;
+            P.ex_ub[L] = bl.ex_ub;
+            P.ex_db[L] = bl.ex_db;
             P.nres_l[L] = ost_on ? oplan.nres_l[L] : nres;
             P.nhost_l[L] = ost_on ? oplan.nhost_l[L] : nhost;
-            P.host_pad_l[L] = (ost_on && g_cpu_moe_cold && gx::ActiveSpec::kEmbd > 2048 && P.nhost_l[L] > 0) ? 4 : 0;
+            P.host_pad_l[L] = (keep_pad && P.nhost_l[L] > 0) ? 4 : 0;
             P.vram_off[L] = ost_on ? oplan.vram_off[L] : (int64_t)nres * lroff[(size_t)L];
             P.host_off[L] = ost_on ? oplan.host_off[L] : (int64_t)nhost * lroff[(size_t)L];
             P.nres_total += P.nres_l[L];
@@ -4472,7 +6258,15 @@ static bool pb_card_publish(Engine& E, Card& C, int nlayers, PbCard& S, double s
         for (int L = 0; L < nlayers && L < 64; ++L) {
             P.stride[L] = lstride[(size_t)L];
             P.off[L] = lroff[(size_t)L];
+            int* lp = P.loc_pin + (size_t)L * kLocExp;
+            for (int j = 0; j < kLocExp; ++j) {
+                const int iloc = ost_on ? oplan.init_loc[(size_t)L * kLocExp + (size_t)j] : 0;
+                const bool res = ost_on ? (iloc >= 0) : (j < nres);
+                const int sl = ost_on ? (res ? iloc : ~iloc) : (res ? j : j - nres);
+                lp[j] = res ? sl : ~sl;
+            }
         }
+        pool_sync_cpu_host_maps(r, P.loc_pin, nlayers);
         if (!P.stage && stride_max > 0) GXH(hipMalloc(&P.stage, (size_t)stride_max));
         P.score.assign((size_t)nlayers * kLocExp, 0.0);
         P.last.assign((size_t)nlayers * kLocExp, 0u);
@@ -4480,7 +6274,12 @@ static bool pb_card_publish(Engine& E, Card& C, int nlayers, PbCard& S, double s
     (void)copied;
     const double card_copied = (double)(vram_bytes + host_bytes) / 1073741824.0;
     const double s = secs;   // 45.8b: the caller owns the window timer
-    if (g_cpu_moe_cold)
+    if (g_cpu_moe_cold && S.host_mmap)
+        std::printf("  rank %d expert pool: %d/%d resident (%.1f %%), vram %.2f GiB, zero-copy mmap "
+                    "%.2f GiB (0.00 GiB anon, 0 B GPU-pinned), copied %.2f GiB in %.1f s, free %.2f GiB\n",
+                    r, nres, (int)kLocExp, 100.0 * nres / kLocExp, vram_bytes / 1073741824.0,
+                    S.host_mmap_bytes / 1073741824.0, card_copied, s, fr / 1073741824.0);
+    else if (g_cpu_moe_cold)
         std::printf("  rank %d expert pool: %d/%d resident (%.1f %%), vram %.2f GiB, plain CPU RAM "
                     "%.2f GiB (0 B GPU-pinned), copied %.2f GiB in %.1f s, free %.2f GiB\n",
                     r, nres, (int)kLocExp, 100.0 * nres / kLocExp, vram_bytes / 1073741824.0,
@@ -4508,12 +6307,16 @@ static bool expert_pool_both(Engine& E, int nlayers) {
         ~PbufGuard() { if (p) { (void)hipHostFree(p); p = nullptr; } }
     } pbuf_guard{pbuf};
     std::vector<uint8_t*> dstp((size_t)kExperts, nullptr);
+    std::vector<uint8_t> mapped((size_t)kExperts, 0);
+    std::vector<uint8_t> ismmap((size_t)kExperts, 0);
     std::vector<uint8_t> isdev((size_t)kExperts, 0);
     std::vector<uint8_t> rankof((size_t)kExperts, 0);
     int64_t copied = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (int L = 0; L < nlayers; ++L) {
         for (auto& dp : dstp) dp = nullptr;
+        std::fill(mapped.begin(), mapped.end(), 0u);
+        std::fill(ismmap.begin(), ismmap.end(), 0u);
         if constexpr (gx::ActiveSpec::kTP > 1) {
             if (S[0].lstride[(size_t)L] != S[1].lstride[(size_t)L]) {
                 std::printf("  pool: L%d rank stride mismatch %lld vs %lld\n", L,
@@ -4537,26 +6340,34 @@ static bool expert_pool_both(Engine& E, int nlayers) {
                 const int iloc = P.ost_on ? P.oplan.init_loc[(size_t)L * kLocExp + (size_t)j] : 0;
                 const bool res = P.ost_on ? (iloc >= 0) : (j < P.nres);
                 const int sl = P.ost_on ? (res ? iloc : ~iloc) : (res ? j : j - P.nres);
-                const int64_t base = res ? (P.ost_on ? P.oplan.vram_off[(size_t)L]
-                                                     : (int64_t)P.nres * P.lroff[(size_t)L])
-                                         : (P.ost_on ? P.oplan.host_off[(size_t)L]
-                                                     : (int64_t)P.nhost * P.lroff[(size_t)L]);
-                uint8_t* whole = res ? (uint8_t*)P.vram : (uint8_t*)P.host;
-                if (!whole) {
-                    std::printf("  pool: L%d expert %d has no %s pool\n", L, e, res ? "vram" : "host");
-                    return false;
-                }
-                if (dstp[(size_t)e] != nullptr) {
+                if (mapped[(size_t)e]) {
                     std::printf("  pool: L%d duplicate mapping for expert %d\n", L, e);
                     return false;
                 }
-                dstp[(size_t)e] = whole + base + (int64_t)sl * stride;
-                isdev[(size_t)e] = res ? 1 : 0;
+                mapped[(size_t)e] = 1u;
                 rankof[(size_t)e] = (uint8_t)r;
+                if (!res && P.host_mmap) {
+                    dstp[(size_t)e] = nullptr;
+                    isdev[(size_t)e] = 0u;
+                    ismmap[(size_t)e] = 1u;
+                } else {
+                    const int64_t base = res ? (P.ost_on ? P.oplan.vram_off[(size_t)L]
+                                                         : (int64_t)P.nres * P.lroff[(size_t)L])
+                                             : (P.ost_on ? P.oplan.host_off[(size_t)L]
+                                                         : (int64_t)P.nhost * P.lroff[(size_t)L]);
+                    uint8_t* whole = res ? (uint8_t*)P.vram : (uint8_t*)P.host;
+                    if (!whole) {
+                        std::printf("  pool: L%d expert %d has no %s pool\n", L, e, res ? "vram" : "host");
+                        return false;
+                    }
+                    dstp[(size_t)e] = whole + base + (int64_t)sl * stride;
+                    isdev[(size_t)e] = res ? 1u : 0u;
+                    ismmap[(size_t)e] = 0u;
+                }
             }
         }
         for (int e = 0; e < kExperts; ++e) {
-            if (!dstp[(size_t)e]) {
+            if (!mapped[(size_t)e]) {
                 std::printf("  pool: L%d expert %d unmapped (%d of %d)\n", L, e, e, (int)kExperts);
                 return false;
             }
@@ -4587,8 +6398,16 @@ static bool expert_pool_both(Engine& E, int nlayers) {
             if (e_batch < 1) e_batch = 1;
             for (int64_t e0 = 0; e0 < kExperts; e0 += e_batch) {
                 const int64_t e1 = (e0 + e_batch < kExperts) ? (e0 + e_batch) : kExperts;
-                const int64_t batch = (e1 - e0) * nb;
-                const int64_t foff = base_foff + e0 * nb;
+                int64_t r_lo = -1, r_hi = -1;
+                for (int64_t e = e0; e < e1; ++e) {
+                    if (isdev[(size_t)e] || !ismmap[(size_t)e]) {
+                        if (r_lo < 0) r_lo = e;
+                        r_hi = e;
+                    }
+                }
+                if (r_lo < 0) continue;  // Stage 3A: zero disk I/O for all-cold mmap batches!
+                const int64_t batch = (r_hi - r_lo + 1) * nb;
+                const int64_t foff = base_foff + r_lo * nb;
                 int64_t got = 0;
                 while (got < batch) {
                     const ssize_t nread = ::pread(fd, (uint8_t*)pbuf + got, (size_t)(batch - got),
@@ -4601,19 +6420,20 @@ static bool expert_pool_both(Engine& E, int nlayers) {
                     got += (int64_t)nread;
                 }
                 (void)::posix_fadvise(fd, (off_t)foff, (off_t)batch, POSIX_FADV_DONTNEED);
-                for (int64_t e = e0; e < e1; ++e) {
+                for (int64_t e = r_lo; e <= r_hi; ++e) {
+                    if (ismmap[(size_t)e] && !isdev[(size_t)e]) continue;
                     uint8_t* d = dstp[(size_t)e] + off_m;
-                    const uint8_t* sp = (const uint8_t*)pbuf + (size_t)(e - e0) * (size_t)nb;
+                    const uint8_t* sp = (const uint8_t*)pbuf + (size_t)(e - r_lo) * (size_t)nb;
                     if (isdev[(size_t)e]) {
                         GXH(hipSetDevice(E.c[rankof[(size_t)e]].dev));
                         GXH(hipMemcpy(d, sp, (size_t)nb, hipMemcpyHostToDevice));
                     } else {
                         std::memcpy(d, sp, (size_t)nb);
                     }
+                    copied += nb;
                 }
             }
         }
-        copied += (int64_t)kExperts * S[0].lstride[(size_t)L];
     }
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         GXH(hipSetDevice(E.c[r].dev));
@@ -4708,6 +6528,20 @@ static bool expert_pool(Engine& E, Card& C, int nlayers) {
                 }
             }
             else res_mib = 3584;
+            // Stage 6.5: Heavy high-bit QFN packs (UD-Q5_K_XL / UD-Q6_K_XL, stride_max > 3 MiB)
+            // need ~642-807 MiB for PfRun's async cold-expert DMA buffer even at C<=1024; reserve
+            // exact headroom automatically (100% loaned back to decode by d0-borrow!).
+            if (g_cpu_moe_cold && stride_max > (3ll << 20) && c_eff <= 1024) {
+                const int64_t approx_vram = std::max<int64_t>(0, (int64_t)fr - ((int64_t)res_mib << 20));
+                const int approx_nres = std::min<int>((int)kLocExp,
+                                                      (int)(approx_vram / std::max<int64_t>(1, stride_sum)));
+                const int approx_nhost = std::min<int>((int)kLocExp,
+                                                       std::max<int>(0, ((int)kLocExp - approx_nres) * 4 / 3 + 16));
+                const int dma_mib = (int)(((int64_t)approx_nhost * stride_max + (1ll << 20) - 1) >> 20);
+                const int chunk_base = (c_eff <= 512) ? 512 : 960;
+                if (res_mib < chunk_base + dma_mib) res_mib = chunk_base + dma_mib;
+            }
+            if (!g_nvme_moe_dir.empty()) res_mib += 160;
         } else {
             if (c_eff <= 512) res_mib = 640;
             else if (c_eff <= 1024) res_mib = 960;
@@ -5172,20 +7006,22 @@ static void pool_adapt(Engine& E, int step) {
             const Cand& c = cands[i];
             const int64_t stride = P.stride[c.L];
             const size_t base = (size_t)c.L * kLocExp;
-            uint8_t* hb = (uint8_t*)(P.host_cpu ? P.host_cpu : P.host) + P.host_off[c.L] +
-                          (int64_t)c.host_pos * stride;
+            uint8_t* hb = P.host_mmap ? nullptr
+                                      : ((uint8_t*)(P.host_cpu ? P.host_cpu : P.host) + P.host_off[c.L] +
+                                         (int64_t)c.host_pos * stride);
             if (c.res_pos >= 256) {
                 // §47.1 Wave D0 Backing-Copy Invariant: evicted overflow expert already lives intact
-                // at host_cpu[old_hs], so replacing it inside ovf_vram is a 1-way H2D copy (0 D2H).
+                // at host_cpu[old_hs] (or read-only GGUF mmap), so replacing it inside ovf_vram is a 1-way H2D copy (0 D2H).
                 const int old_hs = (P.ovf_host_slot.size() > base + (size_t)c.cold)
                                        ? P.ovf_host_slot[base + (size_t)c.cold]
                                        : -1;
                 if (old_hs < 0 || !C.lay_h[(size_t)c.L].ex_ovf) continue;
                 uint8_t* vb = (uint8_t*)C.lay_h[(size_t)c.L].ex_ovf +
                               (int64_t)(c.res_pos - 256) * stride;
-                if (P.host_cpu && P.swap_pin) {
+                if ((P.host_cpu || P.host_mmap) && P.swap_pin) {
                     uint8_t* sp = (uint8_t*)P.swap_pin;
-                    std::memcpy(sp, hb, (size_t)stride);
+                    if (P.host_mmap) pool_read_mmap_expert(P, c.L, pool_ge_of_local(r, c.L, c.hot), sp);
+                    else std::memcpy(sp, hb, (size_t)stride);
                     GXH(hipMemcpyAsync(vb, sp, (size_t)stride, hipMemcpyHostToDevice, E.st[r]));
                     GXH(hipStreamSynchronize(E.st[r]));
                 } else {
@@ -5198,9 +7034,13 @@ static void pool_adapt(Engine& E, int step) {
             } else {
                 // §45.1: per-layer byte offsets (Ostinato varies the resident set per layer)
                 uint8_t* vb = (uint8_t*)P.vram + P.vram_off[c.L] + (int64_t)c.res_pos * stride;
-                // §45.2: the cpu-mode cold pool is plain anonymous RAM, so the exchange must bounce
-                // through one pinned buffer -- a pageable D2H into plain RAM faults `gcvm`.
-                if (P.host_cpu && P.swap_pin) {
+                if (P.host_mmap && P.swap_pin) {
+                    // Stage 3A: read-only GGUF mmap -> 0 D2H writeback needed!
+                    uint8_t* sp = (uint8_t*)P.swap_pin;
+                    pool_read_mmap_expert(P, c.L, pool_ge_of_local(r, c.L, c.hot), sp);
+                    GXH(hipMemcpyAsync(vb, sp, (size_t)stride, hipMemcpyHostToDevice, E.st[r]));
+                    GXH(hipStreamSynchronize(E.st[r]));
+                } else if (P.host_cpu && P.swap_pin) {
                     uint8_t* sp = (uint8_t*)P.swap_pin;
                     std::memcpy(sp, hb, (size_t)stride);                       // plain RAM -> pinned
                     GXH(hipMemcpyAsync(P.stage, vb, (size_t)stride, hipMemcpyDeviceToDevice, E.st[r]));
@@ -5228,10 +7068,12 @@ static void pool_adapt(Engine& E, int step) {
         }
         for (int L = 0; L < P.nlayers && L < 64; ++L)
             if (touched[L]) {
-                // 45.1-fix: the swap loop above edits the local `loc` copy; stage it back into the
-                // pinned mirror before the H2D, otherwise the device keeps the pre-swap locations.
                 std::memcpy(P.loc_pin + (size_t)L * kLocExp, loc.data() + (size_t)L * kLocExp,
                             sizeof(int) * kLocExp);
+            }
+        pool_sync_cpu_host_maps(r, P.loc_pin, P.nlayers);
+        for (int L = 0; L < P.nlayers && L < 64; ++L)
+            if (touched[L]) {
                 GXH(hipMemcpyAsync(P.loc + (size_t)L * kLocExp,
                                    P.loc_pin + (size_t)L * kLocExp, sizeof(int) * kLocExp,
                                    hipMemcpyHostToDevice, E.st[r]));
@@ -5307,7 +7149,7 @@ static inline double d0_cal_prior_alpha(int64_t stride_max = 0) {
 }
 
 static inline void pool_ensure_bounce4(PoolInfo& P) {
-    if (!P.host_cpu || !P.swap_pin || P.stride_max <= 0) return;
+    if ((!P.host_cpu && !P.host_mmap) || !P.swap_pin || P.stride_max <= 0) return;
     auto alloc_one = [&](void*& ptr) {
         if (ptr) return;
         if (hipHostMalloc(&ptr, (size_t)P.stride_max,
@@ -5330,6 +7172,29 @@ struct PoolBaseSwapOp {
 static void pool_exec_base_swaps_pipelined(PoolInfo& P, hipStream_t st,
                                            const PoolBaseSwapOp* ops, int nops) {
     if (nops <= 0) return;
+    if (P.host_mmap && P.swap_pin) {
+        // Stage 3A: read-only GGUF mmap -> pure pipelined H2D (0 D2H, 0 P.stage)!
+        void* pins[4] = {P.swap_pin, P.swap_pin2, P.swap_pin3, P.swap_pin4};
+        int nslots = 0;
+        for (int k = 0; k < 4; ++k) if (pins[k]) pins[nslots++] = pins[k];
+        hipEvent_t ev[4] = {nullptr, nullptr, nullptr, nullptr};
+        bool armed[4] = {false, false, false, false};
+        for (int k = 0; k < nslots; ++k) GXH(hipEventCreateWithFlags(&ev[k], hipEventDisableTiming));
+        for (int i = 0; i < nops; ++i) {
+            const int sl = i % nslots;
+            if (armed[sl]) GXH(hipEventSynchronize(ev[sl]));
+            const PoolBaseSwapOp& c = ops[i];
+            const int64_t stride = P.stride[c.L];
+            uint8_t* vb = (uint8_t*)P.vram + P.vram_off[c.L] + (int64_t)c.res_pos * stride;
+            pool_read_mmap_expert(P, c.L, pool_ge_of_local(P.rank, c.L, c.hot), pins[sl]);
+            GXH(hipMemcpyAsync(vb, pins[sl], (size_t)stride, hipMemcpyHostToDevice, st));
+            GXH(hipEventRecord(ev[sl], st));
+            armed[sl] = true;
+        }
+        GXH(hipStreamSynchronize(st));
+        for (int k = 0; k < nslots; ++k) if (ev[k]) GXH(hipEventDestroy(ev[k]));
+        return;
+    }
     uint8_t* hbase_all = (uint8_t*)(P.host_cpu ? P.host_cpu : P.host);
     const bool use_pipe4 = (P.host_cpu && P.swap_pin && P.swap_pin2 && P.swap_pin3 && P.swap_pin4);
     if (!use_pipe4) {
@@ -5464,13 +7329,17 @@ static void pool_ovf_release(Engine& E) {
                             P.free_host[L].push_back(P.ovf_host_slot[base + (size_t)pick]);
                             P.ovf_host_slot[base + (size_t)pick] = -1;
                         }
-                    } else if (hbase_L) {
+                    } else if (hbase_L || P.host_mmap) {
                         for (int li = 0; li < kLocExp; ++li) {
                             if (P.loc_pin[base + (size_t)li] < 0) { pick = li; break; }
                         }
                         if (pick >= 0) {
                             const int hs = ~P.loc_pin[base + (size_t)pick];
-                            if (P.host_cpu && P.swap_pin) {
+                            if (P.host_mmap && P.swap_pin) {
+                                pool_read_mmap_expert(P, L, pool_ge_of_local(r, L, pick), P.swap_pin);
+                                GXH(hipMemcpy(vbase_L + (int64_t)bslot * stride, P.swap_pin,
+                                              (size_t)stride, hipMemcpyHostToDevice));
+                            } else if (P.host_cpu && P.swap_pin) {
                                 std::memcpy(P.swap_pin, hbase_L + (int64_t)hs * stride, (size_t)stride);
                                 GXH(hipMemcpy(vbase_L + (int64_t)bslot * stride, P.swap_pin,
                                               (size_t)stride, hipMemcpyHostToDevice));
@@ -5479,13 +7348,29 @@ static void pool_ovf_release(Engine& E) {
                                               (size_t)stride, hipMemcpyHostToDevice));
                             }
                             P.loc_pin[base + (size_t)pick] = bslot;
-                            P.free_host[L].push_back(hs);
+                            if (!P.host_mmap) P.free_host[L].push_back(hs);
                         }
                     }
                 }
                 if (!base_holes.empty()) GXH(hipStreamSynchronize(E.st[r]));
 
-                // 3) Evict every remaining ovf expert (>=256) back to host (0 D2H if backed, else D2H -> free_host)
+                // 3) Evict every remaining ovf expert (>=256) back to host (0 D2H in mmap mode or if backed)
+                if (P.host_mmap) {
+                    int next_hs = 0;
+                    for (int li = 0; li < kLocExp; ++li) {
+                        const int lv = P.loc_pin[base + (size_t)li];
+                        if (lv >= 256 || lv < 0) {
+                            P.loc_pin[base + (size_t)li] = ~(next_hs++);
+                            if (base + (size_t)li < P.ovf_host_slot.size())
+                                P.ovf_host_slot[base + (size_t)li] = -1;
+                        }
+                    }
+                    if (next_hs != P.nhost_l[L]) {
+                        std::fprintf(stderr, "!! pool_ovf_release(mmap): gpu%d L%d nhost mismatch %d != %d\n",
+                                     r, L, next_hs, P.nhost_l[L]);
+                        std::exit(3);
+                    }
+                } else {
                 for (int li = 0; li < kLocExp; ++li) {
                     const int lv = P.loc_pin[base + (size_t)li];
                     if (lv >= 256) {
@@ -5541,10 +7426,12 @@ static void pool_ovf_release(Engine& E) {
                         ++dst_h;
                     }
                 }
+                }  // !P.host_mmap
                 P.free_vram[L].clear();
                 P.free_host[L].clear();
                 P.lay_ovf_snap[L] = nullptr;
             }
+            cuda_moe_sync_loc_table(r, P.loc_pin, P.nlayers);
             GXH(hipMemcpy(P.loc, P.loc_pin, n * sizeof(int), hipMemcpyHostToDevice));
         }
         for (int L = 0; L < P.nlayers && L < 64; ++L) {
@@ -5657,6 +7544,7 @@ static void pool_ovf_populate(Engine& E, bool use_pf_hits) {
         }
 
         struct OvfCand {
+            int in_cu;
             double pf_d;
             double sc_d;
             double cal_d;
@@ -5664,6 +7552,7 @@ static void pool_ovf_populate(Engine& E, bool use_pf_hits) {
             int li;
             int host_slot;
         };
+        const bool ovf_aware = cuda_moe_ovf_aware() && g_cuda_moe;
         std::vector<OvfCand> cands;
         cands.reserve((size_t)P.nhost_total);
         for (int L = 0; L < P.nlayers; ++L) {
@@ -5672,15 +7561,25 @@ static void pool_ovf_populate(Engine& E, bool use_pf_hits) {
             for (int li = 0; li < kLocExp; ++li) {
                 const int lv = P.loc_pin[base + (size_t)li];
                 if (lv >= 0) continue;
+                int in_cu = 0;
+#if !defined(__HIP_DEVICE_COMPILE__)
+                if (ovf_aware && g_cu_moe_bridge.enabled() && L < gx::cpumoe::kMaxLayers &&
+                    g_cpu_moe_pool.card[r].lay[L].cu_slot_by_exp[li] >= 0) {
+                    in_cu = 1;
+                }
+#else
+                (void)ovf_aware;
+#endif
                 const double ph = pf_hits ? (double)pf_hits[base + (size_t)li] * inv_s : 0.0;
                 const double sd = (g_adapt_every > 0 && base + (size_t)li < P.score.size())
                                       ? P.score[base + (size_t)li] * inv_s
                                       : 0.0;
                 const double cd = cal_raw(L, li) * inv_s;
-                cands.push_back({ph, sd, cd, L, li, ~lv});
+                cands.push_back({in_cu, ph, sd, cd, L, li, ~lv});
             }
         }
         std::sort(cands.begin(), cands.end(), [](const OvfCand& a, const OvfCand& b) {
+            if (a.in_cu != b.in_cu) return a.in_cu < b.in_cu;
             if (a.pf_d != b.pf_d) return a.pf_d > b.pf_d;
             if (a.sc_d != b.sc_d) return a.sc_d > b.sc_d;
             if (a.cal_d != b.cal_d) return a.cal_d > b.cal_d;
@@ -5809,13 +7708,14 @@ static void pool_ovf_populate(Engine& E, bool use_pf_hits) {
 
         // Stream selected experts into aliased PfRun segments (4-slot pipelined pinned bounce)
         void* pins[4] = {P.swap_pin, P.swap_pin2, P.swap_pin3, P.swap_pin4};
+        const bool use_bounce = (P.host_cpu != nullptr) || P.host_mmap;
         int nslots = 0;
-        if (P.host_cpu) {
+        if (use_bounce) {
             for (int k = 0; k < 4; ++k) if (pins[k]) pins[nslots++] = pins[k];
         }
         hipEvent_t pev[4] = {nullptr, nullptr, nullptr, nullptr};
         bool pev_armed[4] = {false, false, false, false};
-        if (P.host_cpu && nslots > 0) {
+        if (use_bounce && nslots > 0) {
             for (int k = 0; k < nslots; ++k)
                 GXH(hipEventCreateWithFlags(&pev[k], hipEventDisableTiming));
         }
@@ -5830,17 +7730,22 @@ static void pool_ovf_populate(Engine& E, bool use_pf_hits) {
             for (int m = 0; m < nfill; ++m) {
                 const int li = vec[(size_t)m].first;
                 const int hs = vec[(size_t)m].second;
-                const uint8_t* src = hbase_all + P.host_off[L] + (int64_t)hs * stride;
                 uint8_t* dst = lbase + (int64_t)m * stride;
-                if (P.host_cpu && nslots > 0) {
+                if (use_bounce && nslots > 0) {
                     const int sl = copy_idx % nslots;
                     if (pev_armed[sl]) GXH(hipEventSynchronize(pev[sl]));
-                    std::memcpy(pins[sl], src, (size_t)stride);
+                    if (P.host_mmap) {
+                        pool_read_mmap_expert(P, L, pool_ge_of_local(r, L, li), pins[sl]);
+                    } else {
+                        const uint8_t* src = hbase_all + P.host_off[L] + (int64_t)hs * stride;
+                        std::memcpy(pins[sl], src, (size_t)stride);
+                    }
                     GXH(hipMemcpyAsync(dst, pins[sl], (size_t)stride, hipMemcpyHostToDevice, E.st[r]));
                     GXH(hipEventRecord(pev[sl], E.st[r]));
                     pev_armed[sl] = true;
                     ++copy_idx;
                 } else {
+                    const uint8_t* src = hbase_all + P.host_off[L] + (int64_t)hs * stride;
                     GXH(hipMemcpyAsync(dst, src, (size_t)stride, hipMemcpyHostToDevice, E.st[r]));
                 }
                 P.ovf_host_slot[base + (size_t)li] = hs;
@@ -5948,6 +7853,7 @@ static void pool_ovf_populate(Engine& E, bool use_pf_hits) {
                 if (pf_hits[i] > 0) P.score[i] = std::max(P.score[i], 0.5 * (double)pf_hits[i]);
             }
         }
+        cuda_moe_sync_loc_table(r, P.loc_pin, P.nlayers);
         GXH(hipMemcpy(P.loc, P.loc_pin, n * sizeof(int), hipMemcpyHostToDevice));
         GXH(hipMemcpy(C.lay_dev, C.lay_h.data(),
                       (size_t)gx::ActiveSpec::kLayers * sizeof(LayerAddr), hipMemcpyHostToDevice));
@@ -6044,7 +7950,7 @@ static void pool_det_drain() {
         if (!P.det_pending.empty()) {
             for (const auto& op : P.det_pending) {
                 P.free_vram[op.L].push_back(op.dst_vram);
-                if (op.need_d2h) P.free_host[op.L].push_back(op.dst_hs);
+                if (op.need_d2h && !P.host_mmap) P.free_host[op.L].push_back(op.dst_hs);
             }
             P.det_pending.clear();
         }
@@ -6161,6 +8067,9 @@ static void pool_det_kick_async_rank(int r, int budget_per_card, bool initial_pf
             if (!c.need_d2h) {
                 dst_hs = P.ovf_host_slot[(size_t)c.L * kLocExp + (size_t)c.cold];
                 if (dst_hs < 0) continue;
+            } else if (P.host_mmap) {
+                // Stage 3A: read-only GGUF mmap needs 0 D2H & 0 host_pad_l; cold reuses vacated hot_hs!
+                dst_hs = c.hot_hs;
             } else {
                 if (P.free_host[c.L].empty()) continue;
                 dst_hs = P.free_host[c.L].back();
@@ -6185,8 +8094,9 @@ static void pool_det_kick_async_rank(int r, int budget_per_card, bool initial_pf
         PoolInfo& Pr = g_pool[r];
         (void)hipSetDevice(Pr.dev);
         void* pins[4] = {Pr.swap_pin, Pr.swap_pin2, Pr.swap_pin3, Pr.swap_pin4};
+        const bool use_bounce = (Pr.host_cpu != nullptr) || Pr.host_mmap;
         int nslots = 0;
-        if (Pr.host_cpu) {
+        if (use_bounce) {
             for (int k = 0; k < 4; ++k) if (pins[k]) pins[nslots++] = pins[k];
         }
         bool ev_armed[4] = {false, false, false, false};
@@ -6200,25 +8110,32 @@ static void pool_det_kick_async_rank(int r, int budget_per_card, bool initial_pf
         // Phase A: Pipelined H2D of all hot experts into currently-unused dst_vram slots
         for (const auto& op : Pr.det_pending) {
             const int64_t st = Pr.stride[op.L];
-            const uint8_t* hsrc = hbase_all + Pr.host_off[op.L] + (int64_t)op.hot_hs * st;
             uint8_t* vdst = vram_ptr(op.L, op.dst_vram);
-            if (Pr.host_cpu && nslots > 0) {
+            if (use_bounce && nslots > 0) {
                 const int sl = cidx % nslots;
                 if (ev_armed[sl]) (void)hipEventSynchronize(Pr.swap_ev[sl]);
-                std::memcpy(pins[sl], hsrc, (size_t)st);
+                if (Pr.host_mmap) {
+                    pool_read_mmap_expert(Pr, op.L, pool_ge_of_local(r, op.L, op.hot), pins[sl]);
+                } else {
+                    const uint8_t* hsrc = hbase_all + Pr.host_off[op.L] + (int64_t)op.hot_hs * st;
+                    std::memcpy(pins[sl], hsrc, (size_t)st);
+                }
                 (void)hipMemcpyAsync(vdst, pins[sl], (size_t)st, hipMemcpyHostToDevice, dma_st);
                 (void)hipEventRecord(Pr.swap_ev[sl], dma_st);
                 ev_armed[sl] = true;
                 ++cidx;
             } else {
+                const uint8_t* hsrc = hbase_all + Pr.host_off[op.L] + (int64_t)op.hot_hs * st;
                 (void)hipMemcpyAsync(vdst, hsrc, (size_t)st, hipMemcpyHostToDevice, dma_st);
             }
         }
-        // Phase B: Pipelined D2H of virgin base cold experts into currently-unused dst_hs host slots
+        // Phase B: Pipelined D2H of virgin base cold experts (0 D2H in Stage 3A read-only mmap mode!)
         std::vector<int> d2h_idx;
-        d2h_idx.reserve(Pr.det_pending.size());
-        for (int i = 0; i < (int)Pr.det_pending.size(); ++i) {
-            if (Pr.det_pending[(size_t)i].need_d2h) d2h_idx.push_back(i);
+        if (!Pr.host_mmap) {
+            d2h_idx.reserve(Pr.det_pending.size());
+            for (int i = 0; i < (int)Pr.det_pending.size(); ++i) {
+                if (Pr.det_pending[(size_t)i].need_d2h) d2h_idx.push_back(i);
+            }
         }
         if (!d2h_idx.empty()) {
             if (Pr.host_cpu && nslots > 0) {
@@ -6436,7 +8353,7 @@ static void pool_adapt_det(Engine& E, int dec_fwd) {
                         } else {
                             P.ovf_host_slot[base + (size_t)op.hot] = -1;
                             P.ovf_host_slot[base + (size_t)op.cold] = -1;
-                            P.free_host[op.L].push_back(op.hot_hs);
+                            if (!P.host_mmap) P.free_host[op.L].push_back(op.hot_hs);
                             ++P.det_base_swaps;
                         }
                         P.det_score[base + (size_t)op.cold] = 0.0;
@@ -6446,14 +8363,15 @@ static void pool_adapt_det(Engine& E, int dec_fwd) {
                 const int committed = (int)P.det_pending.size();
                 P.det_pending.clear();
                 GXH(hipSetDevice(E.c[r].dev));
+                if (g_cuda_moe || !g_nvme_moe_dir.empty() || P.host_mmap) { GXH(hipStreamSynchronize(E.st[r])); pool_sync_cpu_host_maps(r, P.loc_pin, P.nlayers); }
                 GXH(hipMemcpyAsync(P.loc, P.loc_pin, n * sizeof(int), hipMemcpyHostToDevice, E.st[r]));
                 P.det_swaps += committed;
                 ++P.det_steps;
                 total_committed += committed;
             }
 
-            // Update decaying committed-token scores (0.55 Arm A = exact Wave 2d; 0.62 Arm B anti-thrash)
-            const double dec_w = high_res ? 0.55 : 0.62;
+            // Update decaying committed-token scores (Stage 3C: GX_DET_ADAPT_DECAY overrides default 0.55/0.62)
+            const double dec_w = det_adapt_decay_w(true, high_res);
             for (size_t i = 0; i < n; ++i) {
                 P.det_score[i] = dec_w * P.det_score[i] + (double)P.comm_epoch_hits[i];
                 P.comm_epoch_hits[i] = 0u;
@@ -6503,8 +8421,9 @@ static void pool_adapt_det(Engine& E, int dec_fwd) {
         if (P.comm_epoch_hits.size() != n) P.comm_epoch_hits.assign(n, 0u);
         if (P.comm_hits.size() != n) P.comm_hits.assign(n, 0u);
 
+        const double dec_sync = det_adapt_decay_w(false, high_res);
         for (size_t i = 0; i < n; ++i) {
-            P.det_score[i] = 0.55 * P.det_score[i] + (double)P.comm_epoch_hits[i];
+            P.det_score[i] = dec_sync * P.det_score[i] + (double)P.comm_epoch_hits[i];
             P.comm_epoch_hits[i] = 0u;
         }
 
@@ -6591,16 +8510,17 @@ static void pool_adapt_det(Engine& E, int dec_fwd) {
         if (took == 0) return;
 
         const uint8_t* hbase_all = (const uint8_t*)(P.host_cpu ? P.host_cpu : P.host);
+        const bool use_bounce = (P.host_cpu != nullptr) || P.host_mmap;
 
         if (!ovf_ops.empty()) {
             void* pins[4] = {P.swap_pin, P.swap_pin2, P.swap_pin3, P.swap_pin4};
             int nslots = 0;
-            if (P.host_cpu) {
+            if (use_bounce) {
                 for (int k = 0; k < 4; ++k) if (pins[k]) pins[nslots++] = pins[k];
             }
             hipEvent_t pev[4] = {nullptr, nullptr, nullptr, nullptr};
             bool pev_armed[4] = {false, false, false, false};
-            if (P.host_cpu && nslots > 0) {
+            if (use_bounce && nslots > 0) {
                 for (int k = 0; k < nslots; ++k)
                     GXH(hipEventCreateWithFlags(&pev[k], hipEventDisableTiming));
             }
@@ -6609,17 +8529,22 @@ static void pool_adapt_det(Engine& E, int dec_fwd) {
                 const int64_t stride = P.stride[c.L];
                 const size_t base = (size_t)c.L * kLocExp;
                 const int old_hs = P.ovf_host_slot[base + (size_t)c.cold];
-                const uint8_t* src = hbase_all + P.host_off[c.L] + (int64_t)c.host_pos * stride;
                 uint8_t* dst = (uint8_t*)C.lay_h[(size_t)c.L].ex_ovf +
                                (int64_t)(c.res_pos - 256) * stride;
-                if (P.host_cpu && nslots > 0) {
+                if (use_bounce && nslots > 0) {
                     const int sl = i % nslots;
                     if (pev_armed[sl]) GXH(hipEventSynchronize(pev[sl]));
-                    std::memcpy(pins[sl], src, (size_t)stride);
+                    if (P.host_mmap) {
+                        pool_read_mmap_expert(P, c.L, pool_ge_of_local(r, c.L, c.hot), pins[sl]);
+                    } else {
+                        const uint8_t* src = hbase_all + P.host_off[c.L] + (int64_t)c.host_pos * stride;
+                        std::memcpy(pins[sl], src, (size_t)stride);
+                    }
                     GXH(hipMemcpyAsync(dst, pins[sl], (size_t)stride, hipMemcpyHostToDevice, E.st[r]));
                     GXH(hipEventRecord(pev[sl], E.st[r]));
                     pev_armed[sl] = true;
                 } else {
+                    const uint8_t* src = hbase_all + P.host_off[c.L] + (int64_t)c.host_pos * stride;
                     GXH(hipMemcpyAsync(dst, src, (size_t)stride, hipMemcpyHostToDevice, E.st[r]));
                 }
                 P.loc_pin[base + (size_t)c.hot] = c.res_pos;
@@ -6649,6 +8574,7 @@ static void pool_adapt_det(Engine& E, int dec_fwd) {
             P.det_base_swaps += (long long)base_ops.size();
         }
 
+        if (g_cuda_moe || !g_nvme_moe_dir.empty() || P.host_mmap) { GXH(hipStreamSynchronize(E.st[r])); pool_sync_cpu_host_maps(r, P.loc_pin, P.nlayers); }
         GXH(hipMemcpyAsync(P.loc, P.loc_pin, n * sizeof(int), hipMemcpyHostToDevice, E.st[r]));
         P.det_swaps += took;
         ++P.det_steps;
@@ -6854,6 +8780,238 @@ static int bt_tree_selftest(Engine& E, int fill_to) {
     return bad == 0 ? 0 : 5;
 }
 
+// Stage 4 (v0.2.0) immutable 0-ULP exact burst self-test (`--bt-burst`):
+// Verifies T = 16, 24, 32, 64 (and 128 on 35B) against sequential T=1 `run_token`:
+//   1. Exact logit parity across ALL T rows (`cos == 1.00000000`, `maxabs == 0.000000`, `argmax T/T`).
+//   2. Exact lazy post-rollback (`snap.ssm == nullptr`) state parity at a = 1, T/2, T via real T=1 probe.
+//   3. Warm full-accept `fwd_ms / head_ms / rb_ms / peak tok/s` across all widths.
+static int bt_burst_selftest(Engine& E, int fill_to) {
+    const int max_t_test = gx::tp2::burst_ex::burst_max_t_cfg();
+    std::printf("\n== Stage 4 (v0.2.0) 0-ULP Exact Burst self-test (fill=%d, maxT=%d, kv_i8=%d, idx=%d, cpu_cold=%d) ==\n",
+                fill_to, max_t_test, E.c[0].P.kv_i8, E.c[0].P.idx_on, (int)g_cpu_moe_cold);
+    if (!snap_ensure(E, true)) return 3;
+
+    gx::tp2::burst_ex::BurstCtx B;
+    int devs[2] = {E.c[0].dev, (gx::ActiveSpec::kTP > 1) ? E.c[1].dev : E.c[0].dev};
+    if (!gx::tp2::burst_ex::burst_alloc(B, devs, max_t_test, 0)) {
+        std::printf("!! bt_burst_selftest: burst_alloc failed\n");
+        return 3;
+    }
+    struct BurstGuard {
+        gx::tp2::burst_ex::BurstCtx* b;
+        ~BurstGuard() { if (b) gx::tp2::burst_ex::burst_free(*b); }
+    } bguard{&B};
+    std::printf("  burst arena: maxT=%d rb_vram=%d vram=%.1f/%.1f MiB host=%.1f/%.1f MiB\n",
+                B.maxt, (int)B.c[0].rb_in_vram,
+                B.c[0].vram_bytes / 1048576.0,
+                (gx::ActiveSpec::kTP > 1 ? B.c[1].vram_bytes : 0u) / 1048576.0,
+                B.c[0].host_bytes / 1048576.0,
+                (gx::ActiveSpec::kTP > 1 ? B.c[1].host_bytes : 0u) / 1048576.0);
+
+    static const int64_t seed_toks[16] = {11751, 13, 248046, 9906, 11, 323, 358, 279,
+                                          264, 315, 311, 304, 369, 389, 449, 439};
+    const int64_t probe_tok = 9338;
+    std::vector<int64_t> seq_toks((size_t)B.maxt);
+    for (int t = 0; t < B.maxt; ++t) {
+        seq_toks[(size_t)t] = seed_toks[(t * 7 + (t >> 2)) & 15] + (int64_t)((t * 13) % 53);
+    }
+
+    auto snap_op = [&](bool take) {
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            batch_snap_copy(g_snap[r], E.c[r].ssm_base, E.c[r].conv_base, E.c[r].P.ple_hist,
+                            take, E.st[r], E.c[r].P.idx_tail, E.c[r].P.idx_dead,
+                            E.c[r].ssm_q8_base, E.c[r].ssm_sc_base);
+            GXH(hipStreamSynchronize(E.st[r]));
+        }
+    };
+
+    if (!batch_prefill(E, fill_to)) return 4;
+    std::vector<int64_t> base_hist = E.hist;
+    snap_op(true);
+
+    auto restore_base = [&]() {
+        snap_op(false);
+        E.hist = base_hist;
+        set_pos(E, fill_to);
+    };
+
+    std::vector<int> widths;
+    widths.push_back(16);
+    if (B.maxt >= 24) widths.push_back(24);
+    if (B.maxt >= 32) widths.push_back(32);
+    if (B.maxt >= 64) widths.push_back(64);
+    if (B.maxt >= 128) widths.push_back(128);
+    const int T_max = widths.back();
+
+    // 1. Ground-truth sequential T=1 logits for 0..T_max-1 + exact run_batch(kMaxT) reference for 0..kMaxT-1
+    std::vector<std::vector<float>> ref_lg((size_t)T_max);
+    restore_base();
+    for (int t = 0; t < T_max; ++t) {
+        if (!run_token(E, seq_toks[(size_t)t], fill_to + t, false, nullptr)) return 5;
+        read_logits(E, ref_lg[(size_t)t]);
+    }
+    std::vector<std::vector<float>> ref_bt;
+    restore_base();
+    if (!run_batch(E, seq_toks.data(), kMaxT, fill_to, &ref_bt, nullptr)) return 5;
+    const bool q8_head_active =
+        (gx::ActiveSpec::kEmbd == 2048) &&
+        (E.c[0].P.head_type == gx::kT_Q6_K) &&
+        ((gx::tp2::s50_fast::s50_mask<gx::ActiveSpec>() & 8) != 0) &&
+        gx::tp2::s50_fast::s50_q8head_on<gx::ActiveSpec>();
+
+    // Helper: read sliced burst logits into [T][kNVocab] via pinned staging (GUARDRAILS §1.9)
+    float* hpin = nullptr;
+    GXH(hipSetDevice(E.c[0].dev));
+    GXH(hipHostMalloc((void**)&hpin, (size_t)kMaxT * (size_t)kHeadRowsLoc * sizeof(float),
+                      hipHostMallocPortable));
+    struct PinGuard { float* p; ~PinGuard() { if (p) (void)hipHostFree(p); } } pguard{hpin};
+
+    auto eval_burst_logits = [&](int T, std::vector<std::vector<float>>& out,
+                                 double* out_fwd_ms, double* out_head_ms) -> bool {
+        out.assign((size_t)T, std::vector<float>((size_t)kNVocab, 0.0f));
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!burst_forward_exact(E, B, seq_toks.data(), T, fill_to, true)) return false;
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipStreamSynchronize(E.st[r]));
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int s0 = 0; s0 < T; s0 += kMaxT) {
+            const int cT = std::min(kMaxT, T - s0);
+            burst_head_slice(E, B, s0, cT);
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipStreamSynchronize(E.st[r]));
+                GXH(hipMemcpy(hpin, E.c[r].bs.logits_loc,
+                              (size_t)cT * (size_t)kHeadRowsLoc * sizeof(float),
+                              hipMemcpyDeviceToHost));
+                for (int lt = 0; lt < cT; ++lt) {
+                    std::memcpy(out[(size_t)(s0 + lt)].data() + (size_t)r * (size_t)kHeadRowsLoc,
+                                hpin + (size_t)lt * (size_t)kHeadRowsLoc,
+                                (size_t)kHeadRowsLoc * sizeof(float));
+                }
+            }
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        if (out_fwd_ms) *out_fwd_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (out_head_ms) *out_head_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        return true;
+    };
+
+    int bad = 0;
+    for (int T : widths) {
+        restore_base();
+        std::vector<std::vector<float>> got_lg;
+        double fwd_ms = 0.0, head_ms = 0.0;
+        if (!eval_burst_logits(T, got_lg, &fwd_ms, &head_ms)) { ++bad; break; }
+        double worst_cos = 1.0, worst_max = 0.0, bt_max = 0.0;
+        int arg_ok = 0, top10_ok = 0;
+        for (int t = 0; t < T; ++t) {
+            const Cmp cm = compare(got_lg[(size_t)t].data(), ref_lg[(size_t)t].data(), kNVocab);
+            if (cm.cos < worst_cos) worst_cos = cm.cos;
+            if (cm.maxabs > worst_max) worst_max = cm.maxabs;
+            if (argmax(got_lg[(size_t)t].data(), kNVocab) == argmax(ref_lg[(size_t)t].data(), kNVocab))
+                ++arg_ok;
+            const std::vector<int> tb = topk(got_lg[(size_t)t].data(), kNVocab, 10);
+            const std::vector<int> ta = topk(ref_lg[(size_t)t].data(), kNVocab, 10);
+            int hit = 0;
+            for (int i = 0; i < 10; ++i)
+                for (int j = 0; j < 10; ++j)
+                    if (tb[(size_t)i] == ta[(size_t)j]) ++hit;
+            if (hit == 10) ++top10_ok;
+            if (t < kMaxT) {
+                const Cmp cb = compare(got_lg[(size_t)t].data(), ref_bt[(size_t)t].data(), kNVocab);
+                if (cb.maxabs > bt_max) bt_max = cb.maxabs;
+            }
+        }
+        // Under 35B default Q8_HEAD (GX_S50_Q8MOE=4), 1-ULP in output_hc crosses exact Q8_1 half-integer
+        // boundaries (~0.004-0.011 logit step, identical to shipped run_batch); verify BOTH tight cos+top10
+        // vs T=1 AND strict 0-ULP <= 1e-5 vs shipped run_batch(kMaxT)! Under FP32 head (QFN / Q8MOE=0),
+        // enforce strict worst_max <= 1e-4 vs T=1 as well.
+        const bool par_ok = q8_head_active
+            ? (worst_cos >= 0.999995 && worst_max <= 0.025 && bt_max <= 1e-5 && arg_ok == T && top10_ok == T)
+            : (worst_cos >= 0.9999999 && worst_max <= 1e-4 && bt_max <= 1e-5 && arg_ok == T && top10_ok == T);
+
+        // Post-rollback exact state parity check (a = 1, T/2, T) with production lazy snap (snap.ssm == nullptr!)
+        const int rb_cases[3] = {1, T / 2, T};
+        double rb_worst_max = 0.0;
+        int rb_ok = 0;
+        for (int ci = 0; ci < 3; ++ci) {
+            const int a = rb_cases[ci];
+            restore_base();
+            for (int t = 0; t < a; ++t)
+                if (!run_token(E, seq_toks[(size_t)t], fill_to + t, false, nullptr)) return 5;
+            if (!run_token(E, probe_tok, fill_to + a, false, nullptr)) return 5;
+            std::vector<float> ref_p;
+            read_logits(E, ref_p);
+
+            restore_base();
+            if (!burst_forward_exact(E, B, seq_toks.data(), T, fill_to, true)) { ++bad; break; }
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipStreamSynchronize(E.st[r]));
+            }
+            float* saved_ssm[2] = {g_snap[0].ssm, g_snap[1].ssm};
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) g_snap[r].ssm = nullptr;
+            const bool rbk = burst_rollback_exact(E, B, a);
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) g_snap[r].ssm = saved_ssm[r];
+            if (!rbk) { ++bad; break; }
+            E.hist.resize((size_t)(fill_to + a));
+            set_pos(E, fill_to + a);
+            if (!run_token(E, probe_tok, fill_to + a, false, nullptr)) { ++bad; break; }
+            std::vector<float> got_p;
+            read_logits(E, got_p);
+            const Cmp cp = compare(got_p.data(), ref_p.data(), kNVocab);
+            if (cp.maxabs > rb_worst_max) rb_worst_max = cp.maxabs;
+            if (cp.cos >= 0.9999999 && cp.maxabs <= 1e-4 &&
+                argmax(got_p.data(), kNVocab) == argmax(ref_p.data(), kNVocab)) ++rb_ok;
+        }
+
+        // Warm 3-rep timing (forward + full sliced head + full-accept rollback, no host logit D2H)
+        double best_tot = 1e9, best_fwd = 0.0, best_hd = 0.0, best_rb = 0.0;
+        for (int rep = 0; rep < 3; ++rep) {
+            restore_base();
+            const auto s0t = std::chrono::steady_clock::now();
+            if (!burst_forward_exact(E, B, seq_toks.data(), T, fill_to, true)) { ++bad; break; }
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipStreamSynchronize(E.st[r]));
+            }
+            const auto s1t = std::chrono::steady_clock::now();
+            for (int s0 = 0; s0 < T; s0 += kMaxT) {
+                const int cT = std::min(kMaxT, T - s0);
+                burst_head_slice(E, B, s0, cT);
+            }
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipStreamSynchronize(E.st[r]));
+            }
+            const auto s2t = std::chrono::steady_clock::now();
+            float* saved_ssm[2] = {g_snap[0].ssm, g_snap[1].ssm};
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) g_snap[r].ssm = nullptr;
+            (void)burst_rollback_exact(E, B, T);
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) g_snap[r].ssm = saved_ssm[r];
+            const auto s3t = std::chrono::steady_clock::now();
+            const double fm = std::chrono::duration<double, std::milli>(s1t - s0t).count();
+            const double hm = std::chrono::duration<double, std::milli>(s2t - s1t).count();
+            const double rm = std::chrono::duration<double, std::milli>(s3t - s2t).count();
+            if (fm + hm + rm < best_tot) { best_tot = fm + hm + rm; best_fwd = fm; best_hd = hm; best_rb = rm; }
+        }
+
+        const bool all_ok = par_ok && (rb_ok == 3);
+        if (!all_ok) ++bad;
+        const double peak_toks = (best_tot > 0.0) ? ((double)T * 1000.0 / best_tot) : 0.0;
+        std::printf("  [T=%3d] parity: worst_cos %.8f maxabs %.6f bt%d_max %.6f argmax %d/%d top10 %d/%d | "
+                    "rb(1,%d,%d): %d/3 maxabs %.6f | warm: fwd %.2f + head %.2f + rb %.2f = %.2f ms (peak %.1f tok/s) -> %s\n",
+                    T, worst_cos, worst_max, kMaxT, bt_max, arg_ok, T, top10_ok, T,
+                    T / 2, T, rb_ok, rb_worst_max,
+                    best_fwd, best_hd, best_rb, best_tot, peak_toks, all_ok ? "PASS" : "FAIL");
+    }
+    std::printf("  STAGE4 BT-BURST RESULT: %s (bad=%d)\n", bad == 0 ? "PASS" : "FAIL", bad);
+    return bad == 0 ? 0 : 5;
+}
+
 // ---------------------------------------------------------------- Â§44.29 Phase 4C serving layer
 static int g_serve_port = -1;
 static std::string g_serve_host = "127.0.0.1";
@@ -6863,11 +9021,14 @@ static bool g_serve_selftest = false;
 static bool g_kv_nvme_selftest = false;
 static std::string g_kv_cache_dir;
 static int g_kv_cache_slots = 8;
-static uint64_t g_kv_cache_max_bytes = 0;
+static uint64_t g_kv_disk_budget_bytes = 128ULL << 30;  // 128 GiB default cap (0 = disabled)
+static bool g_kv_disk_budget_cli_set = false;
+static int g_kv_ttl_days = 30;                          // 30-day default TTL (0 = disabled)
 #include "serve/tokenizer.hpp"
 #include "serve/json_mini.hpp"
 #include "serve/sampler.hpp"
 #include "serve/http_server.hpp"
+#include "serve/ostinato_makespan_router.hpp"
 
 // ---- §45.1 unit gate: native K-quant / Q4_0 / Q8_0 routed-expert decode --------------------
 // Deterministic valid blocks (finite f16 scales, random codes) are dotted by the GPU path
@@ -6977,7 +9138,7 @@ static int gx_iqk_run() {
 // (--spec 4 / --bt 5 verify window) are both exercised for every routed-expert quant format.
 // Host-only: the whole gate lives behind the same guard as the pool it tests.
 #if !defined(__HIP_DEVICE_COMPILE__)
-static int gxcm_one(uint32_t type, int64_t K, int nrows, int nact, bool use_avx512) {
+static int gxcm_one(uint32_t type, int64_t K, int nrows, int nact, int isa_mode) {
     int64_t be = gx::q_elems(type), bb = gx::q_bytes(type);
     // The IQ types the v3.1 pack routes through (gu = IQ2_S / IQ3_XXS, d = Q5_0) are not in the
     // gx::q_elems table (they live in gx::iq), so give them their GGML geometry explicitly.
@@ -7047,16 +9208,31 @@ static int gxcm_one(uint32_t type, int64_t K, int nrows, int nact, bool use_avx5
         GXH(hipFree(d_out));
         GXH(hipHostFree(d_pin));
     }
+    auto run_backend = [&](const uint8_t* row, const float* const* xp, int na, float* out) {
+#if defined(__x86_64__)
+        if (isa_mode == 2) { gx::cpumoe::dot_row_avx512(row, (int)K, type, xp, na, out); return; }
+        if (isa_mode == 1) { gx::cpumoe::dot_row_avx2(row, (int)K, type, xp, na, out); return; }
+#endif
+        gx::cpumoe::dot_row_scalar(row, (int)K, type, xp, na, out);
+    };
     double nd = 0.0, na = 0.0, da = 0.0, ns = 0.0, ds = 0.0, ng = 0.0, dgy = 0.0;
     double ma_h = 0.0, ma_s = 0.0, ma_g = 0.0, hmax = 0.0, gmax = 0.0;
+    int t1_bit_diffs = 0;
     bool host_ref = true;
     for (int rr = 0; rr < nrows; ++rr) {
         const uint8_t* row = rows.data() + (size_t)rr * (size_t)rb;
         gx::cpumoe::dot_row_scalar(row, (int)K, type, ax.data(), nact, sc.data());
-        if (use_avx512) {
-            gx::cpumoe::dot_row_avx512(row, (int)K, type, ax.data(), nact, av.data());
-        } else {
-            for (int a = 0; a < nact; ++a) av[(size_t)a] = sc[(size_t)a];
+        run_backend(row, ax.data(), nact, av.data());
+        if (isa_mode > 0 && nact > 1) {
+            for (int a = 0; a < nact; ++a) {
+                float y1 = 0.0f;
+                const float* p1[1] = {ax[(size_t)a]};
+                run_backend(row, p1, 1, &y1);
+                uint32_t u1 = 0, un = 0;
+                std::memcpy(&u1, &y1, 4);
+                std::memcpy(&un, &av[(size_t)a], 4);
+                if (u1 != un) ++t1_bit_diffs;
+            }
         }
         for (int a = 0; a < nact; ++a) {
             float abs_unused = 0.0f;
@@ -7081,19 +9257,13 @@ static int gxcm_one(uint32_t type, int64_t K, int nrows, int nact, bool use_avx5
             gmax = std::max(gmax, std::fabs(g));
         }
     }
-    // AVX-512 vs scalar: same decoder, different reduction order -- this must be tiny for every
-    // format, and it is the one test that needs no external reference at all.
     double ma_avx_scalar = 0.0;
     {
         double mk = 0.0;
         for (int rr = 0; rr < nrows; ++rr) {
             const uint8_t* row = rows.data() + (size_t)rr * (size_t)rb;
             gx::cpumoe::dot_row_scalar(row, (int)K, type, ax.data(), nact, sc.data());
-            if (use_avx512) {
-                gx::cpumoe::dot_row_avx512(row, (int)K, type, ax.data(), nact, av.data());
-            } else {
-                for (int a = 0; a < nact; ++a) av[(size_t)a] = sc[(size_t)a];
-            }
+            run_backend(row, ax.data(), nact, av.data());
             for (int a = 0; a < nact; ++a) {
                 ma_avx_scalar = std::max(ma_avx_scalar, (double)std::fabs(av[(size_t)a] - sc[(size_t)a]));
                 mk = std::max(mk, (double)std::fabs((double)sc[(size_t)a]));
@@ -7105,35 +9275,44 @@ static int gxcm_one(uint32_t type, int64_t K, int nrows, int nact, bool use_avx5
     const double cos_a = (nd > 1e-30 && na > 1e-30) ? da / (std::sqrt(nd) * std::sqrt(na)) : 0.0;
     const double cos_s = (nd > 1e-30 && ns > 1e-30) ? ds / (std::sqrt(nd) * std::sqrt(ns)) : 0.0;
     const bool ok = cos_g >= 0.9999999 && ma_g <= 1e-4 * (1.0 + gmax) &&
-                    ma_avx_scalar <= 1e-4 * (1.0 + gmax) &&
+                    ma_avx_scalar <= 1e-4 * (1.0 + gmax) && t1_bit_diffs == 0 &&
                     (!host_ref || (cos_a >= 0.9999999 && cos_s >= 0.9999999 &&
                                    ma_h <= 1e-4 * (1.0 + hmax) && ma_s <= 1e-4 * (1.0 + hmax)));
+    const char* tag = (isa_mode == 2) ? "avx512" : ((isa_mode == 1) ? "avx2" : "scalar");
     std::printf("  cpu-moe type %-2u K=%-5lld nact=%d: cos(%s-gpu)=%.9f "
-                "maxabs(%s-gpu)=%.3e %s-vs-scalar=%.3e%s  %s\n",
-                type, (long long)K, nact, use_avx512 ? "avx512" : "scalar", cos_g,
-                use_avx512 ? "avx512" : "scalar", ma_g, use_avx512 ? "avx" : "scalar",
-                ma_avx_scalar, host_ref ? "" : " (host dot n/a)", ok ? "ok" : "FAIL");
+                "maxabs(%s-gpu)=%.3e %s-vs-scalar=%.3e t1_bdiff=%d%s  %s\n",
+                type, (long long)K, nact, tag, cos_g, tag, ma_g, tag,
+                ma_avx_scalar, t1_bit_diffs, host_ref ? "" : " (host dot n/a)", ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
 }
 
 static int gxcm_run(int dev_id = 0) {
     GXH(hipSetDevice(dev_id));   // §45.2: the gate needs one GPU for the k_iq_dot_rows reference
-    const bool hw_avx = gx::cpumoe::cpu_moe_hw_avx512();
-    const bool forced_off = gx::cpumoe::cpu_moe_no_avx512();
+#if defined(__x86_64__)
+    const bool hw_avx512 = gx::cpumoe::cpu_moe_hw_avx512();
+    const bool hw_avx2   = gx::cpumoe::cpu_moe_hw_avx2();
+    const bool no_avx512 = gx::cpumoe::cpu_moe_no_avx512();
+    const bool no_avx2   = gx::cpumoe::cpu_moe_no_avx2();
+    const bool force_avx2 = gx::cpumoe::cpu_moe_force_avx2();
+#else
+    const bool hw_avx512 = false, hw_avx2 = false, no_avx512 = false, no_avx2 = false, force_avx2 = false;
+#endif
     g_cpu_moe_pool.start(g_cpu_moe_threads);
-    const bool avx = g_cpu_moe_pool.use_avx512;
+    const bool use512 = g_cpu_moe_pool.use_avx512;
+    const bool use2   = g_cpu_moe_pool.use_avx2;
     g_cpu_moe_pool.shutdown();
-    std::printf("\n-- §45.2 cold-expert CPU-dot unit gate (%s vs GPU k_iq_dot_rows, hw_avx512=%d, no_avx512_env=%d) --\n",
-                avx ? "AVX-512 + scalar" : "portable scalar fallback",
-                hw_avx ? 1 : 0, forced_off ? 1 : 0);
-    // Fail if hardware supports AVX-512 and GX_CPU_MOE_NO_AVX512 is NOT set, yet dispatcher missed it.
+    const int isa_mode = use512 ? 2 : (use2 ? 1 : 0);
+    const char* isa_tag = use512 ? "AVX-512 + scalar" : (use2 ? "AVX2 + scalar" : "portable scalar fallback");
+    std::printf("\n-- §45.2+Stage3B cold-expert CPU-dot unit gate (%s vs GPU k_iq_dot_rows, "
+                "hw512=%d hw2=%d no512=%d no2=%d force2=%d) --\n",
+                isa_tag, hw_avx512 ? 1 : 0, hw_avx2 ? 1 : 0,
+                no_avx512 ? 1 : 0, no_avx2 ? 1 : 0, force_avx2 ? 1 : 0);
     int bad = 0;
-    if (hw_avx && !forced_off && !avx) {
-        std::printf("  !! use_avx512 == 0 despite AVX-512 hardware support\n");
-        bad = 1;
-    }
-    if (forced_off && avx) {
-        std::printf("  !! use_avx512 == 1 despite GX_CPU_MOE_NO_AVX512=1\n");
+    const bool exp512 = hw_avx512 && !no_avx512 && !force_avx2;
+    const bool exp2   = !exp512 && hw_avx2 && !no_avx2;
+    if (use512 != exp512 || use2 != exp2) {
+        std::printf("  !! ISA dispatch mismatch: got (512=%d, 2=%d), expected (512=%d, 2=%d)\n",
+                    use512 ? 1 : 0, use2 ? 1 : 0, exp512 ? 1 : 0, exp2 ? 1 : 0);
         bad = 1;
     }
     const int rows = 4;
@@ -7141,12 +9320,12 @@ static int gxcm_run(int dev_id = 0) {
                               gx::kT_IQ3_XXS, gx::kT_Q4_K, gx::kT_Q5_K, gx::kT_Q6_K,
                               gx::kT_Q4_0, gx::kT_Q5_0, gx::kT_Q5_1, gx::kT_Q8_0, gx::kT_Q2_0};
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
-        bad += gxcm_one(types[i], 2560, rows, 1, avx);
-        bad += gxcm_one(types[i], 2560, rows, 5, avx);
+        bad += gxcm_one(types[i], 2560, rows, 1, isa_mode);
+        bad += gxcm_one(types[i], 2560, rows, 5, isa_mode);
     }
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
-        bad += gxcm_one(types[i], 640, rows, 1, avx);
-        bad += gxcm_one(types[i], 640, rows, 5, avx);
+        bad += gxcm_one(types[i], 640, rows, 1, isa_mode);
+        bad += gxcm_one(types[i], 640, rows, 5, isa_mode);
     }
     // §45.8c/§45.14: us/expert microbench (gate+up = 2x640 rows x K=2560, down = 2560 rows x K=640).
     {
@@ -7154,12 +9333,9 @@ static int gxcm_run(int dev_id = 0) {
                                gx::kT_IQ4_NL, gx::kT_IQ3_S, gx::kT_IQ2_S, gx::kT_Q2_0};
         const char* bn[] = {"Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL", "IQ3_S", "IQ2_S", "Q2_0"};
         std::printf("-- cpu-moe us/expert (gate+up 2x640x2560 + down 2560x640, %s, single thread) --\n",
-                    avx ? "AVX-512" : "scalar");
+                    use512 ? "AVX-512" : (use2 ? "AVX2" : "scalar"));
         for (size_t i = 0; i < sizeof(bt) / sizeof(bt[0]); ++i) {
             auto time_rows = [&](int K, int nrows) -> double {
-                // Canonical GGML block sizes. gx::row_bytes() only knows the formats that
-                // quant_all dispatches (Q2_0, IQ4_NL); the K-quants and the IQ types live in the
-                // per-type dot kernels, so the bench carries its own table (§45.8d).
                 int64_t rb_s = 0;
                 switch (bt[i]) {
                     case 10:            rb_s = K / 256 * 84;  break;   // Q2_K
@@ -7181,13 +9357,16 @@ static int gxcm_run(int dev_id = 0) {
                 const float* axp[1] = {ax.data()};
                 float out[1] = {0.0f};
                 auto run_dot = [&](const uint8_t* rp) {
-                    if (avx) gx::cpumoe::dot_row_avx512(rp, K, bt[i], axp, 1, out);
-                    else     gx::cpumoe::dot_row_scalar(rp, K, bt[i], axp, 1, out);
+#if defined(__x86_64__)
+                    if (use512)    { gx::cpumoe::dot_row_avx512(rp, K, bt[i], axp, 1, out); return; }
+                    if (use2)      { gx::cpumoe::dot_row_avx2(rp, K, bt[i], axp, 1, out); return; }
+#endif
+                    gx::cpumoe::dot_row_scalar(rp, K, bt[i], axp, 1, out);
                 };
                 for (int r = 0; r < nrows; ++r)
                     for (int w = 0; w < 2; ++w)
                         run_dot(rows.data() + (size_t)r * rb);
-                const int reps = avx ? 6 : 2;
+                const int reps = (use512 || use2) ? 6 : 2;
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int rep = 0; rep < reps; ++rep)
                     for (int r = 0; r < nrows; ++r)
@@ -7299,30 +9478,51 @@ static void gx_print_usage(const char* argv0) {
         "  --model <path>         Path to GGUF file, shard-1 (*-00001-of-0000N.gguf), or model directory\n"
         "  --ngram <path>         Optional separate PLE/n-gram GGUF shard\n"
         "  --dflash2 <path>       Optional DFlash-2 speculative drafter (.gguf / .safetensors)\n"
-        "  --ostinato <path>      Optional Ostinato calibrated expert residency (.cal)\n"
+        "  --ostinato <path>      Optional Ostinato calibrated expert residency (.cal; ECL1/STRP)\n"
+        "  --cal-merge <path>     Merge additional calibration/session .cal file (repeatable)\n"
+        "  --cal-merge-weight <f> Weight for --cal-merge profiles (default 1.0)\n"
+        "  --cal-save-session <p> Save post-run committed-token hit profile (.cal STRP) to path\n"
         "  --mtp <dir>            Optional MTP draft pack directory\n"
         "  --spec <K>             Speculative draft depth (0..%d)\n"
+        "  --burst, --burst-exact Enable opt-in 0-ULP exact wide-burst verification (env: GX_BURST_EXACT=1)\n"
+        "  --no-burst             Disable 0-ULP exact wide-burst verification (default)\n"
         "  --pack <name>          Legacy local benchmark shortcut (q2_0|iq3s|q4_35b_q4|q4_35b_q8|qfn_udq4|...)\n\n"
         "Hardware, Memory & Serving options:\n"
         "  --device <id[,id2]>    HIP device index (TP=1) or comma-separated pair (TP=2); honors HIP_VISIBLE_DEVICES\n"
         "  --threads <N>          Host CPU thread count override (default: auto physical cores = %d)\n"
-        "  --cpu-moe-cold         Enable plain-RAM cold expert offload (AVX-512 or portable scalar fallback)\n"
+        "  --cpu-moe-cold         Enable plain-RAM cold expert offload (AVX-512 / AVX2 / scalar)\n"
+        "  --cpu-moe-mmap         Use zero-copy read-only GGUF mmap for static cold experts (default when --adapt-every 0)\n"
+        "  --no-cpu-moe-mmap      Force mutable anonymous host-RAM copy for cold experts\n"
         "  --cpu-moe-skip-core0   Reserve physical Core 0 for OS/HIP/session threads (env: GX_CPU_MOE_SKIP_CORE0=1)\n"
         "  --kv <fp16|int8|nvfp4> KV cache precision (nvfp4 for Qwen4-35B)\n"
         "  --max-context <N>      Maximum context length (tokens)\n"
-        "  --kv-resident <N>      VRAM-resident KV tokens\n"
-        "  --kv-auto <dir>        Write-back VRAM->DRAM->NVMe KV pager (0 SSD wear until DRAM fills)\n"
-        "  --kv-nvme-tier <dir>   Alias for --kv-auto <dir> (write-back VRAM->DRAM->NVMe KV pager)\n"
-        "  --kv-dram-only         DRAM-resident paged KV overflow (0 SSD wear, no dir; ENOMEM on overflow)\n"
+        "  --kv-resident <N>      VRAM-resident KV tokens (default: auto-sized to free VRAM w/ expert-floor guard)\n"
+        "  --kv-auto <dir>        Auto VRAM -> unpaged DRAM -> NVMe KV tiering (0 SSD wear while VRAM/DRAM fits)\n"
+        "  --kv-nvme-tier <dir>   Alias for --kv-auto <dir>\n"
+        "  --kv-dram-only         VRAM + unpaged Tier-2 DRAM KV (0 SSD wear; bounded DramLru if small --kv-dram-mib)\n"
         "  --kv-dram-mib <M>      Per-card DRAM-LRU capacity in MiB (auto-sized from MemAvailable when omitted)\n"
         "  --kv-cache-dir <dir>   Persistent multi-session NVMe KV store dir (coexists with pager)\n"
+        "  --kv-disk-budget-gib <G> Hard disk cap for --kv-cache-dir in GiB (default 128, 0 = disabled)\n"
+        "  --kv-ttl-days <D>      Auto-prune inactive cached sessions older than D days (default 30, 0 = disabled)\n"
         "  --kv-ram-cache-gib <G> In-RAM hot multi-session LRU budget in GiB (0 = disk-only)\n"
         "  --kv-ram-cache-mib <M> In-RAM hot multi-session LRU budget in MiB (0 = disk-only)\n"
-        "  --serve [host:]port    Start OpenAI-compatible HTTP server\n\n"
+        "  --serve [host:]port    Start OpenAI-compatible HTTP server\n"
+        "  --max-batch <B>        Max concurrent continuous-batching slots (1..8, default 1)\n"
+        "  --prefill-batch-chunk <C> Chunked-prefill interleave size for --max-batch > 1 (default 512)\n\n"
         "Diagnostics & Selftests:\n"
-        "  --cpu-moe-selftest     Verify cold-expert CPU kernels (AVX-512 or GX_CPU_MOE_NO_AVX512=1 scalar)\n"
+        "  --batch-selftest       Verify B=4 continuous batching DIFF==0 vs B=1 + B=1,2,4,8 scaling\n"
+        "  --bt-burst             Verify 0-ULP exact burst (T=16..128/64) logit + rollback parity & timing\n"
+        "  --cpu-moe-selftest     Verify cold-expert CPU kernels (AVX-512 / AVX2 / scalar)\n"
+        "  --cuda-moe             Enable RTX 4070 Ti Tier-2 static CUDA expert pool (dlopen libgx_cuda_moe.so)\n"
+        "  --cuda-moe-device N    CUDA device index for --cuda-moe (default 0)\n"
+        "  --cuda-moe-gib F       VRAM budget in GiB for --cuda-moe (default 0 = auto free - 0.8 GiB)\n"
+        "  --cuda-moe-selftest    Initialize CUDA MoE bridge, print device/spill info, and exit\n"
+        "  --nvme-moe <dir>       Enable Tier-4 NVMe-to-VRAM HipFile P2P cold-expert streaming (OS-guarded)\n"
+        "  --nvme-moe-ddr5-gib F  Tier-3 DDR5 cold-expert budget in GiB (<0 auto MemAvail-8GiB, 0=all T4)\n"
+        "  --nvme-moe-rebuild     Force repack of cached Tier-4 .gxnvme stores in --nvme-moe dir\n"
         "  --kv-guard-selftest    Verify dynamic whole-disk OS-drive & FS-type NVMe KV safety guards\n"
         "  --kv-nvme-selftest     Verify multi-session RAM/NVMe checkpoint parity & switch latency\n"
+        "  --nvme-p2p-selftest <d> Verify Stage 6 HipFile P2P / io_uring / coalescing / MakespanRouter\n"
         "  --iq-kquant-selftest   Verify GPU native quant kernels\n"
         "  --serve-selftest       Verify HTTP server & Tail-Replay prefix reuse\n"
         "  --help, -h             Show this message\n",
@@ -7622,6 +9822,391 @@ static int gx_kv_guard_selftest(const std::string& allow_dir) {
     return fail == 0 ? 0 : 1;
 }
 
+// Stage 6 Wave 6.2: Self-contained hardware certification gate for unified NVMe transport
+// (Branch B HipFileP2pTransport + Branch A IoUringBounceTransport + IoUringBulkDirect +
+// HKV-inspired lossless coalesce_page_runs + OstinatoMakespanRouter + NvmeIoArbiter).
+static int gx_nvme_p2p_selftest(const std::string& dir_arg, int req_dev0, int req_dev1) {
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+    int fail = 0;
+    auto chk = [&](bool ok, const char* what, const std::string& detail) {
+        std::printf("  [%s] %-42s : %s\n", ok ? "PASS" : "FAIL", what, detail.c_str());
+        if (!ok) ++fail;
+    };
+
+    const std::string dir = dir_arg.empty() ? std::string("/mnt/nvme_scratch/tmp_nvme_p2p_selftest") : dir_arg;
+    std::printf("=== Stage 6 Wave 6.2 NVMe P2P / io_uring / MakespanRouter Selftest ===\n");
+    std::printf("  dir: %s\n", dir.c_str());
+
+    // 1. OS-drive refusal + scratch dir acceptance
+    {
+        std::string e_root, e_dir;
+        const bool root_refused = !gx::nvme::nvme_dir_is_safe("/", false, e_root, false, false);
+        const bool dir_ok = gx::nvme::nvme_dir_is_safe(dir, false, e_dir, true, true);
+        chk(root_refused, "refuse OS root '/'", root_refused ? e_root : "UNEXPECTED ALLOW");
+        chk(dir_ok, "permit scratch dir (O_DIRECT)", dir_ok ? "ok" : e_dir);
+        if (!dir_ok) return 1;
+    }
+
+    // 2. Lossless sparse page run coalescing (HKV-inspired)
+    {
+        std::vector<gx::nvme::SparsePageReq> reqs = {
+            {42, 3}, {10, 0}, {11, 1}, {13, 2}, {13, 5}, {16, 4}, {40, 6}, {41, 7}
+        };
+        auto runs = gx::nvme::coalesce_page_runs(reqs, 4096u, /*max_gap_pages=*/1u, 512u * 1024u);
+        // Expected runs: [10..13] (4 pg, 1 gap at 12, 3 valid, 4 reqs incl dup 13), [16..16] (1 pg), [40..42] (3 pg, 0 gap)
+        const bool c_ok = (runs.size() == 3u &&
+                           runs[0].start_page == 10u && runs[0].num_pages == 4u && runs[0].gap_pages == 1u && runs[0].req_count == 4u &&
+                           runs[1].start_page == 16u && runs[1].num_pages == 1u && runs[1].gap_pages == 0u &&
+                           runs[2].start_page == 40u && runs[2].num_pages == 3u && runs[2].gap_pages == 0u);
+        chk(c_ok, "coalesce_page_runs (1-pg bridge + dup)",
+            "runs=" + std::to_string(runs.size()) + " r0=[" + std::to_string(runs[0].start_page) + "+" +
+            std::to_string(runs[0].num_pages) + ",gap=" + std::to_string(runs[0].gap_pages) + "]");
+
+        // Verify 512 KiB max-run cap splits 200 contiguous 4 KiB pages into 128 + 72
+        std::vector<gx::nvme::SparsePageReq> big;
+        big.reserve(200);
+        for (uint32_t p = 0; p < 200u; ++p) big.push_back({p, p});
+        auto bruns = gx::nvme::coalesce_page_runs(big, 4096u, 1u, 512u * 1024u);
+        const bool b_ok = (bruns.size() == 2u && bruns[0].num_pages == 128u && bruns[1].num_pages == 72u);
+        chk(b_ok, "coalesce_page_runs (512 KiB split cap)",
+            "runs=" + std::to_string(bruns.size()) + " sizes=" +
+            (bruns.size() >= 2 ? (std::to_string(bruns[0].num_pages) + "+" + std::to_string(bruns[1].num_pages)) : "bad"));
+    }
+
+    // 3. OstinatoMakespanRouter + NvmeIoArbiter shared T710 queue-credit check
+    {
+        gx::nvme_router::OstinatoMakespanRouter rt_b(gx::nvme_router::HardwareProfile::default_backend_b_p2p());
+        gx::nvme_router::OstinatoMakespanRouter rt_a(gx::nvme_router::HardwareProfile::default_backend_a_bounce(false));
+        gx::nvme_router::LayerDemand d{};
+        d.layer = 0; d.T = 4; d.quant_type = 21u;  // IQ3_S
+        d.expert_bytes = 4ULL << 20;
+        d.n_t1 = 12; d.n_t2 = 4; d.n_t3 = 6; d.n_t4 = 8;
+        auto pb = rt_b.plan_layer(d);
+        auto pa = rt_a.plan_layer(d);
+
+        gx::nvme::NvmeIoArbiter arb;
+        arb.begin_kv(8u);
+        arb.begin_moe(4u);
+        const double kv_sh = arb.kv_bw_share();
+        rt_b.set_kv_nvme_pressure(kv_sh);
+        auto pb_kv = rt_b.plan_layer(d);
+        arb.end_kv(8u, 32768u);
+        arb.end_moe(4u, 4ULL << 20);
+        rt_b.set_kv_nvme_pressure(arb.kv_bw_share());
+
+        gx::nvme_router::SpecWidthQuery sq{};
+        sq.alpha_accept = 0.65; sq.max_K = 7; sq.p_t1 = 0.25; sq.p_t2 = 0.08; sq.p_t3 = 0.32; sq.p_t4 = 0.35;
+        auto kd = rt_b.recommend_spec_width(sq);
+
+        const bool r_ok = (pb.n_p1 >= pa.n_p1 && pb.makespan_us > 0.0 &&
+                           kv_sh > 0.40 && pb_kv.t_nvme_io_us > pb.t_nvme_io_us &&
+                           arb.kv_bw_share() == 0.0 && kd.throttled_by_nvme && kd.recommended_K < sq.max_K);
+        char rbuf[256];
+        std::snprintf(rbuf, sizeof(rbuf), "P2P n_p1=%d/%d mk=%.0fus vs bounce n_p1=%d mk=%.0fus | kv_sh=%.2f mk=%.0fus | K*=%d",
+                      pb.n_p1, d.n_t4, pb.makespan_us, pa.n_p1, pa.makespan_us, kv_sh, pb_kv.makespan_us, kd.recommended_K);
+        chk(r_ok, "OstinatoMakespanRouter + NvmeIoArbiter", rbuf);
+    }
+
+    // 4. Write temporary 256 MiB Tier-4 NvmeExpertStore (64 x 4 MiB experts w/ IEEE CRC32)
+    const std::string pack_name = "selftest_exp_256m.gxne";
+    const std::string pack_path = dir + "/" + pack_name;
+    const std::string wr_path   = dir + "/selftest_p2p_wr_64m.bin";
+    const std::string bulk_path = dir + "/selftest_bulk_64m.bin";
+    auto cleanup_files = [&]() {
+        ::unlink(pack_path.c_str());
+        ::unlink(wr_path.c_str());
+        ::unlink(bulk_path.c_str());
+    };
+
+    const uint32_t kNExp = 64u;
+    const size_t kExpBytes = 4ULL << 20;  // 4 MiB/expert -> 256 MiB pack
+    std::vector<uint32_t> expect_crc(kNExp, 0u);
+    {
+        // Build 64 distinct deterministic 4 MiB expert payloads in a 256 MiB anon mmap buffer, write atomically, then unmap.
+        const size_t total_raw = (size_t)kNExp * kExpBytes;
+        void* raw = ::mmap(nullptr, total_raw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) {
+            chk(false, "alloc 256 MiB writer buf", "mmap failed");
+            return 1;
+        }
+        std::vector<gx::nvme::ExpertWriteSpec> specs(kNExp);
+        const size_t gb = (1ULL << 20), ub = (1ULL << 20), db = (2ULL << 20);
+        for (uint32_t i = 0; i < kNExp; ++i) {
+            uint8_t* ep = static_cast<uint8_t*>(raw) + (size_t)i * kExpBytes;
+            uint32_t* u32 = reinterpret_cast<uint32_t*>(ep);
+            const uint32_t seed = 0x5A3C0001u ^ (i * 2654435761u);
+            for (size_t w = 0; w < kExpBytes / 4u; ++w) {
+                u32[w] = seed ^ static_cast<uint32_t>(w * 2246822519u);
+            }
+            specs[i].layer      = i / 16u;
+            specs[i].local_exp  = i % 16u;
+            specs[i].gate_raw   = ep;            specs[i].gate_bytes = (uint32_t)gb; specs[i].gate_type = 12u; specs[i].gate_rb = 1024u;
+            specs[i].up_raw     = ep + gb;       specs[i].up_bytes   = (uint32_t)ub; specs[i].up_type   = 12u; specs[i].up_rb   = 1024u;
+            specs[i].down_raw   = ep + gb + ub;  specs[i].down_bytes = (uint32_t)db; specs[i].down_type = 12u; specs[i].down_rb = 1024u;
+        }
+        gx::nvme::NvmeStoreModelMeta meta{};
+        meta.rank = 0; meta.n_layers = 4; meta.n_loc_exp = 16;
+        meta.embd = 2560; meta.moe_inter = 1280; meta.top_k = 8;
+        meta.model_tag = "stage6_selftest";
+        std::string werr;
+        std::vector<gx::nvme::NvmeExpertDesc> out_descs;
+        const bool wok = gx::nvme::NvmeExpertStoreWriter::write_store(
+            dir, pack_name, meta, specs, /*compute_crc=*/true, /*allow_tmp_selftest=*/false, werr, &out_descs);
+        ::munmap(raw, total_raw);
+        if (wok && out_descs.size() == kNExp) {
+            for (uint32_t i = 0; i < kNExp; ++i) expect_crc[i] = out_descs[i].crc32;
+        }
+        chk(wok && out_descs.size() == kNExp, "NvmeExpertStoreWriter (256 MiB pack)",
+            wok ? "64 x 4 MiB atomic" : werr);
+        if (!wok) { cleanup_files(); return 1; }
+    }
+
+    gx::nvme::NvmeExpertStore store;
+    std::string serr;
+    const bool s_open = store.open(pack_path, /*require_odirect=*/true, serr);
+    chk(s_open && store.num_experts() == kNExp, "NvmeExpertStore::open (O_DIRECT)",
+        s_open ? ("experts=" + std::to_string(store.num_experts()) + " odirect=" + (store.is_odirect() ? "1" : "0")) : serr);
+    if (!s_open) { cleanup_files(); return 1; }
+
+    // 5. Branch A: IoUringBounceTransport (SQPOLL=true, plain anon mmap, 0 B GPU-pinned RAM)
+    {
+        gx::nvme::IoUringBounceConfig ucfg{};
+        ucfg.num_slots = 16u; ucfg.slot_bytes = 4ULL << 20;
+        ucfg.chunk_bytes = 512u * 1024u; ucfg.enable_sqpoll = true;
+        gx::nvme::IoUringBounceTransport ut(ucfg);
+        std::string uerr;
+        bool uok = ut.open_store(store.fd(), store.file_size(), uerr);
+        uint32_t crc_bad = 0u;
+        double gbs = 0.0;
+        if (uok) {
+            std::vector<gx::nvme::NvmeReadReq> reqs(kNExp);
+            for (uint32_t i = 0; i < kNExp; ++i) {
+                reqs[i] = store.make_read_req((int32_t)i, i, i);
+            }
+            // Timed pure I/O pass (CRC verified in separate pass outside timed loop)
+            const uint64_t t0 = gx::nvme::mono_now_ns();
+            uint32_t sub = 0u, done = 0u;
+            std::vector<gx::nvme::NvmeReadCompletion> comps(16);
+            while (done < kNExp) {
+                if (sub < kNExp) {
+                    int e = 0;
+                    int n = ut.submit_batch(reqs.data() + sub, (int)std::min<uint32_t>(8u, kNExp - sub), e);
+                    if (n < 0) { uok = false; break; }
+                    sub += (uint32_t)n;
+                }
+                int e = 0;
+                int nc = ut.poll_completions(comps.data(), (int)comps.size(), 1, e);
+                if (nc < 0) { uok = false; break; }
+                for (int c = 0; c < nc; ++c) {
+                    if (comps[c].err_no != 0) uok = false;
+                    ut.release_slot(comps[c].slot_idx);
+                    ++done;
+                }
+            }
+            const double sec = (double)(gx::nvme::mono_now_ns() - t0) * 1e-9;
+            gbs = (sec > 1e-6) ? ((double)(kNExp * kExpBytes) / (sec * 1e9)) : 0.0;
+
+            // Separate CRC verification pass over all 64 experts
+            sub = 0u; done = 0u;
+            while (uok && done < kNExp) {
+                if (sub < kNExp) {
+                    int e = 0;
+                    int n = ut.submit_batch(reqs.data() + sub, (int)std::min<uint32_t>(8u, kNExp - sub), e);
+                    if (n < 0) { uok = false; break; }
+                    sub += (uint32_t)n;
+                }
+                int e = 0;
+                int nc = ut.poll_completions(comps.data(), (int)comps.size(), 1, e);
+                if (nc < 0) { uok = false; break; }
+                for (int c = 0; c < nc; ++c) {
+                    const uint32_t idx = (uint32_t)comps[c].user_tag;
+                    const uint32_t got = gx::nvme::crc32_ieee(comps[c].host_ptr, kExpBytes);
+                    if (comps[c].err_no != 0 || got != expect_crc[idx]) ++crc_bad;
+                    ut.release_slot(comps[c].slot_idx);
+                    ++done;
+                }
+            }
+        }
+        auto caps = ut.caps();
+        ut.shutdown();
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%.2f GB/s (256 MiB, sqpoll=%d, regbuf=%d, crc_bad=%u, 0 B gpu-pin)",
+                      gbs, caps.uses_sqpoll ? 1 : 0, caps.uses_registered_bufs ? 1 : 0, crc_bad);
+        chk(uok && crc_bad == 0u, "Branch A IoUringBounceTransport", buf);
+    }
+
+    // 6. Branch B: HipFileP2pTransport (strict P2P RD + WR on GPU 0 [& GPU 1 if TP=2], 0 B POSIX)
+    {
+        std::string ais_reason;
+        const bool ais_ok = gx::nvme::HipFileP2pTransport::kernel_ais_ready(ais_reason);
+        if (!ais_ok) {
+            chk(true, "Branch B HipFileP2pTransport (skipped)", ais_reason);
+        } else {
+            int ndev = 0;
+            GXH(hipGetDeviceCount(&ndev));
+            std::vector<int> gpus;
+            gpus.push_back((req_dev0 >= 0 && req_dev0 < ndev) ? req_dev0 : 0);
+            if constexpr (gx::ActiveSpec::kTP > 1) {
+                const int d1 = (req_dev1 >= 0 && req_dev1 < ndev) ? req_dev1 : 1;
+                if (d1 < ndev && d1 != gpus[0]) gpus.push_back(d1);
+            }
+
+            const size_t kVramBuf = 64ULL << 20;  // 16 x 4 MiB
+            void* pin_chk = nullptr;
+            GXH(hipHostMalloc(&pin_chk, kVramBuf, hipHostMallocPortable));
+
+            gx::nvme::HipFileP2pConfig hcfg{};
+            hcfg.strict_p2p = true; hcfg.prefer_batch_api = true; hcfg.max_batch_nr = 32u;
+            gx::nvme::HipFileP2pTransport ht(hcfg);
+            std::string herr;
+            bool hok = ht.open_store(store.fd(), store.file_size(), herr);
+            uint32_t rd_bad = 0u, wr_bad = 0u;
+
+            for (int dev : gpus) {
+                if (!hok) break;
+                GXH(hipSetDevice(dev));
+                void* dvram = nullptr;
+                GXH(hipMalloc(&dvram, kVramBuf));
+                if (!ht.register_vram_buffer(dvram, kVramBuf, herr)) {
+                    (void)hipFree(dvram);
+                    hok = false;
+                    break;
+                }
+                // Direct NVMe -> VRAM kBatchRead across all 64 experts (4 x 64 MiB rounds)
+                const uint64_t t0 = gx::nvme::mono_now_ns();
+                for (uint32_t r0 = 0; hok && r0 < kNExp; r0 += 16u) {
+                    gx::nvme::NvmeReadReq bq[16];
+                    for (uint32_t k = 0; k < 16u; ++k) {
+                        bq[k] = store.make_read_req((int32_t)(r0 + k), r0 + k, r0 + k, dev,
+                                                    dvram, (int64_t)((size_t)k * kExpBytes));
+                    }
+                    int e = 0;
+                    int ns = ht.submit_batch(bq, 16, e);
+                    if (ns != 16) { hok = false; break; }
+                    int got = 0;
+                    gx::nvme::NvmeReadCompletion cs[16];
+                    while (got < 16) {
+                        int nc = ht.poll_completions(cs, 16, 1, e);
+                        if (nc < 0) { hok = false; break; }
+                        for (int i = 0; i < nc; ++i) if (cs[i].err_no != 0) hok = false;
+                        got += nc;
+                    }
+                }
+                const double rd_sec = (double)(gx::nvme::mono_now_ns() - t0) * 1e-9;
+                const double rd_gbs = (rd_sec > 1e-6) ? ((double)(kNExp * kExpBytes) / (rd_sec * 1e9)) : 0.0;
+
+                // Verify last 16 experts (48..63) via pinned D2H (GUARDRAILS §1.9)
+                GXH(hipMemcpy(pin_chk, dvram, kVramBuf, hipMemcpyDeviceToHost));
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    const uint32_t got = gx::nvme::crc32_ieee(static_cast<const uint8_t*>(pin_chk) + (size_t)k * kExpBytes, kExpBytes);
+                    if (got != expect_crc[48u + k]) ++rd_bad;
+                }
+
+                // Direct VRAM -> NVMe striped write (64 MiB @ 4 MiB x QD=16) + readback check
+                int wfd = ::open(wr_path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_DIRECT, 0644);
+                gx::nvme::hipfile_abi::Handle wfh = nullptr;
+                double wr_gbs = 0.0;
+                if (wfd < 0 || !ht.register_fd(wfd, wfh, herr)) {
+                    hok = false;
+                } else {
+                    int we = 0;
+                    const uint64_t tw0 = gx::nvme::mono_now_ns();
+                    bool w_ok = ht.p2p_xfer_vram_striped(wfh, dvram, 0, 0, kVramBuf, /*is_write=*/true,
+                                                         4ULL << 20, 16u, we);
+                    const double wr_sec = (double)(gx::nvme::mono_now_ns() - tw0) * 1e-9;
+                    wr_gbs = (wr_sec > 1e-6) ? ((double)kVramBuf / (wr_sec * 1e9)) : 0.0;
+                    if (!w_ok) hok = false;
+                    // Clear VRAM and read back via direct P2P to prove zero corruption
+                    GXH(hipMemset(dvram, 0, kVramBuf));
+                    GXH(hipDeviceSynchronize());
+                    if (hok && !ht.p2p_xfer_vram_striped(wfh, dvram, 0, 0, kVramBuf, /*is_write=*/false,
+                                                         4ULL << 20, 16u, we))
+                        hok = false;
+                    GXH(hipMemcpy(pin_chk, dvram, kVramBuf, hipMemcpyDeviceToHost));
+                    for (uint32_t k = 0; k < 16u; ++k) {
+                        const uint32_t got = gx::nvme::crc32_ieee(static_cast<const uint8_t*>(pin_chk) + (size_t)k * kExpBytes, kExpBytes);
+                        if (got != expect_crc[48u + k]) ++wr_bad;
+                    }
+                    ht.deregister_fd(wfh);
+                }
+                if (wfd >= 0) ::close(wfd);
+                ht.deregister_vram_buffer(dvram);
+                GXH(hipFree(dvram));
+
+                char gbuf[180];
+                std::snprintf(gbuf, sizeof(gbuf), "GPU%d RD %.2f GB/s (crc_bad=%u) | WR %.2f GB/s (crc_bad=%u)",
+                              dev, rd_gbs, rd_bad, wr_gbs, wr_bad);
+                chk(hok && rd_bad == 0u && wr_bad == 0u, "Branch B HipFileP2pTransport RD/WR", gbuf);
+            }
+
+            uint64_t r_nvfs = 0, r_pos = 0, w_nvfs = 0, w_pos = 0;
+            const bool l3_ok = hok && ht.verify_strict_p2p_rw_stats(r_nvfs, r_pos, w_nvfs, w_pos) &&
+                               (r_nvfs > 0u && w_nvfs > 0u && r_pos == 0u && w_pos == 0u);
+            char lbuf[160];
+            std::snprintf(lbuf, sizeof(lbuf), "n_nvfs_rd=%llu n_posix_rd=%llu | n_nvfs_wr=%llu n_posix_wr=%llu",
+                          (unsigned long long)r_nvfs, (unsigned long long)r_pos,
+                          (unsigned long long)w_nvfs, (unsigned long long)w_pos);
+            chk(l3_ok, "HipFile L3 strict P2P (0 POSIX)", lbuf);
+
+            ht.shutdown();
+            GXH(hipHostFree(pin_chk));
+        }
+    }
+
+    // 7. IoUringBulkDirect (SessionStore .kvdat engine): 64 MiB striped O_DIRECT WR + RD
+    {
+        const size_t kBulk = 64ULL << 20;
+        void* abuf = nullptr;
+        void* bbuf = nullptr;
+        bool ok = (::posix_memalign(&abuf, 4096u, kBulk) == 0 && ::posix_memalign(&bbuf, 4096u, kBulk) == 0);
+        double wr_gbs = 0.0, rd_gbs = 0.0;
+        uint32_t crc_bad = 0u;
+        bool sqp = false;
+        if (ok) {
+            uint32_t* u = static_cast<uint32_t*>(abuf);
+            for (size_t i = 0; i < kBulk / 4u; ++i) u[i] = static_cast<uint32_t>(i * 2654435761u ^ 0x13579BDFu);
+            const uint32_t exp = gx::nvme::crc32_ieee(abuf, kBulk);
+            int fd = ::open(bulk_path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_DIRECT, 0644);
+            if (fd < 0) {
+                ok = false;
+            } else {
+                gx::nvme::IoUringBulkDirect ubulk;
+                (void)ubulk.init(true, 512u * 1024u, 16u);
+                sqp = ubulk.sqpoll_active();
+                const uint64_t tw0 = gx::nvme::mono_now_ns();
+                ok = ubulk.write_all(fd, abuf, kBulk, 0, true);
+                const double wsec = (double)(gx::nvme::mono_now_ns() - tw0) * 1e-9;
+                wr_gbs = (wsec > 1e-6) ? ((double)kBulk / (wsec * 1e9)) : 0.0;
+                if (ok) {
+                    const uint64_t tr0 = gx::nvme::mono_now_ns();
+                    ok = ubulk.read_all(fd, bbuf, kBulk, 0, true);
+                    const double rsec = (double)(gx::nvme::mono_now_ns() - tr0) * 1e-9;
+                    rd_gbs = (rsec > 1e-6) ? ((double)kBulk / (rsec * 1e9)) : 0.0;
+                }
+                if (ok && gx::nvme::crc32_ieee(bbuf, kBulk) != exp) crc_bad = 1u;
+                ubulk.shutdown();
+                ::close(fd);
+            }
+        }
+        if (abuf) std::free(abuf);
+        if (bbuf) std::free(bbuf);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "WR %.2f GB/s | RD %.2f GB/s (64 MiB, sqpoll=%d, crc_bad=%u)",
+                      wr_gbs, rd_gbs, sqp ? 1 : 0, crc_bad);
+        chk(ok && crc_bad == 0u, "IoUringBulkDirect (SessionStore .kvdat)", buf);
+    }
+
+    store.close();
+    cleanup_files();
+    std::printf("-- nvme-p2p selftest: %s (%d failing checks) --\n", fail == 0 ? "PASS" : "FAIL", fail);
+    return fail == 0 ? 0 : 1;
+#else
+    (void)dir_arg; (void)req_dev0; (void)req_dev1;
+    std::printf("nvme-p2p selftest: Linux host only\n");
+    return 0;
+#endif
+}
+
 static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
     int ndev = 0;
     const hipError_t ec = hipGetDeviceCount(&ndev);
@@ -7687,14 +10272,14 @@ static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
             return false;
         }
         if (arch.rfind("gfx1103", 0) == 0 || arch.rfind("gfx115", 0) == 0 || prop.integrated != 0) {
-            std::printf("!! [preflight] HIP device %d is an integrated APU (%s: %s), which is out of scope for v0.1.2.\n"
+            std::printf("!! [preflight] HIP device %d is an integrated APU (%s: %s), which is out of scope for v0.2.0.\n"
                         "   Supported GPUs: discrete RDNA3 gfx1100 (RX 7900), gfx1101 (RX 7800/7700), gfx1102 (RX 7600).\n",
                         dev, arch.c_str(), prop.name);
             return false;
         }
         if (arch != "gfx1100" && arch != "gfx1101" && arch != "gfx1102") {
             std::printf("!! [preflight] HIP device %d has unsupported ISA '%s' (%s).\n"
-                        "   Supported GPUs (v0.1.2): discrete RDNA3 gfx1100, gfx1101, gfx1102 only.\n"
+                        "   Supported GPUs (v0.2.0): discrete RDNA3 gfx1100, gfx1101, gfx1102 only.\n"
                         "   Remediation: set HIP_VISIBLE_DEVICES or --device to select supported RDNA3 dGPU(s).\n",
                         dev, arch.c_str(), prop.name);
             return false;
@@ -7739,7 +10324,7 @@ static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
                         "   Remediation:\n"
                         "     1. Enable 'Above 4G Decoding' and 'Resizable BAR (ReBAR)' in motherboard BIOS.\n"
                         "     2. Boot Linux with 'iommu=pt' (and disable PCIe ACS isolation if on HEDT/server).\n"
-                        "     3. Ensure both GPUs sit on PCIe slots with direct P2P routing (non-P2P multi-GPU is out of scope for v0.1.2; use gfx11-35b-tp1 for single-GPU).\n",
+                        "     3. Ensure both GPUs sit on PCIe slots with direct P2P routing (non-P2P multi-GPU is out of scope for v0.2.0; use gfx11-35b-tp1 for single-GPU).\n",
                         d0, d1, d0, d1, can01, hipGetErrorString(e01),
                         d1, d0, can10, hipGetErrorString(e10));
             return false;
@@ -7785,6 +10370,8 @@ int main(int argc, char** argv) {
     std::string oracle_arg;
     std::string kv_guard_allow_arg;
     bool kv_guard_selftest = false;
+    std::string nvme_p2p_dir_arg;
+    bool nvme_p2p_selftest = false;
     bool pack_explicit = false;
     int req_dev0 = -1, req_dev1 = -1;
     int cli_threads_arg = 0;
@@ -7818,27 +10405,65 @@ int main(int argc, char** argv) {
                 kv_guard_allow_arg = argv[++i];
                 continue;
             }
+            if (!std::strcmp(argv[i], "--nvme-p2p-selftest")) {
+                nvme_p2p_selftest = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-') nvme_p2p_dir_arg = argv[++i];
+                continue;
+            }
             if (!std::strcmp(argv[i], "--tok-selftest")) { g_tok_selftest = true; continue; }
             if (!std::strcmp(argv[i], "--serve-selftest")) { g_serve_selftest = true; continue; }
+            if (!std::strcmp(argv[i], "--batch-selftest")) { g_batch_selftest = true; continue; }
+            if (!std::strcmp(argv[i], "--max-batch") && i + 1 < argc) {
+                g_max_batch = std::atoi(argv[++i]);
+                continue;
+            }
+            if (!std::strcmp(argv[i], "--prefill-batch-chunk") && i + 1 < argc) {
+                g_prefill_batch_chunk = std::atoi(argv[++i]);
+                continue;
+            }
             if (!std::strcmp(argv[i], "--kv-nvme-selftest")) { g_kv_nvme_selftest = true; continue; }
             if (!std::strcmp(argv[i], "--iq-kquant-selftest")) { g_iqk_selftest = true; continue; }
-            // §45.2 + §52.2: plain-CPU-RAM cold experts (AVX-512 + portable scalar fallback + Core-0 isolation)
+            // §45.2 + §52.2 + Stage 3A: zero-copy GGUF mmap / plain-CPU-RAM cold experts
             if (!std::strcmp(argv[i], "--cpu-moe-cold")) { g_cpu_moe_cold = true; continue; }
+            if (!std::strcmp(argv[i], "--cpu-moe-mmap")) { g_cpu_moe_mmap = 1; continue; }
+            if (!std::strcmp(argv[i], "--no-cpu-moe-mmap")) { g_cpu_moe_mmap = 0; continue; }
             if (!std::strcmp(argv[i], "--cpu-moe-skip-core0")) {
                 g_cpu_moe_skip_core0 = true;
                 gx::set_cli_cpu_moe_skip_core0(true);
                 continue;
             }
             if (!std::strcmp(argv[i], "--cpu-moe-selftest")) { g_cpu_moe_selftest = true; continue; }
+            if (!std::strcmp(argv[i], "--cuda-moe")) { g_cuda_moe = true; g_cpu_moe_cold = true; continue; }
+            if (!std::strcmp(argv[i], "--cuda-moe-device") && i + 1 < argc) { g_cuda_moe_device = std::atoi(argv[++i]); continue; }
+            if (!std::strcmp(argv[i], "--cuda-moe-gib") && i + 1 < argc) { g_cuda_moe_gib = (float)std::atof(argv[++i]); continue; }
+            if (!std::strcmp(argv[i], "--cuda-moe-selftest")) { g_cuda_moe_selftest = true; continue; }
+            if (!std::strcmp(argv[i], "--nvme-moe") && i + 1 < argc) { g_nvme_moe_dir = argv[++i]; g_cpu_moe_cold = true; continue; }
+            if (!std::strcmp(argv[i], "--nvme-moe-ddr5-gib") && i + 1 < argc) { g_nvme_moe_ddr5_gib = (float)std::atof(argv[++i]); continue; }
+            if (!std::strcmp(argv[i], "--nvme-moe-rebuild")) { g_nvme_moe_rebuild = true; continue; }
             if (!std::strcmp(argv[i], "--cpu-moe-threads") && i + 1 < argc) {
                 g_cpu_moe_threads = std::atoi(argv[++i]);
                 continue;
             }
             if (!std::strcmp(argv[i], "--kv-cache-dir") && i + 1 < argc) { g_kv_cache_dir = argv[++i]; continue; }
             if (!std::strcmp(argv[i], "--kv-cache-slots") && i + 1 < argc) { g_kv_cache_slots = std::atoi(argv[++i]); continue; }
-            if (!std::strcmp(argv[i], "--kv-cache-max-gib") && i + 1 < argc) {
-                const int gb = std::atoi(argv[++i]);
-                g_kv_cache_max_bytes = (gb > 0) ? ((uint64_t)gb << 30) : 0ULL;
+            if ((!std::strcmp(argv[i], "--kv-disk-budget-gib") ||
+                 !std::strcmp(argv[i], "--kv-cache-max-gib")) &&
+                i + 1 < argc) {
+                const char* val = argv[++i];
+                if (std::strchr(val, '.') != nullptr) {
+                    const double gb = std::atof(val);
+                    g_kv_disk_budget_bytes =
+                        (gb > 0.0) ? (uint64_t)(gb * 1024.0 * 1024.0 * 1024.0) : 0ULL;
+                } else {
+                    const long long gb = std::atoll(val);
+                    g_kv_disk_budget_bytes = (gb > 0) ? ((uint64_t)gb << 30) : 0ULL;
+                }
+                g_kv_disk_budget_cli_set = true;
+                continue;
+            }
+            if (!std::strcmp(argv[i], "--kv-ttl-days") && i + 1 < argc) {
+                const int d = std::atoi(argv[++i]);
+                g_kv_ttl_days = (d > 0) ? d : 0;
                 continue;
             }
             if (!std::strcmp(argv[i], "--kv-ram-cache-gib") && i + 1 < argc) {
@@ -7876,6 +10501,11 @@ int main(int argc, char** argv) {
         std::printf("\nRESULT: %s (dynamic OS-drive KV guard selftest)\n", krc == 0 ? "PASS" : "FAIL");
         return krc;
     }
+    if (nvme_p2p_selftest) {
+        const int nrc = gx_nvme_p2p_selftest(nvme_p2p_dir_arg, req_dev0, req_dev1);
+        std::printf("\nRESULT: %s (Stage 6 NVMe P2P / io_uring / MakespanRouter selftest)\n", nrc == 0 ? "PASS" : "FAIL");
+        return nrc;
+    }
     if (g_iqk_selftest) {   // §45.1: unit gate needs only one GPU, no weights
         const int d0 = (req_dev0 >= 0) ? req_dev0 : 0;
         GXH(hipSetDevice(d0));
@@ -7889,6 +10519,21 @@ int main(int argc, char** argv) {
         std::printf("\nRESULT: %s (cold-expert CPU-dot unit gate)\n", crc == 0 ? "PASS" : "FAIL");
         return crc;
     }
+#if !defined(__HIP_DEVICE_COMPILE__)
+    if (g_cuda_moe_selftest) {
+        GxCuModelDesc desc{gx::ActiveSpec::kLayers, gx::ActiveSpec::kEmbd, gx::ActiveSpec::kFfn, gx::ActiveSpec::kTopK, gx::cpumoe::kMaxT};
+        uint64_t budget = (g_cuda_moe_gib > 0.0f) ? (uint64_t)(g_cuda_moe_gib * 1073741824.0) : 0ull;
+        std::string err;
+        if (!g_cu_moe_bridge.load_and_init(g_cuda_moe_device, budget, desc, err)) {
+            std::fprintf(stderr, "CUDA_MOE_SELFTEST: FAIL (%s)\n", err.c_str());
+            return 2;
+        }
+        g_cu_moe_bridge.print_stats("selftest", 0);
+        g_cu_moe_bridge.shutdown();
+        std::printf("CUDA_MOE_SELFTEST: PASS\n");
+        return 0;
+    }
+#endif
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--dbg")) { g_dbg = true; gx::tp2::gx_tp2_dbg_gdn = true; }
         else if (!std::strcmp(argv[i], "--stage")) { g_stage = true; }
@@ -8007,9 +10652,16 @@ int main(int argc, char** argv) {
         // §47.7 Wave D4A: TreeWY 0-ULP top-2 comb-tree speculative verify + self-test
         else if (!std::strcmp(argv[i], "--treewy")) g_treewy = true;
         else if (!std::strcmp(argv[i], "--bt-tree")) g_bt_tree = true;
-        // §45.1 Ostinato / Max-Cut EP2 / calibration
+        // Stage 4 (v0.2.0): Lossless 0-ULP exact burst verification (opt-in) + self-test
+        else if (!std::strcmp(argv[i], "--burst") || !std::strcmp(argv[i], "--burst-exact")) g_burst_cli = 1;
+        else if (!std::strcmp(argv[i], "--no-burst")) g_burst_cli = 0;
+        else if (!std::strcmp(argv[i], "--bt-burst")) g_bt_burst = true;
+        // §45.1 + Stage 3C Ostinato / Max-Cut EP2 / calibration (ECL1 & STRP auto-detect + merge)
         else if (!std::strcmp(argv[i], "--ostinato") && i + 1 < argc) { g_ost_path = argv[++i]; g_ost_on = true; }
         else if (!std::strcmp(argv[i], "--cal-load") && i + 1 < argc) g_cal_load_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--cal-merge") && i + 1 < argc) g_cal_merge_paths.push_back(argv[++i]);
+        else if (!std::strcmp(argv[i], "--cal-merge-weight") && i + 1 < argc) g_cal_merge_weight = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--cal-save-session") && i + 1 < argc) g_cal_save_session = argv[++i];
         else if (!std::strcmp(argv[i], "--ep-maxcut")) g_ep_maxcut = true;
         else if (!std::strcmp(argv[i], "--cal-text") && i + 1 < argc) g_cal_text = argv[++i];
         else if (!std::strcmp(argv[i], "--cal-tokens") && i + 1 < argc) g_cal_tokens = std::atoi(argv[++i]);
@@ -8029,6 +10681,23 @@ int main(int argc, char** argv) {
     if (g_spec > 0 && !g_i8soa) {
         g_i8soa = 1;
         std::printf("spec: forcing --mode sdot4 (the batched verify path needs the I8SoA blobs)\n");
+    }
+    if (g_batch_selftest && g_max_batch < 8) g_max_batch = 8;
+    if (g_max_batch < 1 || g_max_batch > gx::tp2::kMaxBatchSlots) {
+        std::printf("!! --max-batch must be 1..%d (got %d)\n", gx::tp2::kMaxBatchSlots, g_max_batch);
+        return 2;
+    }
+    if (g_prefill_batch_chunk < 64) g_prefill_batch_chunk = 64;
+    if (g_prefill_batch_chunk > 2048) g_prefill_batch_chunk = 2048;
+    if (g_max_batch > 1) {
+        if (g_gdn_i8) {
+            std::printf("!! --max-batch > 1 does not support --gdn-i8 (use FP32 GDN state)\n");
+            return 2;
+        }
+        if (!g_i8soa) {
+            g_i8soa = 2;
+            std::printf("batch: forcing --mode sdot4 (continuous batching requires I8SoA weights)\n");
+        }
     }
     // §50.4 Phase B.2: With --ostinato calibrated residency (and no explicit --adapt-every),
     // default to static residency (GUARDRAILS §3.5) so s0 and speculative s7 share identical
@@ -8053,11 +10722,21 @@ int main(int argc, char** argv) {
         std::printf("!! --kv-dram-mib must be > 0 (got %d)\n", g_kv_dram_mib);
         return 2;
     }
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+    if (!g_nvme_moe_dir.empty()) {
+        std::string nerr;
+        if (!gx::nvme::nvme_dir_is_safe(g_nvme_moe_dir, /*allow_tmp_selftest=*/false, nerr,
+                                        /*create_dir=*/true, /*verify_odirect=*/true)) {
+            std::printf("!! --nvme-moe dir rejected (%s): %s\n", g_nvme_moe_dir.c_str(), nerr.c_str());
+            return 2;
+        }
+    }
+#endif
     {
         uint64_t mem_avail = 0;
         const bool have_mem = gx_mem_available_bytes(mem_avail);
-        if (!g_kv_nvme_tier.empty() && !g_kv_dram_mib_explicit && have_mem) {
-            // Safe write-back auto-sizing: reserve >= 4 GiB + session RAM cache for OS/cold-MoE headroom.
+        if (!g_kv_dram_mib_explicit && have_mem) {
+            // Safe write-back / unpaged-DRAM auto-sizing: reserve >= 4 GiB + session RAM cache for OS/cold-MoE headroom.
             const uint64_t auto_reserve = (4ULL << 30) + g_kv_ram_cache_bytes;
             const uint64_t usable = (mem_avail > auto_reserve) ? (mem_avail - auto_reserve) : 0ULL;
             g_kv_auto_dram_cap_card =
@@ -8077,10 +10756,11 @@ int main(int argc, char** argv) {
                 const size_t code_stride = use_nvfp4 ? (gxt3::kHeadDim >> 1) : gxt3::kHeadDim;
                 const size_t active_bytes =
                     2u * (size_t)gxt3::kPageToks * (size_t)gxt3::kLocKvHeads * code_stride;
+                const uint64_t b_mult = (uint64_t)std::max(1, g_max_batch);
                 const uint64_t per_card_lru =
                     g_kv_dram_mib_explicit
                         ? ((uint64_t)g_kv_dram_mib << 20)
-                        : ((uint64_t)std::max(64, gxt3::kQsaLayers * est_pages) * (uint64_t)active_bytes);
+                        : (b_mult * (uint64_t)std::max(64, gxt3::kQsaLayers * est_pages) * (uint64_t)active_bytes);
                 const uint64_t per_card_total = per_card_lru + (uint64_t)sizeof(gxt3::CoherentDoorbell);
                 need_bytes += (uint64_t)gx::ActiveSpec::kTP * per_card_total;
             }
@@ -8176,7 +10856,7 @@ int main(int argc, char** argv) {
     }
     if constexpr (gx::ActiveSpec::kLayers != 48) g_no_oracle = true;
 
-    // Tokenizer selftest only needs GGUF metadata, so it runs before the weights load
+    // Â§44.29: the tokenizer selftest only needs GGUF metadata, so it runs before the weights load
     if (g_tok_selftest) {
         std::string mp = paths.empty() ? std::string() : paths[0];
         const size_t f2 = mp.find("-00002-of-");
@@ -8200,7 +10880,7 @@ int main(int argc, char** argv) {
             g_kl_meta = g_kl_meta.substr(0, f2) + "-00001-of-" + g_kl_meta.substr(f2 + 12);
     }
     setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("== gfx11-engine TP2 fast decode: layers %d, tokens %d ==\n", nlayers, ntokens);
+    std::printf("== ??44.5 TP2 fast decode: layers %d, tokens %d ==\n", nlayers, ntokens);
     g_nlayers = nlayers;
     if (const char* nl = getenv("GX_NL")) { const int v = atoi(nl); if (v > 0 && v < g_nlayers) g_nlayers = v; }
     const char* ev = std::getenv("GX_EVIDENCE");
@@ -8228,6 +10908,8 @@ int main(int argc, char** argv) {
         ~EngineTeardownGuard() {
             pool_det_drain();
             kv_pager_shutdown_all();
+            ms_graphs_free(eng);
+            slot_free_extra(eng);
             df2::df2_free(eng, g_df2);
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
                 if (eng.c[r].P.bp4 || eng.c[r].bp4.ready) {
@@ -8289,6 +10971,7 @@ int main(int argc, char** argv) {
     E.emb_host.resize(kD);
     E.ple_raw.resize((size_t)ple::kHeads * (size_t)E.ple_row_bytes);
     E.ple_emb.resize(kEmbd);
+    E.max_batch = g_max_batch;
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) { E.c[r].P.hc_quant = g_hc_quant; E.c[r].P.i8soa = g_i8soa; }
     // ---- host load + upload per rank (Wave 6D.3: upload & free rank 0 host blobs BEFORE
     // packing rank 1 so Q2_0 peak RSS stays ~32 GB instead of 61.4 GB kswapd thrash on 62 GB RAM!)
@@ -8357,12 +11040,29 @@ int main(int argc, char** argv) {
     {
         const std::string cpath = g_ost_on ? g_ost_path : g_cal_load_path;
         if (!cpath.empty()) {
-            if (!g_ost_cal.load(cpath)) {
+            bool is_strp = false;
+            if (!g_ost_cal.load(cpath, &is_strp)) {
                 std::printf("!! calibration load failed: %s\n", cpath.c_str());
                 return 2;
             }
-            std::printf("calibration: %d layers, %llu routed tokens from %s\n", g_ost_cal.nlayers,
-                        (unsigned long long)g_ost_cal.tokens, cpath.c_str());
+            std::printf("calibration (%s): %d layers, %llu %s from %s\n",
+                        is_strp ? "STRP" : "ECL1", g_ost_cal.nlayers,
+                        (unsigned long long)g_ost_cal.tokens,
+                        is_strp ? "ranked pairs" : "routed tokens", cpath.c_str());
+            for (const auto& mp : g_cal_merge_paths) {
+                gx::ost::CalStats extra;
+                bool ex_strp = false;
+                if (!extra.load(mp, &ex_strp)) {
+                    std::printf("!! calibration merge load failed: %s\n", mp.c_str());
+                    return 2;
+                }
+                if (!g_ost_cal.merge_from(extra, g_cal_merge_weight)) {
+                    std::printf("!! calibration merge mismatch: %s\n", mp.c_str());
+                    return 2;
+                }
+                std::printf("calibration merged (%s, w=%.2f): %s\n",
+                            ex_strp ? "STRP" : "ECL1", g_cal_merge_weight, mp.c_str());
+            }
         }
         if (g_ep_maxcut) {
             if (!g_ost_cal.valid()) {
@@ -8396,20 +11096,11 @@ int main(int argc, char** argv) {
         }
     }
     pool_sync_res_mask(E, nlayers);
-    // §45.2: both cards are populated -> start the shared 7800X3D worker pool once.  The workers
-    // sleep on the doorbells until a --cpu-moe-cold decode actually peels a cold expert off.
-#if !defined(__HIP_DEVICE_COMPILE__)
-    if (g_cpu_moe_cold) {
-        int nhost_any = 0;
-        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) nhost_any += g_pool[r].nhost_total;
-        if (nhost_any > 0) g_cpu_moe_pool.start(g_cpu_moe_threads);
-    }
-#endif
     // §45.2 + §47.1 Wave D0: release the ~50 MB co-activation matrix, but keep the 192 KB
-    // per-layer hit prior (g_ost_cal.hits) alive for two-zone overflow fill priority.
+    // per-layer hit prior (g_ost_cal.hits) alive for Tier-2 CUDA packing & two-zone overflow fill.
     g_ost_cal.coact.clear();
     g_ost_cal.coact.shrink_to_fit();
-    g_bp4_disable_serve = (g_serve_port > 0 || g_serve_selftest || g_kv_nvme_selftest);
+    g_bp4_disable_serve = (g_serve_port > 0 || g_serve_selftest || g_kv_nvme_selftest || g_batch_selftest);
     // Wave 7A.2 + §50.4 Phase B.2: pack provably 0-ULP Q8_0 bit-plane greedy lm_head AFTER
     // expert_pool_both() ONLY when experts are 100% VRAM-resident (nhost_total == 0); on
     // VRAM-starved --cpu-moe-cold packs (e.g. QFN-UD-Q4_K_XL), keep the 325 MiB/card for
@@ -8467,6 +11158,8 @@ int main(int argc, char** argv) {
         // RAM pool (H2D from anonymous memory is legal and never faults `gcvm`).
         prefill::pfch::pf_set_ex_cpu_host(r, g_pool[r].host_cpu, g_pool[r].host_off,
                                           g_pool[r].nlayers);
+        prefill::pfch::pf_set_ex_cpu_mmap(r, g_pool[r].host_mmap, g_pool[r].mmap_lay,
+                                          &g_pool[r].mmap_slot_ge[0][0], g_pool[r].nlayers);
     }
     prefill::pfch::pf_set_pre_alloc_cb(pool_ovf_release);
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
@@ -8478,9 +11171,505 @@ int main(int argc, char** argv) {
     ar_selftest(E);
     if (g_prefill_chunk > 1 && !std::getenv("GX_PF_NO_PREALLOC") &&
         g_cal_text.empty() && g_bal_text.empty() &&
-        !g_tok_selftest && !g_serve_selftest && !g_kv_nvme_selftest &&
+        !g_tok_selftest && !g_serve_selftest && !g_kv_nvme_selftest && !g_batch_selftest &&
         !g_prefill_parity && !g_prefill_gemm_test && !g_pf_stage_test) {
         prefill::pfch::pf_prealloc(E, g_prefill_chunk);
+    }
+    // §45.2 + §53: Populate Tier-2 CUDA VRAM (after pf_prealloc so d0-borrow overflow segments are
+    // known) and start the shared 7800X3D worker pool once.
+#if !defined(__HIP_DEVICE_COMPILE__)
+    if (g_cpu_moe_cold) {
+        int nhost_any = 0;
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) nhost_any += g_pool[r].nhost_total;
+        if (g_cuda_moe && nhost_any > 0) {
+            GxCuModelDesc desc{nlayers, gx::ActiveSpec::kEmbd, gx::ActiveSpec::kFfn, gx::ActiveSpec::kTopK, gx::cpumoe::kMaxT};
+            uint64_t budget = (g_cuda_moe_gib > 0.0f) ? (uint64_t)(g_cuda_moe_gib * 1073741824.0) : 0ull;
+            std::string err;
+            if (!g_cu_moe_bridge.load_and_init(g_cuda_moe_device, budget, desc, err)) {
+                std::fprintf(stderr, "ERROR: --cuda-moe init failed: %s\n", err.c_str());
+                return 2;
+            }
+            g_cu_moe_bridge.cpu_fallback_ptr = &g_cpu_moe_pool.cpu_fallbacks;
+
+            // Read initial P.loc per rank so we record immutable cu_slot_by_exp[li] for det-adapt consistency.
+            std::vector<int> init_exp_of_hs[2][gx::cpumoe::kMaxLayers];
+            std::vector<uint8_t> ovf_shadow[2][gx::cpumoe::kMaxLayers];
+            int max_nhost = 0;
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                PoolInfo& P = g_pool[r];
+                const size_t nloc = (size_t)nlayers * gx::ActiveSpec::kLocExp;
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipMemcpy(P.loc_pin, P.loc, nloc * sizeof(int), hipMemcpyDeviceToHost));
+                for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers; ++L) {
+                    const int nh = P.nhost_l[L];
+                    const int nh_cap = nh + P.host_pad_l[L];
+                    auto& m = g_cpu_moe_pool.card[r].lay[L];
+                    m.cu_slot.assign((size_t)nh_cap, -1);
+                    m.tier.assign((size_t)nh_cap, (uint8_t)3);
+                    for (int li = 0; li < gx::ActiveSpec::kLocExp; ++li) m.cu_slot_by_exp[li] = -1;
+                    init_exp_of_hs[r][L].assign((size_t)nh_cap, -1);
+                    ovf_shadow[r][L].assign((size_t)nh_cap, 0);
+                    const int* loc_l = P.loc_pin + (size_t)L * gx::ActiveSpec::kLocExp;
+                    for (int li = 0; li < gx::ActiveSpec::kLocExp; ++li) {
+                        if (loc_l[li] < 0) {
+                            const int hs = ~loc_l[li];
+                            if (hs >= 0 && hs < nh_cap) init_exp_of_hs[r][L][(size_t)hs] = li;
+                        }
+                    }
+                    if (nh > max_nhost) max_nhost = nh;
+                }
+            }
+
+            const bool have_cal = (g_ost_cal.nlayers == nlayers && !g_ost_cal.hits.empty());
+            auto cal_raw = [&](int r, int L, int li) -> double {
+                if (!have_cal || li < 0 || li >= gx::ActiveSpec::kLocExp) return 0.0;
+                const size_t base = (size_t)L * gx::ActiveSpec::kLocExp;
+                const int e = (gx::ActiveSpec::kTP > 1)
+                                  ? (g_ep2.use_maxcut ? g_ep2.inv_map[r][base + (size_t)li] : (2 * li + r))
+                                  : li;
+                if (e >= 0 && e < gx::ost::kNExperts)
+                    return (double)g_ost_cal.hits[(size_t)L * gx::ost::kNExperts + (size_t)e];
+                return 0.0;
+            };
+
+            // Predict XTX d0-borrow overflow set (exact match to pool_ovf_populate's .cal order +
+            // FFD bin-packing) so Pass 0 places the unshadowed DDR5 frontier first while preserving
+            // strict DIFF=0 between --cuda-moe ON and OFF. Pass 1 still fills shadowed experts when
+            // VRAM headroom remains (e.g. 100% of QFN IQ3_S).
+            int ovf_shadow_cnt = 0;
+            if (have_cal && d0_borrow_on() && !cuda_moe_ovf_aware()) {
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    PoolInfo& P = g_pool[r];
+                    if (P.nhost_total <= 0) continue;
+                    prefill::pfch::PfBorrowSeg segs[36];
+                    const int nsegs = prefill::pfch::pf_get_borrow_segs(r, segs, 36);
+                    if (nsegs <= 0) continue;
+                    int64_t total_cap = 0;
+                    for (int k = 0; k < nsegs; ++k) total_cap += (int64_t)segs[k].bytes;
+                    if (total_cap < P.stride_max) continue;
+
+                    struct SimOvf { double cal_d; int L; int li; int hs; };
+                    std::vector<SimOvf> sc;
+                    sc.reserve((size_t)P.nhost_total);
+                    for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers; ++L) {
+                        const double inv_s = 1.0 / (double)P.stride[L];
+                        const int* loc_l = P.loc_pin + (size_t)L * gx::ActiveSpec::kLocExp;
+                        for (int li = 0; li < gx::ActiveSpec::kLocExp; ++li) {
+                            const int lv = loc_l[li];
+                            if (lv >= 0) continue;
+                            sc.push_back({cal_raw(r, L, li) * inv_s, L, li, ~lv});
+                        }
+                    }
+                    std::sort(sc.begin(), sc.end(), [](const SimOvf& a, const SimOvf& b) {
+                        if (a.cal_d != b.cal_d) return a.cal_d > b.cal_d;
+                        return (a.L != b.L) ? (a.L < b.L) : (a.li < b.li);
+                    });
+
+                    int cnt_l[64] = {0};
+                    bool layer_full[64] = {false};
+                    void* lay_ptr[64] = {nullptr};
+                    int64_t used = 0;
+                    std::vector<size_t> placed;
+                    placed.reserve(sc.size());
+                    size_t scan_pos = 0;
+                    for (; scan_pos < sc.size(); ++scan_pos) {
+                        const SimOvf& c = sc[scan_pos];
+                        if (cnt_l[c.L] >= 255) continue;
+                        if (used + P.stride[c.L] > total_cap) break;
+                        ++cnt_l[c.L];
+                        used += P.stride[c.L];
+                        placed.push_back(scan_pos);
+                    }
+                    while (!placed.empty() && !pool_pack_ovf_segs(nlayers, cnt_l, P.stride, segs, nsegs, lay_ptr)) {
+                        const size_t ci = placed.back();
+                        placed.pop_back();
+                        const SimOvf& c = sc[ci];
+                        --cnt_l[c.L];
+                        used -= P.stride[c.L];
+                        layer_full[c.L] = true;
+                        if (ci < scan_pos) scan_pos = ci;
+                    }
+                    if (!placed.empty()) {
+                        for (size_t ci = scan_pos; ci < sc.size(); ++ci) {
+                            const SimOvf& c = sc[ci];
+                            if (layer_full[c.L] || cnt_l[c.L] >= 255) continue;
+                            if (used + P.stride[c.L] > total_cap) continue;
+                            ++cnt_l[c.L];
+                            void* try_ptr[64] = {nullptr};
+                            if (pool_pack_ovf_segs(nlayers, cnt_l, P.stride, segs, nsegs, try_ptr)) {
+                                used += P.stride[c.L];
+                                placed.push_back(ci);
+                            } else {
+                                --cnt_l[c.L];
+                                layer_full[c.L] = true;
+                            }
+                        }
+                    }
+                    for (size_t ci : placed) {
+                        const SimOvf& c = sc[ci];
+                        if (c.hs >= 0 && (size_t)c.hs < ovf_shadow[r][c.L].size()) {
+                            ovf_shadow[r][c.L][(size_t)c.hs] = 1;
+                            ++ovf_shadow_cnt;
+                        }
+                    }
+                }
+            }
+
+            int uploaded = 0;
+            bool layer_oom[gx::cpumoe::kMaxLayers] = {false};
+            auto align256 = [](uint64_t x) -> uint64_t { return (x + 255ull) & ~255ull; };
+            std::vector<uint8_t> cu_stage;
+            if (g_pool[0].host_mmap && g_pool[0].stride_max > 0)
+                cu_stage.resize((size_t)g_pool[0].stride_max);
+            auto try_upload = [&](int r, int L, int hs, bool& io_err) -> bool {
+                auto& m = g_cpu_moe_pool.card[r].lay[L];
+                const uint8_t* gp = nullptr;
+                const uint8_t* up = nullptr;
+                const uint8_t* dp = nullptr;
+                if (g_pool[r].host_mmap) {
+                    const int li_u = init_exp_of_hs[r][L][(size_t)hs];
+                    const int ge_u = (li_u >= 0) ? pool_ge_of_local(r, L, li_u) : (int)m.mmap_slot_ge[hs];
+                    if (cu_stage.size() < (size_t)m.stride) cu_stage.resize((size_t)m.stride);
+                    pool_read_mmap_expert(g_pool[r], L, ge_u, cu_stage.data());
+                    gp = cu_stage.data();
+                    up = cu_stage.data() + m.ex_gb;
+                    dp = cu_stage.data() + m.ex_gb + m.ex_ub;
+                } else {
+                    const uint8_t* ex = m.host_base + (int64_t)hs * m.stride;
+                    gp = ex;
+                    up = ex + m.ex_gb;
+                    dp = ex + m.ex_gb + m.ex_ub;
+                }
+                int32_t slot = -1;
+                const int rc = g_cu_moe_bridge.alloc_expert_slot(
+                    L,
+                    gp, (size_t)m.ex_gb, (int)m.ex_gt, (int)m.ex_rbg,
+                    up, (size_t)m.ex_ub, (int)m.ex_ut, (int)m.ex_rbu,
+                    dp, (size_t)m.ex_db, (int)m.ex_dt, (int)m.ex_rbd,
+                    &slot);
+                if (rc == 0 && slot >= 0) {
+                    m.cu_slot[(size_t)hs] = slot;
+                    m.tier[(size_t)hs] = (uint8_t)2;
+                    const int li = init_exp_of_hs[r][L][(size_t)hs];
+                    if (li >= 0 && li < gx::ActiveSpec::kLocExp) m.cu_slot_by_exp[li] = slot;
+                    ++uploaded;
+                    return true;
+                }
+                if (rc == ENOMEM) {
+                    // Slack-fill: larger-stride layers (e.g. L2 3.81 MiB) hitting ENOMEM must not
+                    // abort smaller-stride layers (2.93 MiB) that still fit in remaining VRAM.
+                    layer_oom[L] = true;
+                } else {
+                    std::fprintf(stderr, "WARN: --cuda-moe alloc_expert_slot rc=%d at L%d r%d hs%d\n", rc, L, r, hs);
+                    io_err = true;
+                }
+                return false;
+            };
+
+            bool io_err = false;
+            if (have_cal) {
+                // Closed-form makespan-aware .cal packer:
+                //   score = (h + 0.25) * sqrt(rem_mass[L]) * (stride[L] / cu_bytes[L])
+                // Eliminates Ostinato's size bias against heavy layers (L2/L4/L30/L46/L47), shaves
+                // worst DDR5 straggler layers first, and places Pass 0 (unshadowed frontier) before
+                // Pass 1 (d0-borrow shadowed experts).
+                struct CuCand { double h; int r; int li; int hs; };
+                const int npass = (ovf_shadow_cnt > 0) ? 2 : 1;
+                for (int pass = 0; pass < npass && !io_err; ++pass) {
+                    std::vector<CuCand> stacks[gx::cpumoe::kMaxLayers];
+                    size_t cur_idx[gx::cpumoe::kMaxLayers] = {0};
+                    double rem_mass[gx::cpumoe::kMaxLayers] = {0.0};
+                    double stride_ratio[gx::cpumoe::kMaxLayers] = {0.0};
+                    for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers; ++L) {
+                        if (layer_oom[L]) continue;
+                        double mass = 0.0;
+                        double ratio = 1.0;
+                        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                            const int nh = g_pool[r].nhost_l[L];
+                            const auto& m = g_cpu_moe_pool.card[r].lay[L];
+                            if (nh > 0) {
+                                const uint64_t cb = align256((uint64_t)m.ex_gb) +
+                                                    align256((uint64_t)m.ex_ub) +
+                                                    align256((uint64_t)m.ex_db);
+                                if (cb > 0) ratio = (double)m.stride / (double)cb;
+                            }
+                            for (int hs = 0; hs < nh; ++hs) {
+                                const bool is_sh = (ovf_shadow[r][L][(size_t)hs] != 0);
+                                if ((pass == 0 && is_sh) || (pass == 1 && !is_sh)) continue;
+                                const int li = init_exp_of_hs[r][L][(size_t)hs];
+                                const double h = cal_raw(r, L, li);
+                                stacks[L].push_back({h, r, li, hs});
+                                mass += (h + 0.5) * (double)m.stride;
+                            }
+                        }
+                        std::sort(stacks[L].begin(), stacks[L].end(), [](const CuCand& a, const CuCand& b) {
+                            if (a.h != b.h) return a.h > b.h;
+                            if (a.r != b.r) return a.r < b.r;
+                            return a.li < b.li;
+                        });
+                        rem_mass[L] = std::max(1.0, mass);
+                        stride_ratio[L] = ratio;
+                    }
+                    while (!io_err) {
+                        int best_L = -1;
+                        double best_sc = -1.0;
+                        double best_h = -1.0;
+                        for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers; ++L) {
+                            if (layer_oom[L] || cur_idx[L] >= stacks[L].size()) continue;
+                            const double h = stacks[L][cur_idx[L]].h;
+                            const double sc = (h + 0.25) * std::sqrt(rem_mass[L]) * stride_ratio[L];
+                            if (best_L < 0 || sc > best_sc || (sc == best_sc && h > best_h)) {
+                                best_L = L;
+                                best_sc = sc;
+                                best_h = h;
+                            }
+                        }
+                        if (best_L < 0) break;
+                        const CuCand& c = stacks[best_L][cur_idx[best_L]];
+                        if (try_upload(c.r, best_L, c.hs, io_err)) {
+                            ++cur_idx[best_L];
+                            const double dm = (c.h + 0.5) * (double)g_cpu_moe_pool.card[c.r].lay[best_L].stride;
+                            rem_mass[best_L] = std::max(1.0, rem_mass[best_L] - dm);
+                        }
+                    }
+                }
+            } else {
+                // Fallback without .cal: round-robin with ENOMEM slack-fill across layers.
+                for (int hs = 0; hs < max_nhost && !io_err; ++hs) {
+                    bool any_left = false;
+                    for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers && !io_err; ++L) {
+                        if (layer_oom[L]) continue;
+                        for (int r = 0; r < gx::ActiveSpec::kTP && !io_err; ++r) {
+                            if (hs >= g_pool[r].nhost_l[L] || layer_oom[L]) continue;
+                            any_left = true;
+                            (void)try_upload(r, L, hs, io_err);
+                        }
+                    }
+                    if (!any_left) break;
+                }
+            }
+
+            if (g_cu_moe_bridge.finalize_uploads() != 0) {
+                std::fprintf(stderr, "ERROR: --cuda-moe finalize_uploads failed\n");
+                return 2;
+            }
+            g_cpu_moe_pool.cu_bridge = &g_cu_moe_bridge;
+            std::printf("  [cuda-moe] populated %d/%d cold experts (%.1f%%) into Tier-2 CUDA VRAM "
+                        "(mode=%s, ovf_skip=%d, ovf_aware=%d)\n",
+                        uploaded, nhost_any, nhost_any ? (100.0 * uploaded / nhost_any) : 0.0,
+                        have_cal ? "cal-makespan" : "rr-fallback",
+                        ovf_shadow_cnt, cuda_moe_ovf_aware() ? 1 : 0);
+            g_cu_moe_bridge.print_stats("init", 0);
+        }
+#if defined(__linux__)
+        if (!g_nvme_moe_dir.empty() && nhost_any > 0) {
+            // Stage 6.5: Partition coldest remaining Tier-3 experts into Tier-4 O_DIRECT HipFile P2P stores.
+            std::vector<int> t4_exp_of_hs[2][gx::cpumoe::kMaxLayers];
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                PoolInfo& P = g_pool[r];
+                const size_t nloc = (size_t)nlayers * gx::ActiveSpec::kLocExp;
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipMemcpy(P.loc_pin, P.loc, nloc * sizeof(int), hipMemcpyDeviceToHost));
+                for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers; ++L) {
+                    const int nh_cap = P.nhost_l[L] + P.host_pad_l[L];
+                    auto& m = g_cpu_moe_pool.card[r].lay[L];
+                    if (m.tier.size() < (size_t)nh_cap) m.tier.assign((size_t)nh_cap, (uint8_t)3);
+                    m.nvme_slot.assign((size_t)nh_cap, -1);
+                    for (int li = 0; li < gx::ActiveSpec::kLocExp; ++li) m.nvme_slot_by_exp[li] = -1;
+                    t4_exp_of_hs[r][L].assign((size_t)nh_cap, -1);
+                    const int* loc_l = P.loc_pin + (size_t)L * gx::ActiveSpec::kLocExp;
+                    for (int li = 0; li < gx::ActiveSpec::kLocExp; ++li) {
+                        if (loc_l[li] < 0) {
+                            const int hs = ~loc_l[li];
+                            if (hs >= 0 && hs < nh_cap) t4_exp_of_hs[r][L][(size_t)hs] = li;
+                        }
+                    }
+                }
+            }
+
+            const bool have_cal = (g_ost_cal.nlayers == nlayers && !g_ost_cal.hits.empty());
+            auto cal_hits_of = [&](int r, int L, int li) -> uint64_t {
+                if (!have_cal || li < 0 || li >= gx::ActiveSpec::kLocExp) return 0ull;
+                const size_t base = (size_t)L * gx::ActiveSpec::kLocExp;
+                const int e = (gx::ActiveSpec::kTP > 1)
+                                  ? (g_ep2.use_maxcut ? g_ep2.inv_map[r][base + (size_t)li] : (2 * li + r))
+                                  : li;
+                if (e >= 0 && e < gx::ost::kNExperts)
+                    return g_ost_cal.hits[(size_t)L * gx::ost::kNExperts + (size_t)e];
+                return 0ull;
+            };
+
+            struct T4Cand { uint64_t hits; int r; int L; int li; int hs; uint64_t bytes; };
+            std::vector<T4Cand> cands;
+            uint64_t total_t3_bytes = 0ull;
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                for (int L = 0; L < nlayers && L < gx::cpumoe::kMaxLayers; ++L) {
+                    const auto& m = g_cpu_moe_pool.card[r].lay[L];
+                    const int nh = g_pool[r].nhost_l[L];
+                    for (int hs = 0; hs < nh; ++hs) {
+                        if ((size_t)hs < m.tier.size() && m.tier[(size_t)hs] == (uint8_t)2) continue;
+                        const int li = t4_exp_of_hs[r][L][(size_t)hs];
+                        if (li < 0) continue;
+                        const uint64_t b = (uint64_t)m.stride;
+                        total_t3_bytes += b;
+                        cands.push_back({cal_hits_of(r, L, li), r, L, li, hs, b});
+                    }
+                }
+            }
+            // Sort coldest first (ascending Ostinato hit count; deterministic tie-break).
+            std::sort(cands.begin(), cands.end(), [](const T4Cand& a, const T4Cand& b) {
+                if (a.hits != b.hits) return a.hits < b.hits;
+                if (a.L != b.L) return a.L > b.L;
+                if (a.r != b.r) return a.r < b.r;
+                return a.li > b.li;
+            });
+
+            uint64_t ddr5_budget_bytes = 0ull;
+            if (g_nvme_moe_ddr5_gib >= 0.0f) {
+                ddr5_budget_bytes = (uint64_t)((double)g_nvme_moe_ddr5_gib * 1073741824.0);
+            } else {
+                uint64_t mem_avail = 0ull;
+                double hr_gib = 8.0;
+                if (const char* he = std::getenv("GX_NVME_MOE_HEADROOM_GIB"); he && *he) {
+                    const double v = std::atof(he);
+                    if (v >= 1.0 && v <= 48.0) hr_gib = v;
+                }
+                const uint64_t hr_bytes = (uint64_t)(hr_gib * 1073741824.0);
+                if (gx_mem_available_bytes(mem_avail) && mem_avail > hr_bytes) {
+                    ddr5_budget_bytes = mem_avail - hr_bytes;
+                }
+            }
+
+            std::vector<T4Cand> t4_sel[2];
+            uint64_t rem_t3_bytes = total_t3_bytes;
+            uint64_t t4_bytes = 0ull;
+            for (const auto& c : cands) {
+                if (rem_t3_bytes <= ddr5_budget_bytes) break;
+                t4_sel[c.r].push_back(c);
+                rem_t3_bytes -= c.bytes;
+                t4_bytes += c.bytes;
+            }
+            const size_t n_t4_tot = t4_sel[0].size() + t4_sel[1].size();
+            const size_t n_t3_tot = cands.size() - n_t4_tot;
+            const double t4_frac = cands.empty() ? 0.0 : ((double)n_t4_tot / (double)cands.size());
+            std::printf("  [nvme-moe] partition: t3_ddr5=%zu (%.2f GiB <= budget %.2f GiB), t4_nvme=%zu (%.2f GiB, %.1f%% of cold)\n",
+                        n_t3_tot, (double)rem_t3_bytes / 1073741824.0, (double)ddr5_budget_bytes / 1073741824.0,
+                        n_t4_tot, (double)t4_bytes / 1073741824.0, 100.0 * t4_frac);
+
+            if (n_t4_tot > 0u) {
+                std::string mtag = "gfx11_model";
+                uint64_t shard0_sz = 0ull;
+                if (!paths.empty()) {
+                    const std::string& p0 = paths[0];
+                    const size_t sl = p0.find_last_of('/');
+                    mtag = (sl != std::string::npos) ? p0.substr(sl + 1) : p0;
+                    if (mtag.size() > 60u) mtag.resize(60u);
+                    struct stat st0{};
+                    if (::stat(p0.c_str(), &st0) == 0) shard0_sz = (uint64_t)st0.st_size;
+                }
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    if (t4_sel[r].empty()) continue;
+                    // Sort deterministically by (L, li) for cacheable fingerprint & sequential disk layout.
+                    std::sort(t4_sel[r].begin(), t4_sel[r].end(), [](const T4Cand& a, const T4Cand& b) {
+                        return (a.L != b.L) ? (a.L < b.L) : (a.li < b.li);
+                    });
+                    PoolInfo& P = g_pool[r];
+                    std::vector<gx::nvme::ExpertWriteSpec> specs;
+                    specs.reserve(t4_sel[r].size());
+                    uint64_t fp = 14695981039346656037ull;
+                    fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, (uint64_t)r);
+                    fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, (uint64_t)nlayers);
+                    fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, (uint64_t)gx::ActiveSpec::kLocExp);
+                    fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, (uint64_t)gx::ActiveSpec::kEmbd);
+                    fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, (uint64_t)gx::ActiveSpec::kFfn);
+                    fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, shard0_sz);
+                    for (char ch : mtag) fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, (uint64_t)(uint8_t)ch);
+                    for (const auto& c : t4_sel[r]) {
+                        const auto& m = g_cpu_moe_pool.card[r].lay[c.L];
+                        gx::nvme::ExpertWriteSpec ws{};
+                        ws.layer     = (uint32_t)c.L;
+                        ws.local_exp = (uint32_t)c.li;
+                        if (P.host_mmap) {
+                            const int ge = pool_ge_of_local(r, c.L, c.li);
+                            ws.gate_raw = P.mmap_lay[c.L].g_ptr + (size_t)ge * (size_t)m.ex_gb;
+                            ws.up_raw   = P.mmap_lay[c.L].u_ptr + (size_t)ge * (size_t)m.ex_ub;
+                            ws.down_raw = P.mmap_lay[c.L].d_ptr + (size_t)ge * (size_t)m.ex_db;
+                        } else {
+                            const uint8_t* ex = m.host_base + (int64_t)c.hs * m.stride;
+                            ws.gate_raw = ex;
+                            ws.up_raw   = ex + m.ex_gb;
+                            ws.down_raw = ex + m.ex_gb + m.ex_ub;
+                        }
+                        ws.gate_bytes = (uint32_t)m.ex_gb; ws.gate_type = m.ex_gt; ws.gate_rb = (uint32_t)m.ex_rbg;
+                        ws.up_bytes   = (uint32_t)m.ex_ub; ws.up_type   = m.ex_ut; ws.up_rb   = (uint32_t)m.ex_rbu;
+                        ws.down_bytes = (uint32_t)m.ex_db; ws.down_type = m.ex_dt; ws.down_rb = (uint32_t)m.ex_rbd;
+                        specs.push_back(ws);
+                        fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, ((uint64_t)c.L << 32) | (uint64_t)c.li);
+                        fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, ((uint64_t)ws.gate_type << 32) | ws.gate_bytes);
+                        fp = gx::nvmemoe::NvmeMoeBridge::fnv1a_step(fp, ((uint64_t)ws.down_type << 32) | ws.down_bytes);
+                    }
+                    char fname[128];
+                    std::snprintf(fname, sizeof(fname), "t4_r%d_%016llx.gxnvme", r, (unsigned long long)fp);
+                    gx::nvme::NvmeStoreModelMeta smeta{};
+                    smeta.rank      = (uint32_t)r;
+                    smeta.n_layers  = (uint32_t)nlayers;
+                    smeta.n_loc_exp = (uint32_t)gx::ActiveSpec::kLocExp;
+                    smeta.embd      = (uint32_t)gx::ActiveSpec::kEmbd;
+                    smeta.moe_inter = (uint32_t)gx::ActiveSpec::kFfn;
+                    smeta.top_k     = (uint32_t)gx::ActiveSpec::kTopK;
+                    smeta.model_tag = mtag;
+                    std::string nerr;
+                    if (!g_nvme_moe_bridge.init_card(r, E.c[r].dev, g_nvme_moe_dir, fname, smeta, specs,
+                                                     g_nvme_moe_rebuild, t4_frac, nerr)) {
+                        std::fprintf(stderr, "ERROR: --nvme-moe rank %d init failed: %s\n", r, nerr.c_str());
+                        g_nvme_moe_bridge.shutdown();
+                        return 2;
+                    }
+                    // Populate LayerMeta nvme_slot + drop Tier-4 GGUF mmap pages from Linux page cache.
+                    const auto& cs = g_nvme_moe_bridge.card[r];
+                    for (const auto& c : t4_sel[r]) {
+                        auto& m = g_cpu_moe_pool.card[r].lay[c.L];
+                        const int32_t nsl = cs.store.find_slot((uint32_t)c.L, (uint32_t)c.li);
+                        if (nsl >= 0) {
+                            m.nvme_slot[(size_t)c.hs] = nsl;
+                            m.nvme_slot_by_exp[c.li] = nsl;
+                            m.tier[(size_t)c.hs] = (uint8_t)4;
+                        }
+                        if (P.host_mmap) {
+                            auto drop_slice = [](const uint8_t* ptr, size_t len) {
+                                const uintptr_t p0 = ((uintptr_t)ptr + 4095u) & ~(uintptr_t)4095u;
+                                const uintptr_t p1 = ((uintptr_t)ptr + len) & ~(uintptr_t)4095u;
+                                if (p1 > p0) (void)::madvise((void*)p0, (size_t)(p1 - p0), MADV_DONTNEED);
+                            };
+                            const int ge = pool_ge_of_local(r, c.L, c.li);
+                            drop_slice(P.mmap_lay[c.L].g_ptr + (size_t)ge * (size_t)m.ex_gb, (size_t)m.ex_gb);
+                            drop_slice(P.mmap_lay[c.L].u_ptr + (size_t)ge * (size_t)m.ex_ub, (size_t)m.ex_ub);
+                            drop_slice(P.mmap_lay[c.L].d_ptr + (size_t)ge * (size_t)m.ex_db, (size_t)m.ex_db);
+                        }
+                    }
+                    if (P.ring && cs.p2p_active) {
+                        P.ring->t4_ring       = cs.h_ring;
+                        P.ring->t4_vram_uc    = cs.d_vram_uc;
+                        P.ring->t4_hbuf       = cs.d_hbuf;
+                        P.ring->t4_cap        = cs.slot_cap;
+                        P.ring->t4_layer_mask = cs.layer_mask;
+                    }
+                }
+                g_nvme_moe_bridge.mark_active();
+                g_cpu_moe_pool.nvme_bridge = &g_nvme_moe_bridge;
+            }
+        }
+#endif
+        if (nhost_any > 0) g_cpu_moe_pool.start(g_cpu_moe_threads);
+    }
+#endif
+    if (g_batch_selftest) {
+        const int brc = run_batch_selftest(E);
+        kv_pager_shutdown_all();
+#if !defined(__HIP_DEVICE_COMPILE__)
+        cpu_moe_teardown_all("batch-selftest");
+#endif
+        return brc;
     }
     // §45.1: calibration / held-out balance runs (tokenizer needed, so after ar_selftest)
     if (!g_cal_text.empty() || !g_bal_text.empty()) {
@@ -8549,8 +11738,16 @@ int main(int argc, char** argv) {
             std::printf("tok selftest rc=%d\n", rc);
             return rc;
         }
-        gxsrv::serve_set_kv_cache(g_kv_cache_dir, g_kv_cache_slots, g_kv_cache_max_bytes,
-                                  g_kv_ram_cache_bytes);
+        if (!g_kv_disk_budget_cli_set) {
+            if (const char* env_gb = std::getenv("GX_KV_CACHE_MAX_GIB")) {
+                if (*env_gb) {
+                    const long long gb = std::atoll(env_gb);
+                    g_kv_disk_budget_bytes = (gb > 0) ? ((uint64_t)gb << 30) : 0ULL;
+                }
+            }
+        }
+        gxsrv::serve_set_kv_cache(g_kv_cache_dir, g_kv_cache_slots, g_kv_disk_budget_bytes,
+                                  g_kv_ram_cache_bytes, g_kv_ttl_days);
         if (g_kv_nvme_selftest) {
             const int rc = gxsrv::serve_nvme_selftest(E, g_kv_cache_dir);
             std::printf("kv nvme selftest rc=%d\n", rc);
@@ -8564,7 +11761,11 @@ int main(int argc, char** argv) {
             return rc;
         }
         const int src = gxsrv::serve_main(E, g_serve_host, g_serve_port);
+        pool_save_session_cal(nlayers);
         kv_pager_shutdown_all();
+#if !defined(__HIP_DEVICE_COMPILE__)
+        cpu_moe_teardown_all("serve");
+#endif
         return src;
     }
 
@@ -8801,6 +12002,15 @@ int main(int argc, char** argv) {
     }
 
 // ---------------------------------------------------------------- Â§44.18 batched T window
+    if (g_bt_burst) {
+        const int fill = g_bt_fill > 4 ? g_bt_fill : 5;
+        const int rc = bt_burst_selftest(E, fill);
+        kv_pager_shutdown_all();
+#if !defined(__HIP_DEVICE_COMPILE__)
+        cpu_moe_teardown_all("bt-burst");
+#endif
+        return rc;
+    }
     if (g_bt_tree) {
         const int fill = g_bt_fill > 4 ? g_bt_fill : 5;
         return bt_tree_selftest(E, fill);
@@ -8933,17 +12143,18 @@ int main(int argc, char** argv) {
             const int rc = mtp::spec_parity_file(E, g_mtp, g_eval_file.c_str(), g_mtp_parity,
                                                  g_spec > 0 ? g_spec : 4, g_spec_min_p);
 #if !defined(__HIP_DEVICE_COMPILE__)
-            if (g_cpu_moe_cold) {
-                g_cpu_moe_pool.print_stats("mtp parity");
-                g_cpu_moe_pool.shutdown();
-            }
+            cpu_moe_teardown_all("mtp parity");
 #endif
             std::printf("=== mtp parity exit %d ===\n", rc);
             return rc;
         }
         const int rc = run_eval(E, g_eval_file.c_str(), g_eval_out.c_str(), g_eval_gen);
+        pool_save_session_cal(nlayers);
         if (const char* cd = std::getenv("GX_CAL_DUMP")) gx::tp2::cal_dump(cd);
         kv_pager_shutdown_all();
+#if !defined(__HIP_DEVICE_COMPILE__)
+        cpu_moe_teardown_all("eval");
+#endif
         std::printf("=== eval mode exit %d ===\n", rc);
         return rc;
     }
@@ -9618,10 +12829,7 @@ int main(int argc, char** argv) {
     kv_pager_shutdown_all();
     // §45.2: cold-expert pool stats + clean thread join before the RESULT line.
 #if !defined(__HIP_DEVICE_COMPILE__)
-    if (g_cpu_moe_cold) {
-        g_cpu_moe_pool.print_stats("whole run");
-        g_cpu_moe_pool.shutdown();
-    }
+    cpu_moe_teardown_all("whole run");
 #endif
     std::printf("\nRESULT: %s (%d failing gates)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

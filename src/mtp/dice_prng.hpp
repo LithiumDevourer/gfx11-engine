@@ -196,6 +196,50 @@ __global__ void k_row_gumbel_argmax_pos(const float* __restrict__ logits, int ro
     }
 }
 
+// Roadmap v6 Phase 4 (§54): multi-slot per-row Gumbel-max argmax for continuous batching.
+// Block `row` (0..T-1) uses its own `(seeds[row], abs_pos_arr[row], inv_t_arr[row])`, falling back
+// to pure greedy argmax when `inv_t_arr[row] <= 0.0f`. 0-ULP bit-identical to `k_row_gumbel_argmax`.
+__global__ void k_row_gumbel_argmax_ms(const float* __restrict__ logits, int rows, int rowbase,
+                                       const uint64_t* __restrict__ seeds,
+                                       const int* __restrict__ abs_pos_arr,
+                                       const float* __restrict__ inv_t_arr,
+                                       float* __restrict__ out) {
+    const int row = (int)blockIdx.x;
+    const uint64_t seed = seeds[row];
+    const int abs_pos = abs_pos_arr[row];
+    const float inv_t = inv_t_arr[row];
+    const bool stoch = (inv_t > 0.0f);
+    const float* lg = logits + (size_t)row * (size_t)rows;
+    int bi = 0;
+    float bv = -INFINITY;
+    for (int i = (int)threadIdx.x; i < rows; i += (int)blockDim.x) {
+        const float v = stoch ? (lg[i] * inv_t + dice_gumbel(seed, abs_pos, rowbase + i)) : lg[i];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    sv[threadIdx.x] = bv;
+    si[threadIdx.x] = bi;
+    __syncthreads();
+    for (int s = (int)(blockDim.x >> 1); s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) {
+            const int o = (int)threadIdx.x + s;
+            if (sv[o] > sv[threadIdx.x] || (sv[o] == sv[threadIdx.x] && si[o] < si[threadIdx.x])) {
+                sv[threadIdx.x] = sv[o];
+                si[threadIdx.x] = si[o];
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[(size_t)row * 2u + 0u] = sv[0];
+        out[(size_t)row * 2u + 1u] = (float)si[0];
+    }
+}
+
 // Host-side filtered Gumbel-max over merged top-k candidates (exact top_k -> min_p -> top_p support
 // matching Sampler::sample_topk, then deterministic argmax_{v in keep} { logit(v)/T + g(seed, pos, v) }).
 static inline int dice_select_topk(const float* val, const int* idx, int nc, double mx, double sum,

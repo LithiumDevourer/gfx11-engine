@@ -40,19 +40,26 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 |---|---|
 | `--kv <fp16|int8|nvfp4>` | KV cache format. `int8` is required on QFN; `nvfp4` is training-native for `Qwen4-35B-A3B` and rejected on QFN. |
 | `--max-context <N>` | Maximum context length (default: `tp2::kMaxPos` = `16896` cells for the non-paged decode layout; when a pager is enabled, `P.kv_max` is at least `max(N, --kv-resident)`). |
-| `--kv-resident <N>` | VRAM-resident KV tokens (default: `min(max_context, 32768)`; the pager enforces a floor of `kMinVramPages * 8` tokens). Recommended `32768` for `64K` contexts and `40960` for longer ones. |
-| `--kv-auto <dir>` | Write-back 3-tier pager under `DIR`: VRAM hot ring -> host DRAM LRU -> `O_DIRECT` NVMe (`DIR/r<rank>/kv_t3_r<rank>.bin`). Off by default. `--kv-nvme-tier` is an alias. |
-| `--kv-dram-only` | Paged KV overflow into host DRAM only; no directory, no disk writes. Mutually exclusive with `--kv-auto` / `--kv-nvme-tier`; requires `--kv int8` or `nvfp4`. Overflow aborts with `ENOMEM` rather than dropping pages. |
-| `--kv-dram-mib <M>` | Per-card Tier-2 DRAM LRU capacity in MiB. Default `1024` (used only when explicit). When omitted with `--kv-auto`, the budget is auto-sized from `MemAvailable`: reserve `4 GiB + --kv-ram-cache-*`, then `(usable / 2) / TP` per card, minimum 64 MiB. Must be `> 0`. |
+| `--kv-resident <N>` | VRAM-resident KV tokens. In `v0.2.0`, auto-sized to free VRAM first (respecting `--max-batch` and a `384 MiB/card` expert-floor guard on cold-MoE packs). Pass an explicit value to override. |
+| `--kv-auto <dir>` | Unified KV v2 pager under `DIR`: VRAM hot ring → host DRAM → `HipFile` P2P / `io_uring` `O_DIRECT` NVMe (`DIR/r<rank>/kv_t3_r<rank>.bin`). Off by default. `--kv-nvme-tier` is an alias. |
+| `--kv-dram-only` | Unpaged Tier-2 host DRAM KV spill; no directory, no disk writes. Mutually exclusive with `--kv-auto` / `--kv-nvme-tier`; requires `--kv int8` or `nvfp4`. Overflow aborts with `ENOMEM` rather than dropping pages. |
+| `--kv-dram-mib <M>` | Per-card Tier-2 DRAM LRU capacity in MiB when using `--kv-auto`. When omitted, auto-sized from `MemAvailable`. Must be `> 0`. |
 | `--kv-cache-dir <dir>` | Persistent multi-session `SessionStore` directory (coexists with `--kv-auto`). Off by default. |
 | `--kv-cache-slots <N>` | Maximum sessions kept in the store (default `8`). |
-| `--kv-cache-max-gib <N>` | Disk cap for the session store in GiB (default `32`; there is also a `GX_KV_CACHE_MAX_GIB` env fallback). |
+| `--kv-cache-max-gib <N>` | Disk cap for the session store in GiB (default `32`; `GX_KV_CACHE_MAX_GIB` env fallback). |
+| `--kv-disk-budget-gib <N>` | Lazy NVMe KV auto-pruning disk budget in GiB (default `128`). |
+| `--kv-ttl-days <N>` | Lazy NVMe KV auto-pruning inactivity TTL in days (default `30`). |
 | `--kv-ram-cache-gib <G>` | In-RAM hot session LRU budget in GiB (`0` = disk-only; fractional values accepted). |
 | `--kv-ram-cache-mib <M>` | In-RAM hot session LRU budget in MiB (`0` = disk-only). |
 | `--expert-reserve <MIB>` | MiB left free for dense layers and scratch (default `640` when not overridden). |
-| `--cpu-moe-cold` | Keep cold/overflow experts in plain host RAM (AVX-512 or portable scalar fallback). |
+| `--cpu-moe-cold` | Offload cold/overflow experts to CPU (`AVX-512` → `AVX2` → scalar). |
+| `--cpu-moe-mmap` / `--no-cpu-moe-mmap` | Zero-copy read-only `mmap` for static cold experts (default ON with `--cpu-moe-cold`; `GX_CPU_MOE_MMAP=0` disables). |
+| `--cuda-moe` | Opt-in CUDA static expert sidecar (loads `build/libgx_cuda_moe.so` via `dlopen`). |
+| `--nvme-moe <dir>` | Opt-in live Tier-4 NVMe-to-VRAM `HipFile` P2P cold MoE expert streaming (FNV-1a cached `.gxnvme` store under `DIR`; automatic `io_uring` fallback; `0` overhead when OFF). |
+| `--nvme-moe-ddr5-gib <G>` | Explicit DDR5 cold-expert budget cap in GiB when using `--nvme-moe` (forces overflow experts into Tier-4 NVMe). |
+| `--nvme-moe-rebuild` | Force rebuild of the cached `.gxnvme` Tier-4 expert store. |
 | `--cpu-moe-threads <N>` | CPU-MoE worker count override. |
-| `--cpu-moe-skip-core0` | Reserve physical Core 0 for OS/HIP/session threads (`GX_CPU_MOE_SKIP_CORE0=1`). Measured `-3.73%` median decode in the `v0.1.2` A/B; opt-in, off by default. |
+| `--cpu-moe-skip-core0` | Reserve physical Core 0 for OS/HIP/session threads (`GX_CPU_MOE_SKIP_CORE0=1`). Opt-in, off by default. |
 | `--prefill-chunk <N>` | Chunk width for the chunked WMMA prefill path (values `< 32` keep the T<=8 sequential prefill). |
 
 ### Execution and diagnostics
@@ -66,24 +73,29 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 | `--qsa-indexer <0|1>` | Enable or disable the QSA block-indexer attention path. |
 | `--mtp-selftest` | MTP parity self-test. |
 | `--mtp-parity <N>` | Greedy vs. speculative parity over `--eval-file` (requires `--eval-file`). |
-| `--temp F`, `--top-k N`, `--top-p F`, `--min-p F`, `--seed N` | Sampling controls. There is no `--presence-penalty` CLI flag in `v0.1.2`. |
+| `--temp F`, `--top-k N`, `--top-p F`, `--min-p F`, `--seed N` | Sampling controls. There is no `--presence-penalty` CLI flag in `v0.2.0`. |
 | `--draft-vocab <path>` | Trimmed lossless draft-vocabulary file for speculative decoding. |
 | `--treewy` | Enable the opt-in TreeWY comb-tree verifier. |
+| `--burst`, `--burst-exact` | Enable opt-in `PfBurst` `T=64–128` lossless WMMA file-edit verification (`GX_BURST_EXACT=1`; default OFF, `--no-burst` disables). |
+| `--max-batch <N>` | Continuous batching slot count for `--serve` (`B=1` uses full `DFlash-2 + SAM`; `B>=2` runs concurrent batched decode with chunked-prefill interleaving). |
 | `--cal-text FILE --cal-tokens N --cal-experts OUT.cal` | Capture expert-hotness calibration from a text corpus and write an Ostinato `.cal` profile. `--cal-tokens` defaults to `4096`. |
 | `--cal-load CAL` | Load a `.cal` profile for planning without changing residency. |
 | `--ep-maxcut` | Solve the balanced 2-way EP2 partition from the loaded calibration. Requires `--ostinato` or `--cal-load`. |
 | `--ep-balance-eval <text>` | Run the EP2 balance evaluation over a text file. |
 | `--serve [HOST:]PORT` | Start the OpenAI-compatible HTTP server (default `127.0.0.1:8090` when the port is omitted). |
 | `--kv-guard-selftest` | Standalone whole-disk OS-drive / filesystem guard tests; no weights needed. `--kv-guard-selftest-allow <dir>` supplies a live acceptance directory. |
-| `--kv-nvme-selftest` | Multi-session RAM/NVMe checkpoint parity and switch-latency self-test. |
-| `--cpu-moe-selftest` | Cold-expert CPU dot unit gate (AVX-512 or scalar with `GX_CPU_MOE_NO_AVX512=1`). |
+| `--kv-nvme-selftest` | Multi-session RAM/NVMe checkpoint parity, switch-latency, and auto-pruning self-test. |
+| `--nvme-p2p-selftest <dir>` | Unified `INvmeTransport` 12/12 self-test (`HipFile` P2P + `io_uring` + 256 MiB CRC32). |
+| `--batch-selftest` | Continuous batching `B=4` mixed-`DICE` `DIFF=0` and slot-reuse self-test. |
+| `--cuda-moe-selftest` | CUDA static expert sidecar parity self-test (requires `--cuda-moe` + `build/libgx_cuda_moe.so`). |
+| `--cpu-moe-selftest` | Cold-expert CPU dot unit gate (`AVX-512`, `AVX2` with `GX_CPU_MOE_FORCE_AVX2=1`, or scalar with `GX_CPU_MOE_NO_AVX512=1 GX_CPU_MOE_NO_AVX2=1`). |
 | `--iq-kquant-selftest` | GPU native quant unit gate. |
 | `--serve-selftest` | HTTP server and Tail-Replay prefix-reuse self-test. |
 | `--tok-selftest` | Tokenizer self-test (needs only `--model` metadata). |
 | `--eval-file FILE --eval-out FILE --eval-gen N` | Evaluation harness: `<tag>|<ids>` input lines, `<tag>|<generated ids>` output lines. |
 | `--help`, `-h` | Print usage and the compile-time `TP` / layer / `kMaxT` values. |
 
-Environment overrides useful for testing: `GX_CPU_MOE_NO_AVX512=1` forces the portable scalar CPU-MoE path; `GX_CPU_MOE_CORES` sets explicit CPU affinity; `GX_CPU_NO_PIN=1` disables pinning; `GX_KV_T3_TIMEOUT_US` changes the pager watchdog (default 10 s, minimum 10 ms); `GX_KV_ALLOW_SMALL_FS=1` lowers the 4 GiB KV free-space floor to 1 MiB for tests; `GX_BP4_LMHEAD=0` disables bit-plane `lm_head` pruning; `GX_SPEC_SAM=0` / `GX_DF2_SAM=0` disable SAM drafting; `GX_PREFLIGHT_SIM_*` simulate preflight failures.
+Environment overrides useful for testing: `GX_CPU_MOE_FORCE_AVX2=1` forces the AVX2 CPU-MoE path; `GX_CPU_MOE_NO_AVX512=1 GX_CPU_MOE_NO_AVX2=1` forces the portable scalar path; `GX_CPU_MOE_MMAP=0` disables zero-copy cold-expert `mmap`; `GX_CUDA_MOE_OVF_AWARE=1` prioritizes DDR5-only experts ahead of CUDA-resident experts during overflow promotion; `GX_NVME_MOE_FORCE_URING=1` forces Branch A `io_uring` bounce instead of `HipFile` P2P for `--nvme-moe`; `GX_PF_PIN_TILE_MIB` tunes tiled `PfPinDmaPipe` pinned DMA slots (default `128 MiB/slot`); `GX_KV_LAZY_OPEN=1` (default ON) enables lazy cold-session open for spilled NVMe sessions; `GX_CPU_MOE_CORES` sets explicit CPU affinity; `GX_CPU_NO_PIN=1` disables pinning; `GX_KV_T3_TIMEOUT_US` changes the pager watchdog (default 10 s, minimum 10 ms); `GX_KV_ALLOW_SMALL_FS=1` lowers the 4 GiB KV free-space floor to 1 MiB for tests; `GX_BP4_LMHEAD=0` disables bit-plane `lm_head` pruning; `GX_SPEC_SAM=0` / `GX_DF2_SAM=0` disable SAM drafting; `GX_PREFLIGHT_SIM_*` simulate preflight failures.
 
 ### Speculative decoding flags
 
@@ -135,7 +147,7 @@ On `TP=2`, `950K`–`1M` of `nvfp4` KV (`~2.8 GiB/card`) and `int8` KV (`~4.95 G
   --serve 127.0.0.1:8090
 ```
 
-### `Qwen3.8-Flash-Next` `UD-Q4_K_XL` (`TP=2`, int8 KV, Ostinato)
+### `Qwen3.8-Flash-Next` `UD-Q4_K_XL` (`TP=2`, int8 KV, Ostinato, optional CUDA sidecar)
 
 ```sh
 ./build/gfx11-qfn-tp2 \
@@ -143,13 +155,14 @@ On `TP=2`, `950K`–`1M` of `nvfp4` KV (`~2.8 GiB/card`) and `int8` KV (`~4.95 G
   --ostinato /path/to/cal/qfn_udq4kxl.cal \
   --dflash2 /path/to/models/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf \
   --mode sdot4 --hc-quant q8 --kv int8 --prefill-chunk 2048 --spec 7 \
-  --cpu-moe-cold --qsa-indexer 1 \
-  --max-context 262144 --kv-resident 40960 \
+  --cpu-moe-cold --qsa-indexer 1 --max-context 262144 \
   --kv-auto /mnt/nvme_scratch/gfx11-kv \
   --serve 127.0.0.1:8090
+# Add --cuda-moe (with build/libgx_cuda_moe.so built) to offload cold experts to a secondary NVIDIA GPU
+# For heavy quants exceeding DDR5 (e.g., UD-Q6_K_XL without a sidecar), add --nvme-moe /mnt/nvme_scratch/gfx11-t4
 ```
 
-`UD-Q4_K_XL` is a 4-shard checkpoint; `--model` with shard 1 discovers shards `1..4`. `--kv nvfp4` is rejected on QFN. For a DRAM-only live KV (no SSD scratch), replace `--kv-auto DIR` with `--kv-dram-only --kv-dram-mib <M>`; the engine checks `MemAvailable` and aborts at startup if the budget does not fit.
+`UD-Q4_K_XL` is a 4-shard checkpoint; `--model` with shard 1 discovers shards `1..4`. `--kv nvfp4` is rejected on QFN. With `--cpu-moe-mmap` (default ON), static cold experts read directly from mapped GGUF shards without copying into anonymous RAM. For DRAM-only live KV (no SSD scratch), replace `--kv-auto DIR` with `--kv-dram-only`. For continuous batching (`--max-batch 8`), use a pure-VRAM / unpaged context budget (e.g., `--max-context 16384` on `IQ3_S` or `8192` on `UD-Q4_K_XL` without `--kv-auto`).
 
 ### Ostinato calibration
 
@@ -230,8 +243,9 @@ Responses include:
 | `prefix_cache` | `live`, `reused` prompt-token counters. |
 | `prefill` | `wmma chunked (C=...)` when chunked WMMA prefill is active, otherwise `batched T<=8 (bit-exact)`. |
 | `tail_replay` | `slots`, `max_slots`, `stride`, `captures`, `hits`, `tokens_saved` for the Tail-Replay prefix cache. |
-| `kv_cache` | Session store state: `enabled`, `dir`, `sessions`, `saves`, `loads`, `hits`, `switches`, `ram_cache_enabled`, `ram_budget_bytes`, `ram_used_bytes`, `ram_hits`, `disk_hits`, `disk_reads`, `ram_evictions`, `async_pending`, `async_flushed`, `io_err`, `direct_io`, `kvdat_bytes_written`, `meta_bytes_written`, `disk_bytes`, `pages_reused`, `pages_written`, `last_save_ms`, `last_load_ms`, `last_load_source` (`ram` or `disk`). |
+| `kv_cache` | Session store state: `enabled`, `dir`, `sessions`, `saves`, `loads`, `hits`, `switches`, `ram_cache_enabled`, `ram_budget_bytes`, `ram_used_bytes`, `ram_hits`, `disk_hits`, `disk_reads`, `ram_evictions`, `async_pending`, `async_flushed`, `io_err`, `direct_io`, `kvdat_bytes_written`, `meta_bytes_written`, `disk_bytes`, `pages_reused`, `pages_written`, `last_save_ms`, `last_load_ms`, `last_load_source` (`ram` or `disk`), plus lazy auto-pruning fields `disk_budget_bytes`, `ttl_days`, `pruned_sessions`, `pruned_bytes`. |
 | `kv_tier3` | Live KV pager counters: `enabled`, `dram_only`, `t2_dram_hits`, `t3_nvme_reads`, `flushes` (alias of `t3_flushes`), `t3_flushes`, `t2_dram_flushes`, `t3_flushes_nvme`, `pwrite_calls`, `pwrite_bytes`, `dup_writes`, `io_err`. |
+| `batch` | Continuous batching telemetry (when `--max-batch > 1`): `active_slots`, `total_t1_steps`, `total_batch_steps`, `total_prefill_chunks`, `total_cancelled`. |
 
 All counters are summed across ranks for the pager; `io_err` is non-zero if any rank latched an error.
 

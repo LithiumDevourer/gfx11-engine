@@ -25,6 +25,7 @@ namespace gx {
 namespace ost {
 
 static constexpr uint32_t kCalMagic   = 0x314C4345u;  // "ECL1"
+static constexpr uint32_t kStrpMagic  = 0x50525453u;  // "STRP" (Stage 3C offline expert-ranking profile)
 static constexpr uint32_t kCalVersion = 1u;
 static constexpr int      kMaxLayers  = gx::ActiveSpec::kLayers;
 static constexpr int      kNExperts   = gx::ActiveSpec::kNExperts;
@@ -47,7 +48,11 @@ struct CalStats {
     bool valid() const {
         return nlayers > 0 && nlayers <= kMaxLayers &&
                hits.size() == (size_t)nlayers * kNExperts &&
-               coact.size() == (size_t)nlayers * kNExperts * kNExperts;
+               (coact.empty() || coact.size() == (size_t)nlayers * kNExperts * kNExperts);
+    }
+
+    bool has_coact() const {
+        return nlayers > 0 && coact.size() == (size_t)nlayers * kNExperts * kNExperts;
     }
 
     // Record `nt` tokens of top-10 global expert IDs (`ids[t*10 + k]`) for layer `L`.
@@ -78,34 +83,113 @@ struct CalStats {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
         uint32_t hdr[4] = {kCalMagic, kCalVersion, (uint32_t)nlayers, (uint32_t)kNExperts};
+        const size_t n_co = (size_t)nlayers * kNExperts * kNExperts;
         bool ok = (std::fwrite(hdr, sizeof(uint32_t), 4, f) == 4) &&
                   (std::fwrite(&tokens, sizeof(uint64_t), 1, f) == 1) &&
-                  (std::fwrite(hits.data(), sizeof(uint64_t), hits.size(), f) == hits.size()) &&
-                  (std::fwrite(coact.data(), sizeof(uint32_t), coact.size(), f) == coact.size());
+                  (std::fwrite(hits.data(), sizeof(uint64_t), hits.size(), f) == hits.size());
+        if (ok) {
+            if (coact.size() == n_co) {
+                ok = (std::fwrite(coact.data(), sizeof(uint32_t), n_co, f) == n_co);
+            } else {
+                // Zero-fill coact section when saving a hits-only/post-release/STRP profile as ECL1.
+                std::vector<uint32_t> z((size_t)kNExperts * kNExperts, 0u);
+                for (int L = 0; L < nlayers && ok; ++L)
+                    ok = (std::fwrite(z.data(), sizeof(uint32_t), z.size(), f) == z.size());
+            }
+        }
         std::fclose(f);
         return ok;
     }
 
-    bool load(const std::string& path) {
+    // Stage 3C: Auto-detect ECL1 (.cal) and STRP (ranked (layer, expert) offline profile) formats.
+    bool load(const std::string& path, bool* is_strp_out = nullptr) {
+        if (is_strp_out) *is_strp_out = false;
         FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return false;
-        uint32_t hdr[4] = {0, 0, 0, 0};
-        uint64_t tok = 0;
-        if (std::fread(hdr, sizeof(uint32_t), 4, f) != 4 ||
-            std::fread(&tok, sizeof(uint64_t), 1, f) != 1 ||
-            hdr[0] != kCalMagic || hdr[1] != kCalVersion ||
-            hdr[2] == 0 || hdr[2] > (uint32_t)kMaxLayers ||
-            hdr[3] != (uint32_t)kNExperts) {
+        uint32_t magic = 0;
+        if (std::fread(&magic, sizeof(uint32_t), 1, f) != 1) {
             std::fclose(f);
             return false;
         }
-        init((int)hdr[2]);
-        tokens = tok;
-        const bool ok =
-            (std::fread(hits.data(), sizeof(uint64_t), hits.size(), f) == hits.size()) &&
-            (std::fread(coact.data(), sizeof(uint32_t), coact.size(), f) == coact.size());
+        if (magic == kCalMagic) {
+            uint32_t hdr[3] = {0, 0, 0};
+            uint64_t tok = 0;
+            if (std::fread(hdr, sizeof(uint32_t), 3, f) != 3 ||
+                std::fread(&tok, sizeof(uint64_t), 1, f) != 1 ||
+                hdr[0] != kCalVersion ||
+                hdr[1] == 0 || hdr[1] > (uint32_t)kMaxLayers ||
+                hdr[2] != (uint32_t)kNExperts) {
+                std::fclose(f);
+                return false;
+            }
+            init((int)hdr[1]);
+            tokens = tok;
+            const bool ok =
+                (std::fread(hits.data(), sizeof(uint64_t), hits.size(), f) == hits.size()) &&
+                (std::fread(coact.data(), sizeof(uint32_t), coact.size(), f) == coact.size());
+            std::fclose(f);
+            return ok;
+        }
+        if (magic == kStrpMagic) {
+            uint32_t shdr[5] = {0, 0, 0, 0, 0};  // ver, nl, ne, want, n_ranked
+            if (std::fread(shdr, sizeof(uint32_t), 5, f) != 5 ||
+                shdr[0] != 1u ||
+                shdr[1] == 0 || shdr[1] > (uint32_t)kMaxLayers ||
+                shdr[2] != (uint32_t)kNExperts ||
+                shdr[4] == 0 || shdr[4] > (uint32_t)shdr[1] * (uint32_t)kNExperts * 4u) {
+                std::fclose(f);
+                return false;
+            }
+            const int nl = (int)shdr[1];
+            const uint32_t n_ranked = shdr[4];
+            std::vector<uint16_t> pairs((size_t)n_ranked * 2u);
+            if (std::fread(pairs.data(), sizeof(uint16_t), pairs.size(), f) != pairs.size()) {
+                std::fclose(f);
+                return false;
+            }
+            std::fclose(f);
+            nlayers = nl;
+            tokens = (uint64_t)n_ranked;
+            hits.assign((size_t)nl * kNExperts, 0ull);
+            coact.clear();
+            coact.shrink_to_fit();
+            for (uint32_t rk = 0; rk < n_ranked; ++rk) {
+                const uint16_t L = pairs[(size_t)rk * 2u];
+                const uint16_t e = pairs[(size_t)rk * 2u + 1u];
+                if ((int)L < nl && (int)e < kNExperts) {
+                    uint64_t& dst = hits[(size_t)L * kNExperts + (size_t)e];
+                    if (dst == 0ull) dst = (uint64_t)(n_ranked - rk);
+                }
+            }
+            if (is_strp_out) *is_strp_out = true;
+            return true;
+        }
         std::fclose(f);
-        return ok;
+        return false;
+    }
+
+    // Stage 3C: Blend another CalStats (ECL1 or STRP) into this profile, normalizing total hit mass
+    // so STRP rank-weights and ECL1 hit counts combine cleanly under `weight` (default 1.0).
+    bool merge_from(const CalStats& other, double weight = 1.0) {
+        if (!valid() || !other.valid() || nlayers != other.nlayers || weight <= 0.0) return false;
+        double sum_a = 0.0, sum_b = 0.0;
+        for (uint64_t v : hits) sum_a += (double)v;
+        for (uint64_t v : other.hits) sum_b += (double)v;
+        if (sum_b <= 0.0) return true;
+        const double scale = (sum_a > 0.0) ? (weight * (sum_a / sum_b)) : weight;
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const uint64_t add = (uint64_t)std::llround((double)other.hits[i] * scale);
+            hits[i] += add;
+        }
+        if (has_coact() && other.has_coact()) {
+            for (size_t i = 0; i < coact.size(); ++i) {
+                const uint64_t add = (uint64_t)std::llround((double)other.coact[i] * scale);
+                const uint64_t tot = (uint64_t)coact[i] + add;
+                coact[i] = (tot > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)tot;
+            }
+        }
+        tokens += other.tokens;
+        return true;
     }
 };
 
@@ -146,7 +230,7 @@ static inline Ep2Plan make_identity_ep2(int nlayers) {
 // order; if false, preserve ascending global ID order.
 static inline Ep2Plan solve_ep2_maxcut(const CalStats& cal, bool sort_hot_first = true) {
     Ep2Plan P = make_identity_ep2(cal.nlayers);
-    if (!cal.valid()) return P;
+    if (!cal.valid() || !cal.has_coact()) return P;
     P.use_maxcut = true;
 
     double total_edges_all = 0.0;

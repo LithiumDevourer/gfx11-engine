@@ -27,6 +27,7 @@ SELF_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 # ---- public docs/scaffolding (this repo, fall back to source checkout) ----
 PUBLIC_FILES=(
   "README.md:README.md"
+  "CHANGELOG.md:CHANGELOG.md"
   "LICENSE:LICENSE"
   "CONTRIBUTING.md:CONTRIBUTING.md"
   "THIRD_PARTY_NOTICES.md:THIRD_PARTY_NOTICES.md"
@@ -37,11 +38,12 @@ PUBLIC_FILES=(
   "docs/BENCHMARKS.md:docs/BENCHMARKS.md"
   "docs/ARCHITECTURE.md:docs/ARCHITECTURE.md"
   "docs/ROADMAP.md:docs/ROADMAP.md"
-  "docs/assets/stage_anatomy_v012.png:docs/assets/stage_anatomy_v012.png"
-  "docs/assets/stage_anatomy_v012.svg:docs/assets/stage_anatomy_v012.svg"
+  "docs/assets/stage_anatomy_v020.png:docs/assets/stage_anatomy_v020.png"
+  "docs/assets/stage_anatomy_v020.svg:docs/assets/stage_anatomy_v020.svg"
   ".github/ISSUE_TEMPLATE/bug_report.md:.github/ISSUE_TEMPLATE/bug_report.md"
   "AGENTS.md:AGENTS.md"
   "tools/build_tp2_fast.sh:tools/build_tp2_fast.sh"
+  "tools/build_cuda_moe.sh:tools/build_cuda_moe.sh"
   "tools/commit_gate.sh:tools/commit_gate.sh"
   "tools/readelf_desc.py:tools/readelf_desc.py"
   "tools/tok.py:tools/tok.py"
@@ -51,6 +53,7 @@ PUBLIC_FILES=(
 # ---- engine source file (from the private checkout only) -----------------
 SOURCE_FILES=(
   "tests/test_tp2_fast.hip:tests/test_tp2_fast.hip"
+  "tests/test_cu_moe_standalone.cpp:tests/test_cu_moe_standalone.cpp"
 )
 
 # ---- source directories (recursively, text/source only) -------------------
@@ -136,7 +139,7 @@ for item in "${OPTIONAL_DIRS[@]}"; do
   fi
 done
 
-chmod +x "$OUT/tools/export_public.sh" 2>/dev/null || true
+chmod +x "$OUT/tools/"*.sh 2>/dev/null || true
 
 # ---- leak scan -------------------------------------------------------------
 # Supply a newline-separated regex pattern file via GX_LEAK_PATTERNS_FILE to

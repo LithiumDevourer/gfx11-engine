@@ -24,7 +24,9 @@
 #include "prefill/prefill_s503_fast.hip"      // Stage 8 §50.3: 35B prefill overhaul (QFN untouched)
 #include "prefill/ple_iouring.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <unistd.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1099,6 +1101,9 @@ struct PfQsa {
     int* pair_uid = nullptr;        // [(kSub+1)/2][2 * kIdxW]
     uint8_t* pair_ufl = nullptr;    // [(kSub+1)/2][2 * kIdxW]
     int* pair_un = nullptr;         // [(kSub+1)/2]
+    // Stage 6 Wave 6.4: head-major FP16 Q buffer for 64x128 long-context WMMA scorer (<= 1 MiB, nbmax >= 16384 only)
+    __half* ik16 = nullptr;
+    int ik16_stride = 0;
     int nbmax = 0;
     int score_rows = 0;  // 45.7l: rows actually allocated in `score` (== sub_cap)
     int sub_cap = 0;     // 45.7l: runtime sub-block width in tokens (<= score_rows)
@@ -1117,6 +1122,8 @@ static void pf_qsa_free(PfQsa& Q) {
     if (Q.pair_uid) { hipFree(Q.pair_uid); Q.pair_uid = nullptr; }
     if (Q.pair_ufl) { hipFree(Q.pair_ufl); Q.pair_ufl = nullptr; }
     if (Q.pair_un)  { hipFree(Q.pair_un);  Q.pair_un  = nullptr; }
+    if (Q.ik16)     { hipFree(Q.ik16);     Q.ik16     = nullptr; }
+    Q.ik16_stride = 0;
     Q.nbmax = 0;
     Q.score_rows = 0;
     Q.sub_cap = 0;
@@ -1174,6 +1181,14 @@ static bool pf_qsa_alloc(PfQsa& Q, int Ccap, int nbmax, hipStream_t s, bool kv_i
         }
     }
     Q.nbmax = nbmax > 0 ? nbmax : 1;
+    if (ok && Q.nbmax >= 16384) {
+        const int istr = (rows + 15) & ~15;
+        __half* p16 = nullptr;
+        if (hipMalloc(&p16, (size_t)4 * (size_t)istr * 128u * sizeof(__half)) == hipSuccess && p16) {
+            Q.ik16 = p16;
+            Q.ik16_stride = istr;
+        }
+    }
     al((void**)&Q.score, (size_t)rows * Q.nbmax * 4, "score");
     al((void**)&Q.sel2_hist, gx::pf_idx::pf_idx_sel2_hist_elems(rows) * 4, "sel2_hist");
     al((void**)&Q.sel2_meta, gx::pf_idx::pf_idx_sel2_meta_elems(rows) * 4, "sel2_meta");
@@ -2359,17 +2374,129 @@ static inline void pf_set_ex_host_layers(int r, const int* nhost_l, int nlayers)
     for (int L = nlayers; L < 64; ++L) g_pf_nhost_l[r][L] = 0;
     g_pf_nhost[r] = mx;
 }
-// §45.2: plain-CPU-RAM cold experts.  A non-null host_cpu means the layers' LH.ex_host pointers
-// are null (0 B GPU-pinned cold pool) and the stager must pull the layer block out of the
-// harness's posix_memalign pool instead.  H2D from plain RAM is legal and never faults `gcvm`.
+// §45.2 + Stage 3A: plain-CPU-RAM or zero-copy read-only GGUF mmap cold experts.
+// A non-null host_cpu OR g_pf_mmap_on[r]==true means LH.ex_host is null (0 B GPU-pinned cold pool)
+// and the stager pulls each layer's cold experts via PfPinDmaPipe into R.dma_buf[r].
+struct PfMmapLayer {
+    const uint8_t* g_ptr = nullptr;
+    const uint8_t* u_ptr = nullptr;
+    const uint8_t* d_ptr = nullptr;
+    int g_fd = -1, u_fd = -1, d_fd = -1;
+    int64_t g_off = 0, u_off = 0, d_off = 0;
+};
 static const void* g_pf_cpu_host[2] = {nullptr, nullptr};
 static const int64_t* g_pf_host_off[2] = {nullptr, nullptr};
+static bool g_pf_mmap_on[2] = {false, false};
+static PfMmapLayer g_pf_mmap_lay[64];
+static const uint16_t* g_pf_mmap_slot_ge[2] = {nullptr, nullptr};
 static inline void pf_set_ex_cpu_host(int r, const void* host_cpu, const int64_t* host_off,
                                       int nlayers) {
     if (r < 0 || r > 1) return;
     g_pf_cpu_host[r] = host_cpu;
     g_pf_host_off[r] = host_off;
     (void)nlayers;
+}
+static inline void pf_set_ex_cpu_mmap(int r, bool on, const PfMmapLayer* lays,
+                                      const uint16_t* slot_ge, int nlayers) {
+    if (r < 0 || r > 1) return;
+    g_pf_mmap_on[r] = on;
+    g_pf_mmap_slot_ge[r] = on ? slot_ge : nullptr;
+    if (on && lays) {
+        for (int L = 0; L < nlayers && L < 64; ++L) g_pf_mmap_lay[L] = lays[L];
+    }
+}
+static inline void pf_pread_all(int fd, void* dst, size_t nb, int64_t off) {
+    size_t got = 0;
+    while (got < nb) {
+        const ssize_t n = ::pread(fd, (uint8_t*)dst + got, nb - got, (off_t)(off + (int64_t)got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+}
+static inline bool pf_mmap_use_memcpy() {
+    static const bool v = []() {
+        const char* e = std::getenv("GX_PF_MMAP_MEMCPY");
+        return (e != nullptr && e[0] == '1');
+    }();
+    return v;
+}
+static inline int pf_mmap_pack_threads() {
+    static const int v = []() {
+        const char* e = std::getenv("GX_PF_MMAP_THREADS");
+        if (e && *e) {
+            const int n = std::atoi(e);
+            if (n >= 1 && n <= 8) return n;
+        }
+        return 4;
+    }();
+    return v;
+}
+static inline void pf_pack_mmap_slice(const Engine& E, int c, int L, void* dst, int hs0, int count) {
+    if (!dst || count <= 0 || hs0 < 0 || L < 0 || L >= 64 || !g_pf_mmap_slot_ge[c]) return;
+    const gx::tp2::LayerAddr& LH = E.c[c].lay_h[(size_t)L];
+    const int64_t gb = LH.ex_gb, ub = LH.ex_ub, db = LH.ex_db;
+    const int64_t st = gb + ub + db;
+    const PfMmapLayer& ML = g_pf_mmap_lay[L];
+    const uint16_t* sge = g_pf_mmap_slot_ge[c] + (size_t)L * gx::ActiveSpec::kLocExp;
+    struct GeHs { uint16_t ge; uint16_t local_idx; };
+    GeHs ord[gx::ActiveSpec::kLocExp];
+    const int max_c = gx::ActiveSpec::kLocExp - hs0;
+    const int n = (count <= max_c) ? count : max_c;
+    if (n <= 0) return;
+    for (int i = 0; i < n; ++i) ord[i] = {sge[hs0 + i], (uint16_t)i};
+    std::sort(ord, ord + n, [](const GeHs& a, const GeHs& b) { return a.ge < b.ge; });
+    uint8_t* out = (uint8_t*)dst;
+    const bool use_pread = (!pf_mmap_use_memcpy() && ML.g_fd >= 0 && ML.u_fd >= 0 && ML.d_fd >= 0);
+    const int total = 3 * n;
+    std::atomic<int> next_task{0};
+    auto worker = [&]() {
+        while (true) {
+            const int t = next_task.fetch_add(1, std::memory_order_relaxed);
+            if (t >= total) break;
+            const int m = t / n;
+            const int i = t - m * n;
+            const int64_t ge = (int64_t)ord[i].ge;
+            uint8_t* base_out = out + (size_t)ord[i].local_idx * (size_t)st;
+            if (m == 0) {
+                if (use_pread) pf_pread_all(ML.g_fd, base_out, (size_t)gb, ML.g_off + ge * gb);
+                else std::memcpy(base_out, ML.g_ptr + (size_t)ge * (size_t)gb, (size_t)gb);
+            } else if (m == 1) {
+                if (use_pread) pf_pread_all(ML.u_fd, base_out + (size_t)gb, (size_t)ub, ML.u_off + ge * ub);
+                else std::memcpy(base_out + (size_t)gb, ML.u_ptr + (size_t)ge * (size_t)ub, (size_t)ub);
+            } else {
+                if (use_pread) pf_pread_all(ML.d_fd, base_out + (size_t)(gb + ub), (size_t)db, ML.d_off + ge * db);
+                else std::memcpy(base_out + (size_t)(gb + ub), ML.d_ptr + (size_t)ge * (size_t)db, (size_t)db);
+            }
+        }
+    };
+    const int req = pf_mmap_pack_threads();
+    const int nth = (n >= 8 && req > 1) ? std::min(req, total) : 1;
+    if (nth <= 1) {
+        worker();
+    } else {
+        std::thread ths[7];
+        for (int ti = 0; ti < nth - 1; ++ti) ths[ti] = std::thread(worker);
+        worker();
+        for (int ti = 0; ti < nth - 1; ++ti) ths[ti].join();
+    }
+}
+static inline void pf_pack_mmap_layer(const Engine& E, int c, int L, void* dst, int nhl) {
+    pf_pack_mmap_slice(E, c, L, dst, 0, nhl);
+}
+static inline size_t pf_pin_tile_bytes() {
+    static const size_t v = []() -> size_t {
+        const char* e = std::getenv("GX_PF_PIN_TILE_MIB");
+        if (e && *e) {
+            const int m = std::atoi(e);
+            return (m <= 0) ? 0u : (size_t)m * (1024u * 1024u);
+        }
+        return 128u * 1024u * 1024u;  // Stage 6.5: 128 MiB/slot (512 MiB total vs 3.15 GiB on Q6_K_XL)
+    }();
+    return v;
 }
 // Ã‚Â§45.1: calibration tap (rank 0 only, while a CalStats sink is installed).
 static gx::ost::CalStats* g_pf_cal = nullptr;
@@ -2422,9 +2549,10 @@ struct PfRun {
     hipStream_t dma_st[2] = {nullptr, nullptr};
     hipEvent_t dma_ready[2] = {nullptr, nullptr};
     hipEvent_t dma_free[2] = {nullptr, nullptr};
-    // Wave 3E: 2-slot pinned host bounce ring for --cpu-moe-cold (0 extra VRAM, ~140-280 MiB
-    // pinned RAM/card) so hipMemcpyAsync on R.dma_st[r] is truly non-blocking & dual-card concurrent.
+    // Wave 3E + Stage 6.5: 2-slot tiled pinned host bounce ring for --cpu-moe-cold (0 extra VRAM,
+    // capped at 128 MiB/slot = 256 MiB/card by default -> reclaims ~2.65 GiB DDR5 on UD-Q6_K_XL).
     void* dma_pin[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    size_t dma_pin_bytes[2] = {0, 0};
     hipEvent_t dma_pin_done[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     int ar_slot;
     PfLm Lm;                 // 45.6c layer-major super-window state
@@ -2594,6 +2722,7 @@ static void pf_run_free(PfRun& R) {
             if (R.dma_pin_done[r][sl]) { hipEventDestroy(R.dma_pin_done[r][sl]); R.dma_pin_done[r][sl] = nullptr; }
             if (R.dma_pin[r][sl]) { hipHostFree(R.dma_pin[r][sl]); R.dma_pin[r][sl] = nullptr; }
         }
+        R.dma_pin_bytes[r] = 0;
         if (R.ar_st[r]) { (void)hipStreamSynchronize(R.ar_st[r]); hipStreamDestroy(R.ar_st[r]); R.ar_st[r] = nullptr; }
         for (int sl = 0; sl < 4; ++sl) {
             if (R.ar_ready[sl][r]) { hipEventDestroy(R.ar_ready[sl][r]); R.ar_ready[sl][r] = nullptr; }
@@ -2690,7 +2819,8 @@ static bool pf_run_alloc(PfRun& R, Engine& E, int Ccap) {
         // race (the wait was guarded by `L > 0`), fixed in 44.49; the three missing controls
         // (IQ3_S C=512 adapt-0 x2, v3.1 C=512, IQ3_S C=4096) all hit 3/3 in 44.50.
         // GX_PF_NO_DMA=1 reverts to the zero-copy mapped-host path.
-        const bool dma_opt_in = (g_pf_cpu_host[r] != nullptr) || !pf_env_on("GX_PF_NO_DMA");
+        const bool cpu_cold = (g_pf_cpu_host[r] != nullptr) || g_pf_mmap_on[r];
+        const bool dma_opt_in = cpu_cold || !pf_env_on("GX_PF_NO_DMA");
         if (dma_opt_in && g_pf_nhost[r] > 0 && g_pf_stride_max[r] > 0) {
             const size_t db = (size_t)g_pf_nhost[r] * (size_t)g_pf_stride_max[r];
             if (hipMalloc(&R.dma_buf[r], db) == hipSuccess) {
@@ -2704,10 +2834,14 @@ static bool pf_run_alloc(PfRun& R, Engine& E, int Ccap) {
                 } else {
                     std::printf("prefill: card %d async expert DMA buffer %.1f MiB (%d host experts)\n",
                                 r, db / 1048576.0, g_pf_nhost[r]);
-                    if (g_pf_cpu_host[r] != nullptr && !pf_env_on("GX_PF_NO_PIN_DMA")) {
+                    if (cpu_cold && !pf_env_on("GX_PF_NO_PIN_DMA")) {
+                        const size_t pin_cap = pf_pin_tile_bytes();
+                        const size_t pbytes = (pin_cap > 0u && db > pin_cap)
+                                                  ? std::max(pin_cap, (size_t)g_pf_stride_max[r])
+                                                  : db;
                         bool pin_ok = true;
                         for (int sl = 0; sl < 2; ++sl) {
-                            if (hipHostMalloc(&R.dma_pin[r][sl], db, hipHostMallocDefault) != hipSuccess ||
+                            if (hipHostMalloc(&R.dma_pin[r][sl], pbytes, hipHostMallocDefault) != hipSuccess ||
                                 hipEventCreateWithFlags(&R.dma_pin_done[r][sl], hipEventDisableTiming) != hipSuccess) {
                                 pin_ok = false;
                                 break;
@@ -2719,17 +2853,19 @@ static bool pf_run_alloc(PfRun& R, Engine& E, int Ccap) {
                                 if (R.dma_pin_done[r][sl]) { hipEventDestroy(R.dma_pin_done[r][sl]); R.dma_pin_done[r][sl] = nullptr; }
                                 if (R.dma_pin[r][sl]) { hipHostFree(R.dma_pin[r][sl]); R.dma_pin[r][sl] = nullptr; }
                             }
+                            R.dma_pin_bytes[r] = 0;
                             std::printf("prefill: card %d pinned DMA bounce unavailable (2x%.1f MiB), using pageable H2D\n",
-                                        r, db / 1048576.0);
+                                        r, pbytes / 1048576.0);
                         } else {
-                            std::printf("prefill: card %d async pinned DMA bounce 2x%.1f MiB (0 extra VRAM)\n",
-                                        r, db / 1048576.0);
+                            R.dma_pin_bytes[r] = pbytes;
+                            std::printf("prefill: card %d async pinned DMA bounce 2x%.1f MiB%s (0 extra VRAM)\n",
+                                        r, pbytes / 1048576.0, (pbytes < db) ? " tiled" : "");
                         }
                     }
                 }
             } else {
                 (void)hipGetLastError();
-                if (g_pf_cpu_host[r] != nullptr) {
+                if (cpu_cold) {
                     std::printf("prefill: card %d FATAL: --cpu-moe-cold requires expert DMA buffer (%zu B)\n",
                                 r, db);
                     return false;
@@ -4477,13 +4613,36 @@ static bool pfc_qsa_sub_idx(PfRun& R, int r, const Args& A, int nt, int sb, int 
     }
     PFSTEP("qsa.idkapp");
     if (tok_n > 0) {
+        const int bend_max = std::min(nbmax, (pos + tok_off + tok_n + 3) >> 2);
+        static const bool use_idx_v2 = []() {
+            const char* e = std::getenv("GX_PF_IDX_V2");
+            return !(e && e[0] == '0');
+        }();
         if (pf_env_on("GX_PF_IDX_SCALAR")) {
-            k_pfc_idx_score_fast<<<dim3(tok_n, (nbmax + 31) / 32), 128, 0, s>>>(
+            k_pfc_idx_score_fast<<<dim3(tok_n, (std::max(1, bend_max) + 31) / 32), 128, 0, s>>>(
                 A.idx_pool, A.idx_dead, Q.ik + (int64_t)(sb + tok_off) * 512, nbmax,
                 pos + tok_off, tok_n, Q.score);
-        } else {   // 44.48: 16-token x 64-block WMMA tiles (exact LDS XOR swizzle)
+        } else if (use_idx_v2 && Q.ik16 != nullptr && bend_max >= 16384 && tok_n >= 64) {
+            // Stage 6 Wave 6.4: 0-ULP 64x128 WMMA scorer v2c (0 spills, 1.38x @512K, 1.44x @950K)
+            const int nt_str = (tok_n + 15) & ~15;
+            if (nt_str <= Q.ik16_stride) {
+                gx::pf_idx::k_pfc_idx_q_to_f16<<<dim3((unsigned)nt_str, 4u), 128, 0, s>>>(
+                    Q.ik + (int64_t)(sb + tok_off) * 512, Q.ik16, tok_n, nt_str);
+                gx::pf_idx::k_pfc_idx_score_wmma_v2_64x128<<<
+                    dim3((unsigned)((tok_n + 63) / 64), (unsigned)((bend_max + 127) / 128)),
+                    256, 0, s>>>(
+                    A.idx_pool, A.idx_dead, Q.ik + (int64_t)(sb + tok_off) * 512, Q.ik16,
+                    nt_str, nbmax, pos + tok_off, tok_n, Q.score);
+            } else {
+                gx::pf_idx::k_pfc_idx_score_wmma<<<dim3((unsigned)((tok_n + 15) / 16),
+                                                       (unsigned)((std::max(1, bend_max) + 63) / 64)),
+                                                  128, 0, s>>>(
+                    A.idx_pool, A.idx_dead, Q.ik + (int64_t)(sb + tok_off) * 512, nbmax,
+                    pos + tok_off, tok_n, Q.score);
+            }
+        } else {   // 44.48: 16-token x 64-block WMMA tiles (tight bend_max Y grid)
             gx::pf_idx::k_pfc_idx_score_wmma<<<dim3((unsigned)((tok_n + 15) / 16),
-                                                   (unsigned)((nbmax + 63) / 64)),
+                                                   (unsigned)((std::max(1, bend_max) + 63) / 64)),
                                               128, 0, s>>>(
                 A.idx_pool, A.idx_dead, Q.ik + (int64_t)(sb + tok_off) * 512, nbmax,
                 pos + tok_off, tok_n, Q.score);
@@ -6553,9 +6712,9 @@ static bool pfc_qsa_dp(Engine& E, PfRun& R, const Args A[2], int L, int nt, int 
     return true;
 }
 
-// Wave 3E: RAII double-buffered pinned host DMA pipe for --cpu-moe-cold (0 extra VRAM,
-// 0 cross-thread HIP API calls). Eliminates synchronous pageable hipMemcpyAsync stalls that
-// serialized Card 0/Card 1 PCIe H2D and blocked GPU overlap on IQ3_S / v3.1 prefill.
+// Wave 3E + Stage 6.5: RAII double-buffered tiled pinned host DMA pipe for --cpu-moe-cold
+// (0 extra VRAM, 0 cross-thread HIP API calls, capped at 128 MiB/slot -> reclaims ~2.65 GiB DDR5
+// on UD-Q6_K_XL while keeping IQ3_S on exact 1-tile behavior).
 struct PfPinDmaPipe {
     struct CardWorker {
         std::mutex mu;
@@ -6564,6 +6723,9 @@ struct PfPinDmaPipe {
         void* dst = nullptr;
         const void* src = nullptr;
         size_t nb = 0;
+        int layer = -1;
+        int hs0 = 0;
+        int cnt = 0;
         bool has_job = false;
         bool stop = false;
     };
@@ -6572,13 +6734,19 @@ struct PfPinDmaPipe {
     int NL = 0;
     bool active[2] = {false, false};
     bool pin_busy[2][2] = {{false, false}, {false, false}};
-    bool kicked[2][2] = {{false, false}, {false, false}};
+    uint32_t next_sl[2] = {0u, 0u};
+    bool pend_valid[2] = {false, false};
+    int pend_L[2] = {-1, -1};
+    int pend_hs0[2] = {0, 0};
+    int pend_cnt[2] = {0, 0};
+    int pend_sl[2] = {0, 0};
     CardWorker w[2];
 
     PfPinDmaPipe(Engine& e, PfRun& r, int nl) : E(e), R(r), NL(nl) {
         for (int c = 0; c < gx::ActiveSpec::kTP; ++c) {
             active[c] = (R.dma_buf[c] != nullptr && R.dma_pin[c][0] != nullptr &&
-                         R.dma_pin[c][1] != nullptr && g_pf_cpu_host[c] != nullptr);
+                         R.dma_pin[c][1] != nullptr && R.dma_pin_bytes[c] > 0u &&
+                         (g_pf_cpu_host[c] != nullptr || g_pf_mmap_on[c]));
             if (!active[c]) continue;
             w[c].th = std::thread([this, c]() {
                 CardWorker& cw = w[c];
@@ -6586,6 +6754,9 @@ struct PfPinDmaPipe {
                     void* d = nullptr;
                     const void* s = nullptr;
                     size_t n = 0;
+                    int lay_j = -1;
+                    int hs0_j = 0;
+                    int cnt_j = 0;
                     {
                         std::unique_lock<std::mutex> lk(cw.mu);
                         cw.cv.wait(lk, [&]() { return cw.has_job || cw.stop; });
@@ -6593,8 +6764,16 @@ struct PfPinDmaPipe {
                         d = cw.dst;
                         s = cw.src;
                         n = cw.nb;
+                        lay_j = cw.layer;
+                        hs0_j = cw.hs0;
+                        cnt_j = cw.cnt;
                     }
-                    if (d && s && n > 0) std::memcpy(d, s, n);
+                    if (g_pf_mmap_on[c]) {
+                        if (d && lay_j >= 0 && cnt_j > 0)
+                            pf_pack_mmap_slice(E, c, lay_j, d, hs0_j, cnt_j);
+                    } else if (d && s && n > 0) {
+                        std::memcpy(d, s, n);
+                    }
                     {
                         std::lock_guard<std::mutex> lk(cw.mu);
                         cw.has_job = false;
@@ -6618,49 +6797,118 @@ struct PfPinDmaPipe {
         }
     }
 
-    bool layer_bytes(int c, int L, const uint8_t*& esrc, size_t& nb) const {
-        if (L < 0 || L >= NL) return false;
+    int tile_exps(int c, int L) const {
+        if (L < 0 || L >= NL || L >= 64) return 0;
         const gx::tp2::LayerAddr& LH = E.c[c].lay_h[(size_t)L];
         const int64_t st = LH.ex_gb + LH.ex_ub + LH.ex_db;
-        const int nhl = (L < 64) ? g_pf_nhost_l[c][L] : 0;
-        if (nhl <= 0 || st <= 0) return false;
-        nb = (size_t)nhl * (size_t)st;
-        if (nb > R.dma_bytes[c]) return false;
-        esrc = (const uint8_t*)g_pf_cpu_host[c] +
-               (g_pf_host_off[c] ? g_pf_host_off[c][L] : 0);
-        return true;
+        const int nhl = g_pf_nhost_l[c][L];
+        if (nhl <= 0 || st <= 0) return 0;
+        const int max_e = (int)(R.dma_pin_bytes[c] / (size_t)st);
+        return std::min(nhl, std::max(1, max_e));
     }
 
-    void kick_layer(int c, int L) {
-        if (!active[c]) return;
-        const uint8_t* esrc = nullptr;
-        size_t nb = 0;
-        if (!layer_bytes(c, L, esrc, nb)) return;
-        const int sl = L & 1;
+    void kick_slice(int c, int L, int hs0) {
+        if (!active[c] || L < 0 || L >= NL || L >= 64) return;
+        const gx::tp2::LayerAddr& LH = E.c[c].lay_h[(size_t)L];
+        const int64_t st = LH.ex_gb + LH.ex_ub + LH.ex_db;
+        const int nhl = g_pf_nhost_l[c][L];
+        if (nhl <= 0 || st <= 0 || hs0 < 0 || hs0 >= nhl) return;
+        const int cnt = std::min(nhl - hs0, tile_exps(c, L));
+        const size_t nb = (size_t)cnt * (size_t)st;
+        if ((size_t)(hs0 + cnt) * (size_t)st > R.dma_bytes[c] || nb > R.dma_pin_bytes[c]) return;
+        const int sl = (int)(next_sl[c] & 1u);
+        ++next_sl[c];
         if (pin_busy[c][sl]) {
             (void)hipSetDevice(E.c[c].dev);
             (void)hipEventSynchronize(R.dma_pin_done[c][sl]);
             pin_busy[c][sl] = false;
         }
+        const uint8_t* esrc = g_pf_mmap_on[c]
+                                  ? nullptr
+                                  : ((const uint8_t*)g_pf_cpu_host[c] +
+                                     (g_pf_host_off[c] ? g_pf_host_off[c][L] : 0) +
+                                     (size_t)hs0 * (size_t)st);
         {
             std::unique_lock<std::mutex> lk(w[c].mu);
             w[c].cv.wait(lk, [&]() { return !w[c].has_job; });
             w[c].dst = R.dma_pin[c][sl];
             w[c].src = esrc;
             w[c].nb = nb;
+            w[c].layer = L;
+            w[c].hs0 = hs0;
+            w[c].cnt = cnt;
             w[c].has_job = true;
         }
-        kicked[c][sl] = true;
+        pend_L[c] = L;
+        pend_hs0[c] = hs0;
+        pend_cnt[c] = cnt;
+        pend_sl[c] = sl;
+        pend_valid[c] = true;
         w[c].cv.notify_one();
     }
 
-    void wait_layer(int c, int L) {
-        if (!active[c]) return;
-        const int sl = L & 1;
-        if (!kicked[c][sl]) return;
-        std::unique_lock<std::mutex> lk(w[c].mu);
-        w[c].cv.wait(lk, [&]() { return !w[c].has_job; });
-        kicked[c][sl] = false;
+    void kick_layer(int c, int L) { kick_slice(c, L, 0); }
+
+    bool wait_slice(int c, int L, int hs0, int& out_cnt, int& out_sl) {
+        if (!active[c]) return false;
+        if (!pend_valid[c] || pend_L[c] != L || pend_hs0[c] != hs0) {
+            // Drain any stale job before kicking requested slice.
+            if (pend_valid[c]) {
+                std::unique_lock<std::mutex> lk(w[c].mu);
+                w[c].cv.wait(lk, [&]() { return !w[c].has_job; });
+                pend_valid[c] = false;
+            }
+            kick_slice(c, L, hs0);
+            if (!pend_valid[c]) return false;
+        }
+        {
+            std::unique_lock<std::mutex> lk(w[c].mu);
+            w[c].cv.wait(lk, [&]() { return !w[c].has_job; });
+        }
+        out_cnt = pend_cnt[c];
+        out_sl = pend_sl[c];
+        pend_valid[c] = false;
+        return true;
+    }
+
+    // Emit one pre-packed pinned tile to R.dma_buf[c] + hs_done * st, kicking the next tile
+    // (or next layer Tile 0) immediately. Records R.dma_ready[c] once hs_done reaches nhl.
+    bool emit_next_tile(int c, int L, int& hs_done, int nhl, int64_t st, size_t dchk,
+                        bool wait_dma_free, bool wait_l3_ar, int ar_l3_slot) {
+        if (!active[c] || hs_done >= nhl || nhl <= 0 || st <= 0) return false;
+        int cnt = 0, sl = 0;
+        if (!wait_slice(c, L, hs_done, cnt, sl)) return false;
+        const size_t dst_off = (size_t)hs_done * (size_t)st;
+        const size_t len = (size_t)cnt * (size_t)st;
+        GXH(hipSetDevice(E.c[c].dev));
+        if (wait_dma_free && R.dma_free[c])
+            GXH(hipStreamWaitEvent(R.dma_st[c], R.dma_free[c], 0));
+        if constexpr (gx::ActiveSpec::kTP > 1) {
+            if (wait_l3_ar) {
+                GXH(hipStreamWaitEvent(R.dma_st[c], R.ar_done[ar_l3_slot][c], 0));
+                GXH(hipStreamWaitEvent(R.dma_st[c], R.ar_done[ar_l3_slot][1 - c], 0));
+            }
+        }
+        const uint8_t* src_p = (const uint8_t*)R.dma_pin[c][sl];
+        uint8_t* dst_p = (uint8_t*)R.dma_buf[c] + dst_off;
+        if (dchk > 0 && len > dchk) {
+            for (size_t off = 0; off < len; off += dchk) {
+                const size_t lb = (len - off < dchk) ? (len - off) : dchk;
+                GXH(hipMemcpyAsync(dst_p + off, src_p + off, lb, hipMemcpyHostToDevice, R.dma_st[c]));
+            }
+        } else {
+            GXH(hipMemcpyAsync(dst_p, src_p, len, hipMemcpyHostToDevice, R.dma_st[c]));
+        }
+        GXH(hipEventRecord(R.dma_pin_done[c][sl], R.dma_st[c]));
+        pin_busy[c][sl] = true;
+        hs_done += cnt;
+        if (hs_done < nhl) {
+            kick_slice(c, L, hs_done);
+        } else {
+            GXH(hipEventRecord(R.dma_ready[c], R.dma_st[c]));
+            if (L + 1 < NL) kick_layer(c, L + 1);
+        }
+        return true;
     }
 };
 
@@ -6688,51 +6936,44 @@ static bool pf_chunk_one(Engine& E, PfRun& R, const int64_t* toks, int nt, int p
             GXH(hipSetDevice(E.c[0].dev));
             pf_df2_tap_at_entry(R.C[0].R, pos0, nt, L, E.st[0]);
         }
-        // 44.48 / Wave 3E: kick this layer's host-expert staging copy on the DMA stream before the
-        // attention half; when pin_pipe is active (--cpu-moe-cold), source from pinned R.dma_pin
-        // so hipMemcpyAsync is truly non-blocking & dual-card concurrent!
-        const int psl = L & 1;
-        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) pin_pipe.wait_layer(r, L);
+        // 44.48 / Wave 3E / Stage 6.5: kick Tile 0 of this layer's host-expert staging copy on
+        // the DMA stream before attention; any remaining tiles stream during/after attention!
+        int chunk_hs_done[2] = {0, 0};
+        int chunk_nhl[2] = {0, 0};
+        int64_t chunk_st[2] = {0, 0};
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
             const gx::tp2::LayerAddr& LH = E.c[r].lay_h[(size_t)L];
             const int64_t st = LH.ex_gb + LH.ex_ub + LH.ex_db;
-            // Â§45.1: Ostinato varies the host-resident count per layer, so stage exactly this layer.
             const int nhl = (L < 64) ? g_pf_nhost_l[r][L] : 0;
-            if (!R.dma_buf[r] || nhl <= 0 || st <= 0) continue;
-            GXH(hipSetDevice(E.c[r].dev));
+            chunk_nhl[r] = nhl;
+            chunk_st[r] = st;
+            if (!R.dma_buf[r] || nhl <= 0 || st <= 0) { chunk_hs_done[r] = nhl; continue; }
             const size_t nb = (size_t)nhl * (size_t)st;
-            // 44.49 ROOT CAUSE: the wait used to be skipped for L == 0, so the next chunk's first
-            // staging copy could overwrite the buffer while chunk-1 L47's MoE kernels were still
-            // reading it (a real race -> the --adapt-every 0 2/3 needle).  Always wait.
-            if (R.dma_free[r]) GXH(hipStreamWaitEvent(R.dma_st[r], R.dma_free[r], 0));
-            // §45.2: with --cpu-moe-cold the cold experts live in plain CPU RAM, so the stage
-            // source is the harness pool at host_off[L] instead of the mapped LH.ex_host base.
-            const uint8_t* esrc = g_pf_cpu_host[r]
-                                      ? ((const uint8_t*)g_pf_cpu_host[r] +
-                                         (g_pf_host_off[r] ? g_pf_host_off[r][L] : 0))
-                                      : (const uint8_t*)LH.ex_host;
-            const bool use_pin = pin_pipe.active[r] && (nb <= R.dma_bytes[r]);
-            const void* dma_src = use_pin ? R.dma_pin[r][psl] : (const void*)esrc;
-            GXH(hipMemcpyAsync(R.dma_buf[r], dma_src, nb, hipMemcpyHostToDevice, R.dma_st[r]));
-            GXH(hipEventRecord(R.dma_ready[r], R.dma_st[r]));
-            if (use_pin) {
-                GXH(hipEventRecord(R.dma_pin_done[r][psl], R.dma_st[r]));
-                pin_pipe.pin_busy[r][psl] = true;
+            if (pin_pipe.active[r] && (nb <= R.dma_bytes[r])) {
+                pin_pipe.emit_next_tile(r, L, chunk_hs_done[r], nhl, st, 0u,
+                                        /*wait_dma_free=*/true, /*wait_l3_ar=*/false, 0);
+            } else {
+                GXH(hipSetDevice(E.c[r].dev));
+                if (R.dma_free[r]) GXH(hipStreamWaitEvent(R.dma_st[r], R.dma_free[r], 0));
+                static std::vector<uint8_t> mmap_fb[2];
+                const void* dma_src = nullptr;
+                if (g_pf_mmap_on[r]) {
+                    GXH(hipStreamSynchronize(R.dma_st[r]));
+                    if (mmap_fb[r].size() < nb) mmap_fb[r].resize(nb);
+                    pf_pack_mmap_layer(E, r, L, mmap_fb[r].data(), nhl);
+                    dma_src = mmap_fb[r].data();
+                } else {
+                    const uint8_t* esrc = g_pf_cpu_host[r]
+                                              ? ((const uint8_t*)g_pf_cpu_host[r] +
+                                                 (g_pf_host_off[r] ? g_pf_host_off[r][L] : 0))
+                                              : (const uint8_t*)LH.ex_host;
+                    dma_src = (const void*)esrc;
+                }
+                GXH(hipMemcpyAsync(R.dma_buf[r], dma_src, nb, hipMemcpyHostToDevice, R.dma_st[r]));
+                GXH(hipEventRecord(R.dma_ready[r], R.dma_st[r]));
+                chunk_hs_done[r] = nhl;
+                if (pf_env_on("GX_PF_DMA_SYNC")) GXH(hipStreamSynchronize(R.dma_st[r]));
             }
-            if (pf_env_on("GX_PF_DMA_CHECK") && L < 3) {   // 44.49: prove the staged bytes are exact
-                GXH(hipStreamSynchronize(R.dma_st[r]));
-                static std::vector<uint8_t> back;
-                back.resize(nb);
-                GXH(hipMemcpy(back.data(), R.dma_buf[r], nb, hipMemcpyDeviceToHost));
-                const uint8_t* ref = esrc;
-                size_t bad = 0;
-                for (size_t i = 0; i < nb; ++i) if (back[i] != ref[i]) ++bad;
-                std::printf("prefill: dma check L=%d r=%d nb=%zu mismatches=%zu\n", L, r, nb, bad);
-            }
-            if (pf_env_on("GX_PF_DMA_SYNC")) GXH(hipStreamSynchronize(R.dma_st[r]));
-        }
-        if (L + 1 < NL) {
-            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) pin_pipe.kick_layer(r, L + 1);
         }
         // ---- attention half
         // 45.7l: QSA's indexer (4 Q heads x 1 shared K head) is *supposed* to be identical on both
@@ -6862,6 +7103,46 @@ static bool pf_chunk_one(Engine& E, PfRun& R, const int64_t* toks, int nt, int p
                 pf_t_hw_begin();
                 pfc_hc_write(R.C[r], nt, E.st[r]);
                 pf_t_hw_end();
+            }
+        }
+        // Stage 6.5: drain any remaining tiled cold-expert H2D slices (overlapped with attention!).
+        while (chunk_hs_done[0] < chunk_nhl[0] ||
+               (gx::ActiveSpec::kTP > 1 && chunk_hs_done[1] < chunk_nhl[1])) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (chunk_hs_done[r] < chunk_nhl[r]) {
+                    pin_pipe.emit_next_tile(r, L, chunk_hs_done[r], chunk_nhl[r], chunk_st[r], 0u,
+                                            /*wait_dma_free=*/false, /*wait_l3_ar=*/false, 0);
+                }
+            }
+        }
+        if (pf_env_on("GX_PF_DMA_CHECK") && L < 3) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (!R.dma_buf[r] || chunk_nhl[r] <= 0 || chunk_st[r] <= 0) continue;
+                const size_t nb = (size_t)chunk_nhl[r] * (size_t)chunk_st[r];
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipStreamSynchronize(R.dma_st[r]));
+                std::vector<uint8_t> back(nb), ref(nb);
+                GXH(hipMemcpy(back.data(), R.dma_buf[r], nb, hipMemcpyDeviceToHost));
+                if (g_pf_mmap_on[r]) {
+                    pf_pack_mmap_layer(E, r, L, ref.data(), chunk_nhl[r]);
+                } else {
+                    const uint8_t* esrc = g_pf_cpu_host[r]
+                                              ? ((const uint8_t*)g_pf_cpu_host[r] +
+                                                 (g_pf_host_off[r] ? g_pf_host_off[r][L] : 0))
+                                              : (const uint8_t*)E.c[r].lay_h[(size_t)L].ex_host;
+                    std::memcpy(ref.data(), esrc, nb);
+                }
+                size_t bad = 0;
+                for (size_t i = 0; i < nb; ++i) if (back[i] != ref[i]) ++bad;
+                std::printf("prefill: dma check L=%d r=%d nb=%zu mismatches=%zu\n", L, r, nb, bad);
+            }
+        }
+        if (pf_env_on("GX_PF_DMA_SYNC")) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (R.dma_buf[r] && chunk_nhl[r] > 0) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    GXH(hipStreamSynchronize(R.dma_st[r]));
+                }
             }
         }
         // ---- FFN half
@@ -7163,26 +7444,52 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
         // §50.4 Ckpt 1.5c: when ovl_ar && S >= 2, pace cold-expert H2D into S slices across
         // micro-chunks s=0..S-1, each waiting on the active FFN/Attn R.ar_done events so
         // R.dma_st[r] NEVER head-of-line blocks s=0..S-1 AR transfers on SDMA0!
-        const int psl = L & 1;
-        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) pin_pipe.wait_layer(r, L);
         const size_t dchk = (gx::ActiveSpec::kTP > 1) ? pf_dma_chunk_bytes() : 0u;
-        const bool pace_dma = (gx::ActiveSpec::kTP > 1) && ovl_ar && (S >= 2) && pf_dma_pace_on();
         size_t dma_nb[2] = {0u, 0u};
         const void* dma_src_l[2] = {nullptr, nullptr};
         bool dma_pin_l[2] = {false, false};
+        int lm_hs_done[2] = {0, 0};
+        int lm_nhl[2] = {0, 0};
+        int64_t lm_st[2] = {0, 0};
+        bool any_tiled_lm = false;
+        static std::vector<uint8_t> mmap_lm_fb[2];
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
             const gx::tp2::LayerAddr& LH = E.c[r].lay_h[(size_t)L];
             const int64_t st = LH.ex_gb + LH.ex_ub + LH.ex_db;
             const int nhl = (L < 64) ? g_pf_nhost_l[r][L] : 0;
-            if (!R.dma_buf[r] || nhl <= 0 || st <= 0) continue;
+            lm_nhl[r] = nhl;
+            lm_st[r] = st;
+            if (!R.dma_buf[r] || nhl <= 0 || st <= 0) { lm_hs_done[r] = nhl; continue; }
             const size_t nb = (size_t)nhl * (size_t)st;
-            const uint8_t* esrc = g_pf_cpu_host[r]
-                                      ? ((const uint8_t*)g_pf_cpu_host[r] +
-                                         (g_pf_host_off[r] ? g_pf_host_off[r][L] : 0))
-                                      : (const uint8_t*)LH.ex_host;
             dma_nb[r] = nb;
             dma_pin_l[r] = pin_pipe.active[r] && (nb <= R.dma_bytes[r]);
-            dma_src_l[r] = dma_pin_l[r] ? R.dma_pin[r][psl] : (const void*)esrc;
+            if (dma_pin_l[r]) {
+                if (nb > R.dma_pin_bytes[r]) any_tiled_lm = true;
+            } else if (g_pf_mmap_on[r]) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipStreamSynchronize(R.dma_st[r]));
+                if (mmap_lm_fb[r].size() < nb) mmap_lm_fb[r].resize(nb);
+                pf_pack_mmap_layer(E, r, L, mmap_lm_fb[r].data(), nhl);
+                dma_src_l[r] = mmap_lm_fb[r].data();
+            } else {
+                const uint8_t* esrc = g_pf_cpu_host[r]
+                                          ? ((const uint8_t*)g_pf_cpu_host[r] +
+                                             (g_pf_host_off[r] ? g_pf_host_off[r][L] : 0))
+                                          : (const uint8_t*)LH.ex_host;
+                dma_src_l[r] = (const void*)esrc;
+            }
+        }
+        const bool pace_dma = (!any_tiled_lm) && (gx::ActiveSpec::kTP > 1) && ovl_ar && (S >= 2) && pf_dma_pace_on();
+        int lm_pin_sl[2] = {0, 0};
+        if (!any_tiled_lm) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (!dma_pin_l[r]) continue;
+                int cnt = 0, sl = 0;
+                if (pin_pipe.wait_slice(r, L, 0, cnt, sl)) {
+                    dma_src_l[r] = R.dma_pin[r][sl];
+                    lm_pin_sl[r] = sl;
+                }
+            }
         }
         auto emit_dma_range = [&](int r, size_t b0, size_t b1) {
             if (b1 <= b0) return;
@@ -7200,7 +7507,22 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
                                    len, hipMemcpyHostToDevice, R.dma_st[r]));
             }
         };
-        if (!pace_dma) {
+        if (any_tiled_lm) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (dma_nb[r] == 0u) continue;
+                if (dma_pin_l[r]) {
+                    pin_pipe.emit_next_tile(r, L, lm_hs_done[r], lm_nhl[r], lm_st[r], dchk,
+                                            /*wait_dma_free=*/true,
+                                            /*wait_l3_ar=*/(fuse_l3_l1 && L > 0), 2);
+                } else {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    if (R.dma_free[r]) GXH(hipStreamWaitEvent(R.dma_st[r], R.dma_free[r], 0));
+                    emit_dma_range(r, 0u, dma_nb[r]);
+                    GXH(hipEventRecord(R.dma_ready[r], R.dma_st[r]));
+                    lm_hs_done[r] = lm_nhl[r];
+                }
+            }
+        } else if (!pace_dma) {
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
                 if (dma_nb[r] == 0u) continue;
                 GXH(hipSetDevice(E.c[r].dev));
@@ -7213,13 +7535,14 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
                 }
                 emit_dma_range(r, 0u, dma_nb[r]);
                 GXH(hipEventRecord(R.dma_ready[r], R.dma_st[r]));
+                lm_hs_done[r] = lm_nhl[r];
                 if (dma_pin_l[r]) {
-                    GXH(hipEventRecord(R.dma_pin_done[r][psl], R.dma_st[r]));
-                    pin_pipe.pin_busy[r][psl] = true;
+                    GXH(hipEventRecord(R.dma_pin_done[r][lm_pin_sl[r]], R.dma_st[r]));
+                    pin_pipe.pin_busy[r][lm_pin_sl[r]] = true;
                 }
             }
         }
-        if (L + 1 < NL) {
+        if (!any_tiled_lm && L + 1 < NL) {
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) pin_pipe.kick_layer(r, L + 1);
         }
         Args Aa[2];
@@ -7434,10 +7757,19 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
                         emit_dma_range(r, b0, b1);
                         if (s == S - 1) {
                             GXH(hipEventRecord(R.dma_ready[r], R.dma_st[r]));
+                            lm_hs_done[r] = lm_nhl[r];
                             if (dma_pin_l[r]) {
-                                GXH(hipEventRecord(R.dma_pin_done[r][psl], R.dma_st[r]));
-                                pin_pipe.pin_busy[r][psl] = true;
+                                GXH(hipEventRecord(R.dma_pin_done[r][lm_pin_sl[r]], R.dma_st[r]));
+                                pin_pipe.pin_busy[r][lm_pin_sl[r]] = true;
                             }
+                        }
+                    }
+                } else if (any_tiled_lm) {
+                    // Advance 1 tiled cold-expert slice per attention micro-chunk so H2D overlaps L1.
+                    for (int r = 0; r < 2; ++r) {
+                        if (dma_pin_l[r] && lm_hs_done[r] < lm_nhl[r]) {
+                            pin_pipe.emit_next_tile(r, L, lm_hs_done[r], lm_nhl[r], lm_st[r], dchk,
+                                                    /*wait_dma_free=*/false, /*wait_l3_ar=*/false, 0);
                         }
                     }
                 }
@@ -7537,6 +7869,18 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
             const int loff = (S - 1) * Ccap;
             const int lnt = (n - loff < Ccap) ? (n - loff) : Ccap;
             if (!l1_finish_chunk(loff, lnt, (S - 1) & 1)) return false;
+        }
+        // Stage 6.5: drain any remaining tiled cold-expert H2D slices before L2 MoE.
+        while (lm_hs_done[0] < lm_nhl[0] ||
+               (gx::ActiveSpec::kTP > 1 && lm_hs_done[1] < lm_nhl[1])) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (dma_pin_l[r] && lm_hs_done[r] < lm_nhl[r]) {
+                    pin_pipe.emit_next_tile(r, L, lm_hs_done[r], lm_nhl[r], lm_st[r], dchk,
+                                            /*wait_dma_free=*/false, /*wait_l3_ar=*/false, 0);
+                } else {
+                    lm_hs_done[r] = lm_nhl[r];
+                }
+            }
         }
         // L2: the routed MoE for the whole window, once per layer
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {

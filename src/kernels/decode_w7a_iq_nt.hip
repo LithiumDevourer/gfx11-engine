@@ -3024,7 +3024,8 @@ static inline bool iq_nt_2d_gu_wins(int gt, int ut) {
     if constexpr (Spec::kFfn > 512) {
         return gt == (int)gx::kT_IQ2_S || gt == (int)gx::kT_IQ3_XXS ||
                gt == (int)gx::kT_IQ3_S || gt == (int)gx::kT_IQ4_XS ||
-               gt == (int)gx::kT_Q4_K  || gt == (int)gx::kT_Q5_K;
+               gt == (int)gx::kT_Q4_K  || gt == (int)gx::kT_Q5_K  ||
+               gt == (int)gx::kT_Q6_K;
     }
     return iq_nt_2d_type_wins<Spec>(gt);
 }
@@ -3090,6 +3091,10 @@ static inline bool launch_moe_gu_iqn_2d_opt(const IqExDesc& D, int gt, int ut,
                         k_moe_gu_16l_s505<Spec, TB, (int)gx::kT_Q5_K, false><<<grid, 256, 0, s>>>(
                             D, mixed, hbuf, uniq_li, umask, uslot, ucount);
                         return true;
+                    case (int)gx::kT_Q6_K:
+                        k_moe_gu_16l_s505<Spec, TB, (int)gx::kT_Q6_K, false><<<grid, 256, 0, s>>>(
+                            D, mixed, hbuf, uniq_li, umask, uslot, ucount);
+                        return true;
                     default: break;
                 }
             }
@@ -3122,6 +3127,11 @@ static inline bool launch_moe_gu_iqn_2d_opt(const IqExDesc& D, int gt, int ut,
             }
             if (gt == (int)gx::kT_Q5_K) {
                 k_moe_gu_iqn_2d_w7a<Spec, TB, (int)gx::kT_Q5_K><<<grid, 256, 0, s>>>(
+                    D, mixed, hbuf, uniq_li, umask, uslot, ucount);
+                return true;
+            }
+            if (gt == (int)gx::kT_Q6_K) {
+                k_moe_gu_iqn_2d_w7a<Spec, TB, (int)gx::kT_Q6_K><<<grid, 256, 0, s>>>(
                     D, mixed, hbuf, uniq_li, umask, uslot, ucount);
                 return true;
             }

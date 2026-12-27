@@ -30,6 +30,9 @@ This project implements its own inference engine. Its model loaders, quantizatio
 - **qwen4_fast (`chenwainuo/qwen4_fast`)** — `Qwen4-35B` `DFlash-2` + sustained edit verification and 1M INT4 KV reference. https://github.com/chenwainuo/qwen4_fast
 - **ninfer (`Neroued/ninfer`)** — offline-calibrated `W4A4` activation smoothing reference. https://github.com/Neroued/ninfer
 - **magnitude (`magnitudedev/magnitude`)** — `NVFP4` + `DFlash-2` consumer streaming reference. https://github.com/magnitudedev/magnitude
+- **Valinor** — decode-side expert residency and VRAM reclamation reference ideas.
+- **MFlashKV (`saladday1/Qwen4-35B-A3B-MFlashKV`)** — long-context NVMe KV I/O and prefetch-overlap design reference.
+- **HKV (`ashhart/HKV`)** — coalesced sparse KV page-run reads and lazy cold-session open design reference.
 
 ## Drafters and speculative decoding
 
@@ -63,7 +66,8 @@ This project implements its own inference engine. Its model loaders, quantizatio
 
 ## Build and test dependencies
 
-- **ROCm / HIP** — AMD ROCm runtime and compiler (`libamdhip64`). Subject to the AMD ROCm license.
+- **ROCm / HIP** — AMD ROCm runtime and compiler (`libamdhip64`, optional `hipFile` AIS P2P). Subject to the AMD ROCm license.
+- **CUDA Toolkit (optional)** — used only when building the opt-in `libgx_cuda_moe.so` static expert sidecar (`dlopen`-loaded at runtime). Subject to the NVIDIA CUDA EULA.
 - **Linux kernel** interfaces used: `io_uring`, `O_DIRECT`, `sysfs`, `statvfs`.
 
 ## Acknowledgements

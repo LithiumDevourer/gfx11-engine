@@ -78,6 +78,7 @@ struct BatchSpace {
     float* rlogits = nullptr;    // [maxt][512]
     float* inject = nullptr;     // [maxt][kHc]
     int*   pos = nullptr;        // [maxt]
+    int*   slot_id = nullptr;    // §54 (v0.2.1): [maxt] per-token active slot id for multi-slot batching
     int*   ids = nullptr;        // [maxt][kTopK]
     int*   local_e = nullptr;    // [maxt][kTopK]
     int*   nl = nullptr;         // [maxt]
@@ -164,6 +165,7 @@ static inline bool batch_alloc(BatchSpace& S, int maxt) {
     S.rlogits = bs_arr(T * kExperts, "rlogits");
     S.inject = bs_arr(T * kHc, "inject");
     S.pos = bs_iarr(T, "pos");
+    S.slot_id = bs_iarr(T, "slot_id");
     S.ids = bs_iarr(T * kTopK, "ids");
     S.local_e = bs_iarr(T * kTopK, "local_e");
     S.nl = bs_iarr(T, "nl");
@@ -211,7 +213,7 @@ static inline void batch_free(BatchSpace& S) {
     f(S.R); f(S.mixed); f(S.block_out); f(S.qkv); f(S.z); f(S.y); f(S.ssmo);
     f(S.sh_out); f(S.routed); f(S.parts); f(S.hbuf); f(S.sh_h); f(S.qg); f(S.kv);
     f(S.attn_o); f(S.qsa_part_b); f(S.logits_loc); f(S.ple_emb); f(S.rlogits); f(S.inject);
-    f(S.pos); f(S.ids); f(S.local_e); f(S.nl); f(S.rw); f(S.lw); f(S.shg);
+    f(S.pos); f(S.slot_id); f(S.ids); f(S.local_e); f(S.nl); f(S.rw); f(S.lw); f(S.shg);
     f(S.uniq_li); f(S.uslot); f(S.umask); f(S.ucount);
     f(S.xn_t); f(S.hc_xn); f(S.rs_t); f(S.lo_t); f(S.gate_t); f(S.gated);
     f(S.scr); f(S.scr2); f(S.qkv_t); f(S.mixed0); f(S.idx_ktmp_t); f(S.hc_xn_q8);
@@ -1613,19 +1615,38 @@ static inline void tp2_hc_read_b(Args* Pt, int T, const LayerAddr& A, int site, 
             k_hc_rms_b<<<dim3(kHc, T), 256, 0, s>>>(S.R, (const float*)A.hc_norm[site], S.hc_xn,
                                                     S.rs_t, xnq8);
             GXH(hipGetLastError());
+            // §54 fix: split T > 8 (35B kMaxT == 16 when hc_quant == 0 / fallback) into two
+            // chunks both in [2..8] (5+4 for T==9, 8+(T-8) for T in 10..16; zero new spills).
+            auto run_hcdu = [&](int off, int n) {
+                const float* xn_off = S.hc_xn + (size_t)off * (size_t)kD;
+                float* lo_off = S.lo_t + (size_t)off * (size_t)kLR;
+                float* gate_off = S.gate_t + (size_t)off * (size_t)kD;
+                const gxi::BlockQ8_1* q8_off =
+                    xnq8 ? ((const gxi::BlockQ8_1*)xnq8 + (size_t)off * (size_t)(kD >> 5))
+                         : nullptr;
 #define GX434_HCDU(N)                                                                        \
-    tp2_hc_down_up_tb<N>(hcq, A.hc_down[site], A.hc_up[site], S.hc_xn, S.lo_t, S.gate_t, s, \
-                         (const gxi::BlockQ8_1*)xnq8)
-            switch (T) {
-                case 2: GX434_HCDU(2); break;
-                case 3: GX434_HCDU(3); break;
-                case 4: GX434_HCDU(4); break;
-                case 5: GX434_HCDU(5); break;
-                case 6: GX434_HCDU(6); break;
-                case 7: GX434_HCDU(7); break;
-                case 8: GX434_HCDU(8); break;
-            }
+    tp2_hc_down_up_tb<N>(hcq, A.hc_down[site], A.hc_up[site], xn_off, lo_off, gate_off, s, \
+                         q8_off)
+                switch (n) {
+                    case 2: GX434_HCDU(2); break;
+                    case 3: GX434_HCDU(3); break;
+                    case 4: GX434_HCDU(4); break;
+                    case 5: GX434_HCDU(5); break;
+                    case 6: GX434_HCDU(6); break;
+                    case 7: GX434_HCDU(7); break;
+                    case 8: GX434_HCDU(8); break;
+                }
 #undef GX434_HCDU
+            };
+            if (T <= 8) {
+                run_hcdu(0, T);
+            } else if (T == 9) {
+                run_hcdu(0, 5);
+                run_hcdu(5, 4);
+            } else {
+                run_hcdu(0, 8);
+                run_hcdu(8, T - 8);
+            }
             const int tail_thr = (hcq == 0) ? 256 : 128;
             k_hc_tail_b<<<dim3(kEmbd / 128 + kHc, T), tail_thr, 0, s>>>(
                 S.R, (const float*)A.hc_norm[site], (const uint16_t*)A.hc_inj[site], S.hc_xn,
@@ -1756,8 +1777,19 @@ static inline void tp2_gdn_b(Args* Pt, int T, const float* mixed_in, const float
                              const d4_tree::TreeDesc* tree = nullptr,
                              gxi::BlockQ8_1* ssmo_q8 = nullptr,
                              bool* out_has_ssmo_q8 = nullptr,
-                             bool skip_conv = false, bool precomp_ab = false) {
+                             bool skip_conv = false, bool precomp_ab = false,
+                             const MultiSlotDesc* ms = nullptr, int L = 0) {
     if (out_has_ssmo_q8) *out_has_ssmo_q8 = false;
+    if (ms != nullptr) {
+        static constexpr int kConvBlks = (kGdnQkvLoc + 255) / 256;
+        s50_fast::k_gdn_conv_ab_ms<gx::ActiveSpec><<<dim3(kConvBlks + kLocVHeads, T), 256, 0, s>>>(
+            Pt[0], *ms, L, mixed_in, qkv_in, S.y, S.block_out);
+        s50_fast::k_gdn_ssm_split8_ms<gx::ActiveSpec><<<dim3(kLocVHeads, 8, T), 64, 0, s>>>(
+            Pt[0], *ms, L, S.z, S.y, S.ssmo, S.block_out, ssmo_q8);
+        if (out_has_ssmo_q8) *out_has_ssmo_q8 = (ssmo_q8 != nullptr);
+        GXH(hipGetLastError());
+        return;
+    }
     if (tree != nullptr && tree->valid() && !Pt[0].gdn_i8) {
         d4_tree::launch_gdn_tree_b<gx::ActiveSpec>(Pt[0], *tree, mixed_in, qkv_in, S, s);
         return;
@@ -1857,6 +1889,98 @@ __global__ void k_qsa_prep_fused_b(Args P, float* __restrict__ qg_t, float* __re
         }
         __half* kc = P.kc + ((size_t)kv_fp16_head(P, kvh) * kMaxPos + (size_t)pos) * kHeadDim;
         __half* vc = P.vc + ((size_t)kv_fp16_head(P, kvh) * kMaxPos + (size_t)pos) * kHeadDim;
+        for (int i = tid; i < kHeadDim; i += (int)blockDim.x) {
+            kc[i] = __float2half(x[i]);
+            vc[i] = __float2half(xv[i]);
+        }
+        return;
+    }
+    float* qv = qg_t + (size_t)t * kQsaQLoc + (size_t)b * 512;
+    const float* gamma = (const float*)P.lay[0].q_norm;
+    float ss = 0.0f;
+    if (tid < 256) ss = fmaf(qv[tid], qv[tid], ss);
+    ss = block_red(ss);
+    __shared__ float r;
+    if (tid == 0) r = rsqrtf(ss / 256.0f + kRmsEps);
+    __syncthreads();
+    if (tid < 256) qv[tid] = qv[tid] * r * gamma[tid];
+    __syncthreads();
+    if (tid < 32) {
+        const int i = tid;
+        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const float cs = __cosf(th), sn = __sinf(th);
+        const float a = qv[i], bb = qv[i + 32];
+        qv[i] = a * cs - bb * sn;
+        qv[i + 32] = a * sn + bb * cs;
+    }
+}
+
+// §54 (v0.2.1): Multi-slot QSA Q/K RMSNorm + RoPE + per-slot KV append (0 spills, 0 Args copies).
+__global__ void __launch_bounds__(256, 4)
+k_qsa_prep_fused_ms(Args P, MultiSlotDesc ms, int ql, float* __restrict__ qg_t,
+                    float* __restrict__ kv_t, const int* __restrict__ pos_t) {
+    GX_KACQ();
+    const int b = (int)blockIdx.x;
+    const int t = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int pos = pos_t[t];
+    if (b >= kLocQHeads) {
+        const int kvh = b - kLocQHeads;
+        float* x  = kv_t + (size_t)t * (2 * kLocKvHeads * kHeadDim) + (size_t)kvh * kHeadDim;
+        float* xv = kv_t + (size_t)t * (2 * kLocKvHeads * kHeadDim) + (size_t)(kLocKvHeads + kvh) * kHeadDim;
+        const float* gamma = (const float*)P.lay[0].k_norm;
+        float ss = 0.0f;
+        for (int i = tid; i < kHeadDim; i += (int)blockDim.x) ss = fmaf(x[i], x[i], ss);
+        ss = block_red(ss);
+        __shared__ float r;
+        if (tid == 0) r = rsqrtf(ss / (float)kHeadDim + kRmsEps);
+        __syncthreads();
+        for (int i = tid; i < kHeadDim; i += (int)blockDim.x) x[i] = x[i] * r * gamma[i];
+        __syncthreads();
+        if (tid < 32) {
+            const int i = tid;
+            const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+            const float cs = __cosf(th), sn = __sinf(th);
+            const float a = x[i], bb = x[i + 32];
+            x[i] = a * cs - bb * sn;
+            x[i + 32] = a * sn + bb * cs;
+        }
+        __syncthreads();
+        const int sid = ms.slot_t[t];
+        const SlotDevState& st = ms.slots[sid];
+        if (P.kv_i8) {
+            const int kh = (kLocKvHeads == 1) ? 0 : kvh;
+            const size_t kcs = kv_code_stride(P.kv_i8);
+            const size_t ksh = kv_sc_halves(P.kv_i8);
+            const bool in_res = (pos < P.kv_res);
+            const int64_t l_off = in_res
+                ? ((int64_t)ql * (int64_t)P.kv_res * (int64_t)kLocKvHeads)
+                : ((int64_t)ql * (int64_t)(P.kv_max - P.kv_res) * (int64_t)kLocKvHeads);
+            const size_t c_off = (size_t)(in_res ? pos : (pos - P.kv_res)) * (size_t)kLocKvHeads + (size_t)kh;
+            int8_t* kw  = (in_res ? st.k8 : st.k8h) + (l_off + (int64_t)c_off) * (int64_t)kcs;
+            int8_t* vw  = (in_res ? st.v8 : st.v8h) + (l_off + (int64_t)c_off) * (int64_t)kcs;
+            __half* ksw = (in_res ? st.ks : st.ksh) + (l_off + (int64_t)c_off) * (int64_t)ksh;
+            __half* vsw = (in_res ? st.vs : st.vsh) + (l_off + (int64_t)c_off) * (int64_t)ksh;
+            if constexpr (kAllowNvfp4Kv) {
+                if (P.kv_i8 == 2) {
+                    if (tid < 32) {
+                        gx::nvfp4::pack_kv256_warp(
+                            x, xv,
+                            reinterpret_cast<uint8_t*>(kw), reinterpret_cast<uint8_t*>(ksw),
+                            reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(ksw) + 16),
+                            reinterpret_cast<uint8_t*>(vw), reinterpret_cast<uint8_t*>(vsw),
+                            reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(vsw) + 16), tid);
+                    }
+                    return;
+                }
+            }
+            kv8_store(x,  kw, ksw, kHeadDim);
+            kv8_store(xv, vw, vsw, kHeadDim);
+            return;
+        }
+        const int64_t l_fp16 = (int64_t)ql * (int64_t)kKvSlotElems;
+        __half* kc = st.kc + l_fp16 + ((size_t)kv_fp16_head(P, kvh) * kMaxPos + (size_t)pos) * kHeadDim;
+        __half* vc = st.vc + l_fp16 + ((size_t)kv_fp16_head(P, kvh) * kMaxPos + (size_t)pos) * kHeadDim;
         for (int i = tid; i < kHeadDim; i += (int)blockDim.x) {
             kc[i] = __float2half(x[i]);
             vc[i] = __float2half(xv[i]);
@@ -2306,8 +2430,45 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
                                   hipStream_t s, const d4_tree::TreeDesc* tree = nullptr,
                                   gxi::BlockQ8_1* attn_o_q8 = nullptr,
                                   bool* out_has_attno_q8 = nullptr,
-                                  const gxi::BlockQ8_1* mq8 = nullptr) {
+                                  const gxi::BlockQ8_1* mq8 = nullptr,
+                                  const MultiSlotDesc* ms = nullptr) {
     if (out_has_attno_q8) *out_has_attno_q8 = false;
+    if (ms != nullptr) {
+        const int ql = L >> 2;
+        k_qsa_prep_fused_ms<<<dim3(kLocQHeads + kLocKvHeads, T), 256, 0, s>>>(
+            Pt[0], *ms, ql, S.qg, S.kv, S.pos);
+        GXH(hipGetLastError());
+        if (A.idx_on && Pt[0].idx_pool != nullptr) {
+            bool idx_qk_done = false;
+            if (mq8 && (w6c_idx::w6c_mask() & 4) && T >= 2 && T <= kMaxBatchSlots &&
+                A.idxq8.q && A.idxk8.q && S.idx_q_t && S.idx_ktmp_t && S.idx_sel_t &&
+                S.idx_nsel_t && S.aux_isc && Pt[0].idx_blocks > 0) {
+                const int qdim = gx::ActiveSpec::kIdxHeads * gx::ActiveSpec::kIdxDim;
+                const int kdim = gx::ActiveSpec::kIdxDim;
+                const int isl = L / gx::ActiveSpec::kQsaInterval;
+                float* ktmp_L = S.idx_ktmp_t + (size_t)isl * (size_t)S.maxt * (size_t)kdim;
+                if (w6b_batch::launch_gemv_q8_w6b(A.idxq8, mq8, S.idx_q_t, qdim,
+                                                  gx::ActiveSpec::kEmbd, T, qdim, s) &&
+                    w6b_batch::launch_gemv_q8_w6b(A.idxk8, mq8, ktmp_L, kdim,
+                                                  gx::ActiveSpec::kEmbd, T, kdim, s)) {
+                    idx_qk_done = true;
+                }
+            }
+            if (d1_batch::launch_qsa_idx_ms_b<gx::ActiveSpec>(
+                    Pt, T, A, S, *ms, L, s, attn_o_q8, idx_qk_done)) {
+                if (out_has_attno_q8) *out_has_attno_q8 = (attn_o_q8 != nullptr);
+                return;
+            }
+        }
+        if (s50_fast::launch_qsa_attn_gqa8_ms<gx::ActiveSpec>(
+                Pt[0], *ms, ql, T, S.qg, S.pos, nullptr, nullptr, 0, S.qsa_part_b, S.attn_o,
+                attn_o_q8, s)) {
+            if (out_has_attno_q8) *out_has_attno_q8 = (attn_o_q8 != nullptr);
+            GXH(hipGetLastError());
+            return;
+        }
+        return;
+    }
     if (tree != nullptr && tree->valid() && !Q_kv_paged(Pt[0])) {
         if (d4_tree::launch_qsa_tree_b<gx::ActiveSpec>(Pt, *tree, A, S, L, s)) return;
     }
@@ -3214,6 +3375,15 @@ static inline bool tp2_routed_moe_b(Args* Pt, int T, const LayerAddr& A, BatchSp
             k_moe_down1<<<grd(kEmbd, 8), 256, 0, s>>>(Pt[t]);
         }
         if (cpu_moe_on) {
+            if (nvme_moe_layer_on(Pt[t], L_idx)) {
+                gx::cpumoe::k_cpu_moe_wait_only<<<1, 32, 0, s>>>(Pt[t].cpu_moe, Pt[t].errflag);
+                GXH(hipGetLastError());  // CKLAUNCH
+                auto* cr = Pt[t].cpu_moe.ring;
+                gx::nvmemoe::launch_t4_moe((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt,
+                                           cr->t4_ring, cr->t4_vram_uc, cr->t4_hbuf, cr->t4_cap,
+                                           Pt[t].cpu_moe.pending_ep, Pt[t].mixed, cr->cold_out[0], 1, s);
+                GXH(hipGetLastError());  // CKLAUNCH
+            }
             gx::cpumoe::k_cpu_moe_wait_add_t1<<<1, 256, 0, s>>>(Pt[t].cpu_moe, Pt[t].routed,
                                                                Pt[t].block_out, Pt[t].errflag);
             GXH(hipGetLastError());  // CKLAUNCH
@@ -3997,7 +4167,8 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
                                      int phase, hipStream_t s, BatchSpace& S,
                                      StepHook* hook = nullptr, bool lazy = false,
                                      bool fuse_ar = false,
-                                     const d4_tree::TreeDesc* tree = nullptr) {
+                                     const d4_tree::TreeDesc* tree = nullptr,
+                                     const MultiSlotDesc* ms = nullptr) {
     const LayerAddr& A = lay_host[L];
     const bool is_qsa = ((L % 4) == 3);
     const int bskip = bt_skip_mask();
@@ -4068,17 +4239,19 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         }
     }
     if (phase == 0) {
-        if (Pt[0].rank == 0 && S.df2_tap != nullptr && !Pt[0].df2_tap_block_input) {
+        if (ms == nullptr && Pt[0].rank == 0 && S.df2_tap != nullptr && !Pt[0].df2_tap_block_input) {
             for (int ti = 0; ti < Pt[0].df2_n_taps; ++ti) {
                 if (L == Pt[0].df2_tap_entry[ti]) {
-                    k_df2_tap_hc_mean_b<<<dim3(grd(kEmbd, 256), (unsigned)T), 256, 0, s>>>(
+                    k_df2_tap_hc_mean_b<<<dim3(grd(kEmbd >> 2, 256), (unsigned)T), 256, 0, s>>>(
                         S.R, S.df2_tap, Pt[0].df2_n_taps, ti);
                     break;
                 }
             }
         }
         if (L == gx::ActiveSpec::kPleLayer) {
-            if (!hook && tree != nullptr && tree->valid() &&
+            if (ms != nullptr) {
+                (void)d1_batch::launch_ple_ms_b<gx::ActiveSpec>(Pt[0], T, S, *ms, s);
+            } else if (!hook && tree != nullptr && tree->valid() &&
                 d4_tree::launch_ple_tree_b<gx::ActiveSpec>(Pt[0], S, *tree, s)) {
                 // Wave D4A: non-mutating 0-ULP comb-tree PLE conv
             } else if (!hook && d1_batch::launch_ple_b<gx::ActiveSpec>(Pt[0], T, S, s)) {
@@ -4101,10 +4274,10 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         float* mixed_site0 = (!is_qsa && !hook && zc) ? m0_gdn : S.mixed;
         bool have_mq8 = false;
         if (!(bskip & 1)) tp2_hc_read_b(Pt, T, A, 0, s, S, mixed_site0, hook != nullptr, &have_mq8);
-        if (Pt[0].rank == 0 && S.df2_tap != nullptr && Pt[0].df2_tap_block_input) {
+        if (ms == nullptr && Pt[0].rank == 0 && S.df2_tap != nullptr && Pt[0].df2_tap_block_input) {
             for (int ti = 0; ti < Pt[0].df2_n_taps; ++ti) {
                 if (L == Pt[0].df2_tap_entry[ti]) {
-                    k_df2_tap_copy_b<<<dim3(grd(kEmbd, 256), (unsigned)T), 256, 0, s>>>(
+                    k_df2_tap_copy_b<<<dim3(grd(kEmbd >> 2, 256), (unsigned)T), 256, 0, s>>>(
                         mixed_site0, S.df2_tap, Pt[0].df2_n_taps, ti);
                     break;
                 }
@@ -4149,7 +4322,7 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
             }
             bool have_aoq8 = false;
             gxi::BlockQ8_1* aoq8 = ((w6b_batch::w6b_mask() & 2) && S.attn_o_q8) ? S.attn_o_q8 : nullptr;
-            if (!(bskip & 2)) tp2_qsa_attn_b(Pt, T, A, S, L, s, tree, aoq8, &have_aoq8, mq8);
+            if (!(bskip & 2)) tp2_qsa_attn_b(Pt, T, A, S, L, s, tree, aoq8, &have_aoq8, mq8, ms);
             if (fuse_ar && !hook && have_aoq8 &&
                 w6b_batch::launch_out_ar_q8_w6b<gx::ActiveSpec>(Pt[0], A.aout8, S.attn_o_q8, S,
                                                                 kQsaOutKLoc, T, s))
@@ -4166,8 +4339,9 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
                         "attn_output");
         } else {
             float* qkv_dst = S.qkv_t + ((int64_t)L * S.maxt) * kGdnQkvLoc;
-            const bool s50_gdn_ok = !Pt[0].gdn_i8 && g_bgd_b && w4c_prod::w4c_bgdn_enabled() &&
-                                    !(bskip & 2) && (tree == nullptr || !tree->valid());
+            const bool s50_gdn_ok = (ms == nullptr) && !Pt[0].gdn_i8 && g_bgd_b &&
+                                    w4c_prod::w4c_bgdn_enabled() && !(bskip & 2) &&
+                                    (tree == nullptr || !tree->valid());
             const bool s50_gdn_fused = s50_gdn_ok &&
                 s50_fast::launch_gdn_qkv_gate_conv_ab_s50<gx::ActiveSpec>(
                     Pt[0], T, A, mq8, mixed_site0, qkv_dst, S.y, S.z, S.block_out, s);
@@ -4190,7 +4364,7 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
             gxi::BlockQ8_1* soq8 = ((w6b_batch::w6b_mask() & 2) && S.ssmo_q8) ? S.ssmo_q8 : nullptr;
             if (!(bskip & 2))
                 tp2_gdn_b(Pt, T, mixed_site0, qkv_dst, S, s, g_bgd_b, lazy, tree, soq8, &have_soq8,
-                          s50_gdn_fused, s50_gdn_fused);
+                          s50_gdn_fused, s50_gdn_fused, ms, L);
             // §44.28b2: ssm_out reads S.ssmo (kGdnGateLoc stride), the S.y conv buffer is read-only.
             if (fuse_ar && !hook && have_soq8 &&
                 w6b_batch::launch_out_ar_q8_w6b<gx::ActiveSpec>(Pt[0], A.ssmout8, S.ssmo_q8, S,
@@ -4303,6 +4477,13 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
                     if (routed_in_dp && s50_can_cold && fuse_ar && !hook) {
                         gx::cpumoe::k_cpu_moe_wait_only<<<1, 32, 0, s>>>(Pt[0].cpu_moe, Pt[0].errflag);
                         GXH(hipGetLastError());
+                        if (nvme_moe_layer_on(Pt[0], L)) {
+                            auto* cr = Pt[0].cpu_moe.ring;
+                            gx::nvmemoe::launch_t4_moe((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt,
+                                                       cr->t4_ring, cr->t4_vram_uc, cr->t4_hbuf, cr->t4_cap,
+                                                       Pt[0].cpu_moe.pending_ep, S.mixed, cr->cold_out[0], T, s);
+                            GXH(hipGetLastError());
+                        }
                         if (w6b_batch::launch_comb_ar_2d_w6b<gx::ActiveSpec>(
                                 Pt[0], A.shd8, S.sh_h, S, kFfn, T, kFfn, s, sh_q8_in, true,
                                 Pt[0].cpu_moe.ring->cold_out[0], Pt[0].cpu_moe.pending_ep)) {
@@ -4386,6 +4567,15 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         // §45.2: fold the 7800X3D cold partials into routed/block_out, then let the caller hand
         // the finished block_out to tp2_ar_b.
         if (cpu_moe_on && !cold_consumed) {
+            if (nvme_moe_layer_on(Pt[0], L)) {
+                gx::cpumoe::k_cpu_moe_wait_only<<<1, 32, 0, s>>>(Pt[0].cpu_moe, Pt[0].errflag);
+                GXH(hipGetLastError());  // CKLAUNCH
+                auto* cr = Pt[0].cpu_moe.ring;
+                gx::nvmemoe::launch_t4_moe((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt,
+                                           cr->t4_ring, cr->t4_vram_uc, cr->t4_hbuf, cr->t4_cap,
+                                           Pt[0].cpu_moe.pending_ep, S.mixed, cr->cold_out[0], T, s);
+                GXH(hipGetLastError());  // CKLAUNCH
+            }
             if constexpr (gx::ActiveSpec::kTP == 1) {
                 if (ar1_done) {
                     gx::cpumoe::k_cpu_moe_wait_add_b<<<1, 256, 0, s>>>(
@@ -5058,6 +5248,9 @@ inline bool tp2_rollback_b(Args* Pt, int a, const LayerAddr* lay_dev, const Laye
     }
     return true;
 }
+
+// Stage 4 (v0.2.0): Lossless 0-ULP Exact Burst Verifier (`T = kMaxT+1 .. 128`).
+#include "kernels/burst_exact.hip"
 
 }  // namespace tp2
 }  // namespace gx

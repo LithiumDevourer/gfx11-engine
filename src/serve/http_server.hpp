@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -16,12 +17,16 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,18 +39,22 @@
 
 namespace gxsrv {
 
-// 44.56 + §52.2: multi-session RAM/NVMe checkpoint store (off unless --kv-cache-dir or --kv-ram-cache-* is given)
+// 44.56 + §52.2 + Stage 6 Wave 6.5: multi-session RAM/NVMe checkpoint store (off unless --kv-cache-dir or --kv-ram-cache-* is given)
 static gxnvme::SessionStore g_nvme_store;
 static std::string g_kv_cache_dir;
 static int g_kv_cache_slots = 8;
-static uint64_t g_kv_cache_max_bytes = 0;
+static uint64_t g_kv_disk_budget_bytes = gxnvme::kDefaultDiskBudgetBytes;
+static int g_kv_ttl_days = gxnvme::kDefaultTtlDays;
 static uint64_t g_kv_ram_cache_bytes = 0;
-static inline void serve_set_kv_cache(const std::string& dir, int slots, uint64_t max_bytes = 0,
-                                      uint64_t ram_cache_bytes = 0) {
+static inline void serve_set_kv_cache(const std::string& dir, int slots,
+                                      uint64_t disk_budget_bytes = gxnvme::kDefaultDiskBudgetBytes,
+                                      uint64_t ram_cache_bytes = 0,
+                                      int ttl_days = gxnvme::kDefaultTtlDays) {
     g_kv_cache_dir = dir;
     g_kv_cache_slots = slots;
-    g_kv_cache_max_bytes = max_bytes;
+    g_kv_disk_budget_bytes = disk_budget_bytes;
     g_kv_ram_cache_bytes = ram_cache_bytes;
+    g_kv_ttl_days = ttl_days;
 }
 
 static int* g_prime_io = nullptr;   // 44.55: set while a prefill call wants drafter priming
@@ -351,6 +360,8 @@ struct ServeCfg {
     int idx_on = 0;
     int spec = 0;
     bool mtp = false;
+    bool df2 = false;
+    int max_batch = 1;
     bool snap_enabled = false;
     size_t pre_reused = 0;
     size_t pre_total = 0;
@@ -645,8 +656,11 @@ static int serve_prepare(Engine& E, const std::vector<int64_t>& ids, int upto, P
         if (slot >= 0) {
             const int from = (int)g_nvme_store.slots[(size_t)slot].ntokens;
             const std::vector<int64_t> restored_ids = g_nvme_store.slots[(size_t)slot].ids;
+            const uint64_t lease_seq = g_nvme_store.acquire_slot(slot);
             double load_ms = 0.0;
-            if (g_nvme_store.load_session(E, slot, &load_ms)) {
+            const bool loaded = g_nvme_store.load_session(E, slot, &load_ms);
+            g_nvme_store.release_slot_by_seq(lease_seq);
+            if (loaded) {
                 g_nvme_store.stats.hits++;
                 g_nvme_store.stats.switches++;
                 pc.snap_ok = false;
@@ -1715,7 +1729,8 @@ static int serve_nvme_selftest(Engine& E, const std::string& cache_dir) {
     gxnvme::mkdir_p(cache_dir);
     g_nvme_store.dir = cache_dir;
     g_nvme_store.pack = "selftest";
-    if (!g_nvme_store.init(cache_dir, 16, "selftest", true, 0, E.c[0].P.kv_i8, g_kv_ram_cache_bytes)) {
+    if (!g_nvme_store.init(cache_dir, 16, "selftest", true, gxnvme::kDefaultDiskBudgetBytes,
+                           E.c[0].P.kv_i8, g_kv_ram_cache_bytes, gxnvme::kDefaultTtlDays)) {
         std::printf("!! kv nvme selftest: store init failed\n");
         g_adapt_every = adapt_saved;
         return 2;
@@ -1852,7 +1867,8 @@ static int serve_nvme_selftest(Engine& E, const std::string& cache_dir) {
         {
             g_nvme_store.flush_sync();
             gxnvme::SessionStore fresh;
-            if (!fresh.init(cache_dir, 8, "selftest", true, 0, E.c[0].P.kv_i8, 0)) {
+            if (!fresh.init(cache_dir, 8, "selftest", true, gxnvme::kDefaultDiskBudgetBytes,
+                            E.c[0].P.kv_i8, 0, gxnvme::kDefaultTtlDays)) {
                 std::printf("kv nvme selftest: restart store init FAILED\n");
                 bad++;
             } else {
@@ -2088,7 +2104,8 @@ static int serve_nvme_selftest(Engine& E, const std::string& cache_dir) {
             // 5a: Hybrid RAM-hot + async disk (512 MiB budget fits both a_odd and b2 comfortably)
             {
                 gxnvme::SessionStore hs;
-                if (!hs.init(ram_dir, 8, "selftest", true, 0, E.c[0].P.kv_i8, 512ULL << 20)) {
+                if (!hs.init(ram_dir, 8, "selftest", true, gxnvme::kDefaultDiskBudgetBytes,
+                             E.c[0].P.kv_i8, 512ULL << 20, gxnvme::kDefaultTtlDays)) {
                     std::printf("kv nvme selftest: hybrid RAM+async init FAILED\n");
                     bad++;
                 } else {
@@ -2165,7 +2182,7 @@ static int serve_nvme_selftest(Engine& E, const std::string& cache_dir) {
             // 5b: Ephemeral RAM-only mode (dir="", 0 B SSD wear)
             {
                 gxnvme::SessionStore rs;
-                if (!rs.init("", 8, "selftest", true, 0, E.c[0].P.kv_i8, 512ULL << 20)) {
+                if (!rs.init("", 8, "selftest", true, 0, E.c[0].P.kv_i8, 512ULL << 20, 0)) {
                     std::printf("kv nvme selftest: ephemeral RAM-only init FAILED\n");
                     bad++;
                 } else {
@@ -2251,6 +2268,190 @@ static int serve_nvme_selftest(Engine& E, const std::string& cache_dir) {
                                 ms_sp_s, ms_sp_l, ms_un_l);
                 }
             }
+
+            // ---- 6. Stage 6 Wave 6.5: Configurable NVMe KV auto-pruning gate
+            // Verifies: (6A) budget=0 & ttl=0 disables auto-pruning completely;
+            //           (6B) startup lazy TTL sweep unlinks >30d inactive session & preserves unrelated files;
+            //           (6C) tight disk budget evicts oldest inactive session while sparing active (in_use)
+            //                session with DIFF==0 / maxabs 0.000000 restore;
+            //           (6D) pre-save lazy prune_inactive() evicts released inactive session on next save.
+            {
+                const std::string prune_dir = cache_dir + "_autoprune";
+                const std::string bystander = prune_dir + "/user_notes.txt";
+                const std::string bystander_tmp = prune_dir + "/notes.tmp";
+                auto fexists = [](const std::string& p) -> bool {
+                    struct stat st{};
+                    return ::stat(p.c_str(), &st) == 0;
+                };
+                auto set_mtime = [](const std::string& p, int64_t sec) -> bool {
+                    struct timespec ts[2];
+                    ts[0].tv_sec = (time_t)sec;
+                    ts[0].tv_nsec = 0;
+                    ts[1].tv_sec = (time_t)sec;
+                    ts[1].tv_nsec = 0;
+                    return ::utimensat(AT_FDCWD, p.c_str(), ts, 0) == 0;
+                };
+
+                gxnvme::SessionStore ps0;
+                if (!ps0.init(prune_dir, 16, "selftest", true, 0ULL, E.c[0].P.kv_i8, 0ULL, 0)) {
+                    std::printf("kv nvme selftest: autoprune seed init FAILED\n");
+                    bad++;
+                    checks++;
+                } else {
+                    ps0.purge_all();
+                    bool seed_ok = true;
+                    reset_state(E);
+                    ps0.on_reset();
+                    seed_ok = seed_ok && serve_prefill(E, a, 0, (int)a.size(), 0, nullptr) &&
+                              ps0.save_session(E, a);
+                    reset_state(E);
+                    ps0.on_reset();
+                    seed_ok = seed_ok && serve_prefill(E, b2, 0, (int)b2.size(), 0, nullptr) &&
+                              ps0.save_session(E, b2);
+                    reset_state(E);
+                    ps0.on_reset();
+                    seed_ok = seed_ok && serve_prefill(E, a_odd, 0, (int)a_odd.size(), 0, nullptr) &&
+                              ps0.save_session(E, a_odd);
+
+                    const int i_exp = ps0.find_exact(a);
+                    const int i_old = ps0.find_exact(b2);
+                    const int i_act = ps0.find_exact(a_odd);
+                    std::string p_exp_gx, p_exp_kd, p_old_gx, p_old_kd, p_act_gx, p_act_kd;
+                    if (seed_ok && i_exp >= 0 && i_old >= 0 && i_act >= 0) {
+                        p_exp_gx = ps0.slots[(size_t)i_exp].path;
+                        p_exp_kd = ps0.kvdat_path(ps0.slots[(size_t)i_exp].lineage_id);
+                        p_old_gx = ps0.slots[(size_t)i_old].path;
+                        p_old_kd = ps0.kvdat_path(ps0.slots[(size_t)i_old].lineage_id);
+                        p_act_gx = ps0.slots[(size_t)i_act].path;
+                        p_act_kd = ps0.kvdat_path(ps0.slots[(size_t)i_act].lineage_id);
+                    } else {
+                        seed_ok = false;
+                    }
+                    ps0.shutdown();
+
+                    // Drop unrelated bystander files to verify strict ownership guard.
+                    if (FILE* f = std::fopen(bystander.c_str(), "wb")) {
+                        std::fputs("keep-me\n", f);
+                        std::fclose(f);
+                    }
+                    if (FILE* f = std::fopen(bystander_tmp.c_str(), "wb")) {
+                        std::fputs("keep-tmp\n", f);
+                        std::fclose(f);
+                    }
+
+                    const int64_t now_s = gxnvme::now_epoch_sec();
+                    seed_ok = seed_ok &&
+                              set_mtime(p_exp_gx, now_s - 35LL * 86400LL) &&
+                              set_mtime(p_old_gx, now_s - 2LL * 86400LL) &&
+                              set_mtime(p_act_gx, now_s - 1LL * 86400LL);
+
+                    // 6A: --kv-disk-budget-gib 0 --kv-ttl-days 0 leaves all sessions untouched.
+                    bool ok_6a = false;
+                    if (seed_ok) {
+                        gxnvme::SessionStore ps_off;
+                        ok_6a = ps_off.init(prune_dir, 16, "selftest", true, 0ULL,
+                                            E.c[0].P.kv_i8, 0ULL, 0) &&
+                                ps_off.disk_budget_bytes == 0ULL &&
+                                ps_off.ttl_days == 0 &&
+                                ps_off.slots.size() == 3 &&
+                                ps_off.stats.pruned_sessions == 0 &&
+                                ps_off.stats.pruned_bytes == 0 &&
+                                fexists(p_exp_gx) && fexists(p_old_gx) && fexists(p_act_gx) &&
+                                fexists(bystander) && fexists(bystander_tmp);
+                        ps_off.shutdown();
+                    }
+
+                    // 6B + 6C + 6D: Startup TTL sweep, over-budget + in_use protection, and pre-save prune.
+                    bool ok_6b = false, ok_6c = false, ok_6d = false;
+                    int d_act = 1000;
+                    double l_act = 1e9;
+                    uint64_t p_sess_final = 0, p_bytes_final = 0;
+                    if (ok_6a) {
+                        gxnvme::SessionStore ps_on;
+                        if (ps_on.init(prune_dir, 16, "selftest", true,
+                                       gxnvme::kDefaultDiskBudgetBytes, E.c[0].P.kv_i8, 0ULL,
+                                       gxnvme::kDefaultTtlDays)) {
+                            // 6B: 35-day-old S_expired must be pruned on startup; bystanders intact.
+                            ok_6b = (ps_on.disk_budget_bytes == gxnvme::kDefaultDiskBudgetBytes) &&
+                                    (ps_on.ttl_days == gxnvme::kDefaultTtlDays) &&
+                                    (ps_on.slots.size() == 2) &&
+                                    (ps_on.find_exact(a) < 0) &&
+                                    (ps_on.find_exact(b2) >= 0) &&
+                                    (ps_on.find_exact(a_odd) >= 0) &&
+                                    !fexists(p_exp_gx) && !fexists(p_exp_kd) &&
+                                    (ps_on.stats.pruned_sessions == 1) &&
+                                    (ps_on.stats.pruned_bytes > 0) &&
+                                    fexists(bystander) && fexists(bystander_tmp);
+
+                            // 6C: Mark S_active (a_odd) in_use=1 AND make it 40d old + set 1 KiB budget.
+                            // S_old_inactive (b2) must be pruned; S_active must be spared & DIFF==0!
+                            const int idx_act = ps_on.find_exact(a_odd);
+                            uint64_t act_seq = 0;
+                            if (ok_6b && idx_act >= 0) {
+                                ps_on.slots[(size_t)idx_act].last_access_sec = now_s - 40LL * 86400LL;
+                                act_seq = ps_on.acquire_slot(idx_act);
+                                ps_on.disk_budget_bytes = 1024ULL;
+                                const uint64_t pb_before = ps_on.stats.pruned_bytes;
+                                const size_t n_pr = ps_on.prune_inactive();
+                                const int idx_after = ps_on.find_exact(a_odd);
+                                bool load_ok = false;
+                                if (idx_after >= 0) {
+                                    reset_state(E);
+                                    std::vector<int32_t> g_act;
+                                    std::vector<float> lg_act;
+                                    load_ok = ps_on.load_session(E, idx_after) &&
+                                              continue_from(a_odd2, (int)a_odd.size(), 16, g_act, &lg_act);
+                                    if (load_ok) {
+                                        d_act = cmp_tokens(g_act, r_odd);
+                                        l_act = maxabs(lg_act, l_odd);
+                                    }
+                                }
+                                ok_6c = (n_pr == 1) &&
+                                        (ps_on.slots.size() == 1) &&
+                                        (ps_on.find_exact(b2) < 0) &&
+                                        !fexists(p_old_gx) && !fexists(p_old_kd) &&
+                                        (idx_after >= 0) &&
+                                        fexists(p_act_gx) && fexists(p_act_kd) &&
+                                        (ps_on.stats.pruned_sessions == 2) &&
+                                        (ps_on.stats.pruned_bytes > pb_before) &&
+                                        load_ok && (d_act == 0) && (l_act == 0.0) &&
+                                        fexists(bystander) && fexists(bystander_tmp);
+                            }
+
+                            // 6D: Release S_active, reset active lineage, save new session -> pre-save lazy prune!
+                            if (ok_6c) {
+                                ps_on.release_slot_by_seq(act_seq);
+                                reset_state(E);
+                                ps_on.on_reset();
+                                const uint64_t pb_before = ps_on.stats.pruned_bytes;
+                                const bool sv_ok = serve_prefill(E, a, 0, (int)a.size(), 0, nullptr) &&
+                                                   ps_on.save_session(E, a);
+                                ok_6d = sv_ok &&
+                                        (ps_on.find_exact(a_odd) < 0) &&
+                                        !fexists(p_act_gx) && !fexists(p_act_kd) &&
+                                        (ps_on.find_exact(a) >= 0) &&
+                                        (ps_on.stats.pruned_sessions == 3) &&
+                                        (ps_on.stats.pruned_bytes > pb_before) &&
+                                        fexists(bystander) && fexists(bystander_tmp);
+                            }
+                            p_sess_final = ps_on.stats.pruned_sessions;
+                            p_bytes_final = ps_on.stats.pruned_bytes;
+                            ps_on.purge_all();
+                            ps_on.shutdown();
+                        }
+                    }
+
+                    ::unlink(bystander.c_str());
+                    ::unlink(bystander_tmp.c_str());
+                    ::rmdir(prune_dir.c_str());
+                    bad += (!seed_ok) + (!ok_6a) + (!ok_6b) + (!ok_6c) + (!ok_6d);
+                    checks += 5;
+                    std::printf("kv nvme selftest: auto-pruning: off=%d ttl=%d budget+in_use=%d "
+                                "presave=%d | spared_diff=%d maxabs=%.6f | pruned=%llu (%.2f MB)\n",
+                                (int)ok_6a, (int)ok_6b, (int)ok_6c, (int)ok_6d, d_act, l_act,
+                                (unsigned long long)p_sess_final, (double)p_bytes_final / 1e6);
+                }
+            }
         }
     }
 
@@ -2271,6 +2472,987 @@ static int serve_nvme_selftest(Engine& E, const std::string& cache_dir) {
     return bad == 0 ? 0 : 1;
 }
 
+// ============================================================================
+// §54 (v0.2.1): Continuous-Batching HTTP Scheduler (`--max-batch B`, 2 <= B <= 8)
+//   - Dedicated single engine-loop thread owns ALL GPU work (0 cross-thread HIP races).
+//   - Concurrent HTTP connection threads enqueue `BatchJob`s and stream SSE deltas live.
+//   - Two-tier execution:
+//       * B == 1 solo in Slot 0: untouched `g_gexec` (+ `DFlash-2` / `SAM` spec if loaded).
+//       * B >= 2 active slots: non-speculative `run_batch_multislot` (`T = B`, 1 tok/slot/step)
+//         with per-slot GDN/KV/PLE/idx isolation, per-slot DICE/Sampler RNG, and chunked-prefill
+//         interleaving (`g_prefill_batch_chunk` = 512..1024 tok chunks between decode steps).
+//   - Client disconnect cancellation frees the slot immediately without leaking GDN/KV state.
+// ============================================================================
+static bool sock_peer_closed(int fd) {
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLRDHUP | POLLHUP | POLLERR;
+    const int rc = ::poll(&pfd, 1, 0);
+    if (rc < 0) return (errno != EINTR);
+    if (rc == 0) return false;
+    if (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char peek = 0;
+        const ssize_t n = ::recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    }
+    return false;
+}
+
+struct BatchJob {
+    GenReq req;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> deltas;
+    GenResult res;
+    bool done = false;
+    bool ok = true;
+    std::atomic<bool> cancelled{false};
+
+    explicit BatchJob(const GenReq& r) : req(r) {}
+
+    void push_delta(const std::string& s) {
+        if (s.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            deltas.push_back(s);
+        }
+        cv.notify_one();
+    }
+    void finish(bool success) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ok = success;
+            done = true;
+        }
+        cv.notify_all();
+    }
+};
+
+struct ContBatchStats {
+    int max_batch = 1;
+    int active_slots = 0;
+    int prefilling_slots = 0;
+    int decoding_slots = 0;
+    int queued_requests = 0;
+    uint64_t total_t1_steps = 0;
+    uint64_t total_batch_steps = 0;
+    uint64_t total_prefill_chunks = 0;
+    uint64_t total_cancelled = 0;
+};
+
+class ContBatchScheduler {
+public:
+    explicit ContBatchScheduler(Engine& eng) : E_(eng), max_batch_(eng.max_batch) {}
+    ~ContBatchScheduler() { stop(); }
+
+    void start() {
+        stop_flag_.store(false, std::memory_order_release);
+        th_ = std::thread([this]() { run_loop(); });
+    }
+
+    void stop() {
+        stop_flag_.store(true, std::memory_order_seq_cst);
+        {
+            std::lock_guard<std::mutex> lk(qmu_);
+            while (!queue_.empty()) {
+                auto j = queue_.front();
+                queue_.pop_front();
+                j->finish(false);
+            }
+        }
+        qcv_.notify_all();
+        if (th_.joinable()) th_.join();
+    }
+
+    void enqueue(const std::shared_ptr<BatchJob>& job) {
+        {
+            std::lock_guard<std::mutex> lk(qmu_);
+            if (stop_flag_.load(std::memory_order_acquire)) {
+                job->finish(false);
+                return;
+            }
+            queue_.push_back(job);
+            stat_queued_.store((int)queue_.size(), std::memory_order_relaxed);
+        }
+        qcv_.notify_one();
+    }
+
+    void notify() { qcv_.notify_one(); }
+
+    ContBatchStats stats() const {
+        ContBatchStats s;
+        s.max_batch            = max_batch_;
+        s.active_slots         = stat_active_.load(std::memory_order_relaxed);
+        s.prefilling_slots     = stat_prefilling_.load(std::memory_order_relaxed);
+        s.decoding_slots       = stat_decoding_.load(std::memory_order_relaxed);
+        s.queued_requests      = stat_queued_.load(std::memory_order_relaxed);
+        s.total_t1_steps       = stat_t1_steps_.load(std::memory_order_relaxed);
+        s.total_batch_steps    = stat_batch_steps_.load(std::memory_order_relaxed);
+        s.total_prefill_chunks = stat_pf_chunks_.load(std::memory_order_relaxed);
+        s.total_cancelled      = stat_cancelled_.load(std::memory_order_relaxed);
+        return s;
+    }
+
+private:
+    enum SlotPhase { SLOT_FREE = 0, SLOT_PREFILL = 1, SLOT_DECODE = 2 };
+    enum EmitRc { EMIT_FEED = 0, EMIT_STOP = 1, EMIT_GONE = 2, EMIT_FULL = 3 };
+
+    struct SlotCtx {
+        SlotPhase phase = SLOT_FREE;
+        std::shared_ptr<BatchJob> job;
+        std::vector<int64_t> hist;
+        int pos = 0;
+        int pf_done = 0;
+        int next_tok = 0;
+        bool use_dice = true;
+        gx_dice::DiceSampleCfg dice_cfg{};
+        Sampler samp{-1};
+        TokenCounts counts;
+        Tokenizer::Stream dec;
+        std::string pend;
+        size_t max_stop = 0;
+        bool df2_primed = false;
+        std::chrono::steady_clock::time_point t_start;
+        std::chrono::steady_clock::time_point t_pf_done;
+    };
+
+    Engine& E_;
+    int max_batch_ = 1;
+    std::mutex qmu_;
+    std::condition_variable qcv_;
+    std::deque<std::shared_ptr<BatchJob>> queue_;
+    std::atomic<bool> stop_flag_{false};
+    std::thread th_;
+    SlotCtx slots_[gx::tp2::kMaxBatchSlots];
+    int pf_rr_ = 0;
+    std::vector<int64_t> stop_ids_;
+    std::vector<float> scratch_logits_;
+
+    std::atomic<int>      stat_active_{0};
+    std::atomic<int>      stat_prefilling_{0};
+    std::atomic<int>      stat_decoding_{0};
+    std::atomic<int>      stat_queued_{0};
+    std::atomic<uint64_t> stat_t1_steps_{0};
+    std::atomic<uint64_t> stat_batch_steps_{0};
+    std::atomic<uint64_t> stat_pf_chunks_{0};
+    std::atomic<uint64_t> stat_cancelled_{0};
+
+    static gx_dice::DiceSampleCfg make_dice_cfg(const SampleParams& sp) {
+        gx_dice::DiceSampleCfg c;
+        c.temp  = (sp.temperature > 1e-5f) ? sp.temperature : 0.0f;
+        c.top_p = sp.top_p;
+        c.min_p = sp.min_p;
+        c.top_k = sp.top_k;
+        if (sp.seed >= 0) {
+            c.seed = (uint64_t)sp.seed;
+        } else {
+            std::random_device rd;
+            c.seed = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+        }
+        return c;
+    }
+
+    static bool no_penalties(const SampleParams& sp) {
+        return sp.presence_penalty == 0.0f && sp.frequency_penalty == 0.0f &&
+               sp.repetition_penalty == 1.0f;
+    }
+
+    bool queue_nonempty() {
+        std::lock_guard<std::mutex> lk(qmu_);
+        return !queue_.empty();
+    }
+
+    void update_slot_gauges() {
+        int act = 0, pf = 0, dec = 0;
+        for (int s = 0; s < max_batch_; ++s) {
+            if (slots_[s].phase != SLOT_FREE) ++act;
+            if (slots_[s].phase == SLOT_PREFILL) ++pf;
+            if (slots_[s].phase == SLOT_DECODE) ++dec;
+        }
+        stat_active_.store(act, std::memory_order_relaxed);
+        stat_prefilling_.store(pf, std::memory_order_relaxed);
+        stat_decoding_.store(dec, std::memory_order_relaxed);
+    }
+
+    EmitRc emit_slot_tok(SlotCtx& sc, int tok) {
+        if (sc.job->cancelled.load(std::memory_order_acquire)) return EMIT_GONE;
+        bool is_stop = false;
+        for (int64_t sid : stop_ids_) {
+            if (sid == (int64_t)tok) { is_stop = true; break; }
+        }
+        if (!is_stop) {
+            const std::string chunk = sc.dec.push(g_tok, tok);
+            if (!chunk.empty()) {
+                sc.pend += chunk;
+                if (sc.max_stop > 0) {
+                    bool cut = false;
+                    size_t at = std::string::npos;
+                    for (const auto& s : sc.job->req.stop_strings) {
+                        const size_t f = sc.pend.find(s);
+                        if (f != std::string::npos && f < at) { at = f; cut = true; }
+                    }
+                    if (cut) {
+                        const std::string emit = sc.pend.substr(0, at);
+                        if (!emit.empty()) {
+                            sc.job->res.text += emit;
+                            if (sc.job->req.stream) sc.job->push_delta(emit);
+                        }
+                        sc.pend.clear();
+                        sc.job->res.finish = 2;
+                        return EMIT_STOP;
+                    }
+                    if (sc.pend.size() > sc.max_stop - 1) {
+                        const std::string emit = sc.pend.substr(0, sc.pend.size() - (sc.max_stop - 1));
+                        sc.pend.erase(0, emit.size());
+                        sc.job->res.text += emit;
+                        if (sc.job->req.stream) sc.job->push_delta(emit);
+                    }
+                } else {
+                    sc.job->res.text += sc.pend;
+                    if (sc.job->req.stream) sc.job->push_delta(sc.pend);
+                    sc.pend.clear();
+                }
+            }
+        }
+        if (is_stop) {
+            sc.job->res.finish = 1;
+            return EMIT_STOP;
+        }
+        sc.job->res.ids.push_back(tok);
+        sc.counts.add(tok);
+        if ((int)sc.job->res.ids.size() >= sc.job->req.max_tokens) {
+            sc.job->res.finish = 0;
+            return EMIT_FULL;
+        }
+        return EMIT_FEED;
+    }
+
+    void retire_slot(int s, bool ok) {
+        SlotCtx& sc = slots_[s];
+        if (sc.phase == SLOT_FREE) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (sc.job) {
+            const bool gone = sc.job->cancelled.load(std::memory_order_acquire);
+            if (gone) stat_cancelled_.fetch_add(1, std::memory_order_relaxed);
+            if (ok && !gone && !sc.pend.empty()) {
+                sc.job->res.text += sc.pend;
+                if (sc.job->req.stream) sc.job->push_delta(sc.pend);
+                sc.pend.clear();
+            }
+            if (sc.phase == SLOT_PREFILL) {
+                sc.job->res.prefill_ms =
+                    std::chrono::duration<double, std::milli>(now - sc.t_start).count();
+                sc.job->res.decode_ms = 0.0;
+            } else {
+                sc.job->res.prefill_ms =
+                    std::chrono::duration<double, std::milli>(sc.t_pf_done - sc.t_start).count();
+                sc.job->res.decode_ms =
+                    std::chrono::duration<double, std::milli>(now - sc.t_pf_done).count();
+            }
+            sc.job->finish(ok && !gone);
+        }
+        sc.phase = SLOT_FREE;
+        sc.job.reset();
+        sc.hist.clear();
+        sc.pos = 0;
+        sc.pf_done = 0;
+        sc.next_tok = 0;
+        sc.pend.clear();
+        sc.dec = Tokenizer::Stream{};
+        sc.counts.n.clear();
+        sc.df2_primed = false;
+    }
+
+    int sample_t1_slot(SlotCtx& sc, int abs_pos) {
+        if (sc.use_dice) return pick_tok_eval_cfg(E_, abs_pos, sc.dice_cfg);
+        read_logits(E_, scratch_logits_);
+        return sc.samp.sample(scratch_logits_, sc.job->req.sp, sc.counts);
+    }
+
+    // Solo B==1 Slot-0 DFlash-2 + SAM speculative decode window (checks queue after every window
+    // so arriving concurrent requests interrupt within <= 15 ms with zero leaked state).
+    bool run_df2_window_slot0(SlotCtx& sc, int slot_kv_max) {
+        df2::DFlash2Ctx& D = g_df2;
+        const bool lazy = (std::getenv("GX_SPEC_NOLAZY") == nullptr);
+        if (!snap_ensure(E_, !lazy)) { sc.df2_primed = false; return true; }
+        const int rem = sc.job->req.max_tokens - (int)sc.job->res.ids.size();
+        const int max_sam = std::min(g_spec, tp2::kMaxT - 1);
+        const int df2_cap = df2::df2_extrap_enabled()
+                                ? (gx_df2::kMaxBlock - 1)
+                                : std::min(gx_df2::kMaxBlock - 1, D.mod.cfg.block_size - 1);
+        const int K_sam = std::min(max_sam, std::min(rem, slot_kv_max - sc.pos - 2));
+        const int K_df2 = std::min(std::min(max_sam, df2_cap), std::min(rem, slot_kv_max - sc.pos - 2));
+        if (K_sam < 1 || K_df2 < 1) {
+            sc.df2_primed = false;
+            return true;
+        }
+        int32_t drafts[tp2::kMaxT] = {0};
+        float probs[tp2::kMaxT] = {0.0f};
+        int D_run = 0;
+        const bool use_sam = df2::df2_sam_enabled();
+        const bool use_chain = use_sam && df2::df2_sam_chain_enabled();
+        int32_t sam_d[tp2::kMaxT] = {0};
+        int sam_n = 0;
+        const int mlen = use_sam ? D.ngram.query(K_sam, sam_d, &sam_n) : 0;
+        if ((mlen >= 6 && sam_n >= 3) || (mlen >= 5 && sam_n >= 4)) {
+            D_run = sam_n;
+            for (int i = 0; i < D_run; ++i) drafts[i] = sam_d[i];
+        } else {
+            if (!df2::df2_draft_block(E_, D, (int32_t)sc.next_tok, sc.pos, K_df2, drafts, probs)) {
+                sc.df2_primed = false;
+                return true;
+            }
+            const char* e_conf = std::getenv("GX_DF2_CONF");
+            const float conf_thr = (e_conf && *e_conf)
+                ? (float)std::atof(e_conf)
+                : ((gx::ActiveSpec::kEmbd > 2048) ? (pool_is_high_res() ? 0.48f : 0.52f) : 0.38f);
+            int keep = 0;
+            for (int d = 0; d < K_df2; ++d) {
+                if (probs[d] < conf_thr) break;
+                ++keep;
+            }
+            D_run = keep;
+            if (use_chain && D_run >= 1 && D_run < K_sam && probs[D_run - 1] >= 0.45f) {
+                int32_t chain_d[tp2::kMaxT] = {0};
+                int chain_n = 0;
+                const int cmlen = D.ngram.query_with_extra(drafts, D_run, K_sam - D_run, chain_d, &chain_n);
+                if (cmlen >= 6 && chain_n >= 2) {
+                    const int add = (cmlen >= 8) ? chain_n
+                                                 : ((cmlen >= 7) ? std::min(chain_n, 6) : std::min(chain_n, 3));
+                    for (int i = 0; i < add; ++i) drafts[D_run + i] = chain_d[i];
+                    D_run += add;
+                }
+            }
+        }
+        if (D_run <= 0) {
+            if (!run_token_slot_graph(E_, 0, sc.next_tok, sc.pos, sc.hist)) return false;
+            const int tok_new = pick_tok(E_);
+            GXH(hipSetDevice(E_.c[0].dev));
+            D.mod.ingest_context(D.d_tap_t1, 1, sc.pos, E_.st[0], true, E_.od[0].get());
+            sc.pos += 1;
+            stat_t1_steps_.fetch_add(1, std::memory_order_relaxed);
+            sc.job->res.spec_win += 1;
+            sc.job->res.spec_acc += 1;
+            D.ngram.push((int32_t)tok_new);
+            df2::df2_note_tok(D, (int32_t)tok_new, sc.pos);
+            const EmitRc erc = emit_slot_tok(sc, tok_new);
+            if (erc != EMIT_FEED || sc.pos + 2 >= slot_kv_max) {
+                retire_slot(0, erc != EMIT_GONE);
+                return true;
+            }
+            sc.next_tok = tok_new;
+            return true;
+        }
+        const int T = D_run + 1;
+        int64_t toks[tp2::kMaxT];
+        toks[0] = sc.next_tok;
+        for (int i = 0; i < D_run; ++i) toks[i + 1] = drafts[i];
+        if (E_.bound_slot != 0) slot_bind(E_, 0);
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E_.c[r].dev));
+            batch_snap_copy(g_snap[r], E_.c[r].ssm_base, E_.c[r].conv_base, E_.c[r].P.ple_hist,
+                            true, E_.st[r], E_.c[r].P.idx_tail, E_.c[r].P.idx_dead,
+                            E_.c[r].ssm_q8_base, E_.c[r].ssm_sc_base);
+        }
+        int vg[tp2::kMaxT] = {0};
+        int a = 1;
+        int32_t tok_new = 0;
+        {
+            HistSwapGuard hguard(E_.hist, sc.hist);
+            if (!run_batch_fast(E_, toks, T, sc.pos, true, true, lazy)) return false;
+            for (int t = 0; t < T; ++t) {
+                const int i0 = (int)g_bvfold_pin[0][t * 2 + 1];
+                if constexpr (gx::ActiveSpec::kTP > 1) {
+                    const float v0 = g_bvfold_pin[0][t * 2 + 0];
+                    const float v1 = g_bvfold_pin[1][t * 2 + 0];
+                    const int i1 = (int)g_bvfold_pin[1][t * 2 + 1];
+                    vg[t] = (v1 > v0) ? (tp2::kHeadRowsLoc + i1) : i0;
+                } else {
+                    vg[t] = i0;
+                }
+            }
+            int j = D_run;
+            for (int t = 0; t < D_run; ++t) {
+                if (vg[t] != (int)drafts[t]) { j = t; break; }
+            }
+            a = j + 1;
+            tok_new = (int32_t)vg[j];
+            const bool ovl_ctx = (D.ctx_st != nullptr);
+            if (ovl_ctx) {
+                GXH(hipSetDevice(E_.c[0].dev));
+                D.mod.ingest_context(D.d_tap_bt, a, sc.pos, D.ctx_st, true, nullptr);
+            }
+            if (lazy || a < T) {
+                if (!run_rollback_fast(E_, a, true)) return false;
+            }
+            E_.hist.resize((size_t)(sc.pos + a));
+            set_pos(E_, sc.pos + a);
+            GXH(hipSetDevice(E_.c[0].dev));
+            if (ovl_ctx) {
+                GXH(hipStreamSynchronize(D.ctx_st));
+            } else {
+                D.mod.ingest_context(D.d_tap_bt, a, sc.pos, E_.st[0], true, E_.od[0].get());
+            }
+        }
+        sc.job->res.spec_win += 1;
+        sc.job->res.spec_acc += a;
+        stat_t1_steps_.fetch_add((uint64_t)a, std::memory_order_relaxed);
+        for (int m = 1; m < a; ++m) {
+            const int32_t acc_t = (int32_t)toks[m];
+            D.ngram.push(acc_t);
+            df2::df2_note_tok(D, acc_t, sc.pos + m);
+            const EmitRc erc = emit_slot_tok(sc, acc_t);
+            if (erc != EMIT_FEED) {
+                sc.pos += a;
+                retire_slot(0, erc != EMIT_GONE);
+                return true;
+            }
+        }
+        sc.pos += a;
+        D.ngram.push(tok_new);
+        df2::df2_note_tok(D, tok_new, sc.pos);
+        const EmitRc erc = emit_slot_tok(sc, tok_new);
+        if (erc != EMIT_FEED || sc.pos + 2 >= slot_kv_max) {
+            retire_slot(0, erc != EMIT_GONE);
+            return true;
+        }
+        sc.next_tok = tok_new;
+        return true;
+    }
+
+    void run_loop() {
+        stop_ids_ = g_tok.stop_ids();
+        const int slot_kv_max = E_.c[0].P.kv_i8 ? E_.c[0].P.kv_max : tp2::kMaxPos;
+
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            // 1. Cancel sweep on all active slots (frees disconnected clients immediately).
+            for (int s = 0; s < max_batch_; ++s) {
+                if (slots_[s].phase != SLOT_FREE &&
+                    slots_[s].job->cancelled.load(std::memory_order_acquire)) {
+                    retire_slot(s, false);
+                }
+            }
+
+            // 2. Admit queued requests into lowest available free slots (prefers Slot 0).
+            {
+                std::unique_lock<std::mutex> lk(qmu_);
+                while (!queue_.empty()) {
+                    int free_s = -1;
+                    for (int s = 0; s < max_batch_; ++s) {
+                        if (slots_[s].phase == SLOT_FREE) { free_s = s; break; }
+                    }
+                    if (free_s < 0) break;
+                    auto job = queue_.front();
+                    queue_.pop_front();
+                    stat_queued_.store((int)queue_.size(), std::memory_order_relaxed);
+                    if (job->cancelled.load(std::memory_order_acquire)) {
+                        stat_cancelled_.fetch_add(1, std::memory_order_relaxed);
+                        job->finish(false);
+                        continue;
+                    }
+                    const bool q_empty_now = queue_.empty();
+                    lk.unlock();
+
+                    bool any_other = false;
+                    for (int s = 0; s < max_batch_; ++s) {
+                        if (s != free_s && slots_[s].phase != SLOT_FREE) { any_other = true; break; }
+                    }
+                    slot_reset(E_, free_s);
+                    SlotCtx& sc = slots_[free_s];
+                    sc.phase = SLOT_PREFILL;
+                    sc.job = job;
+                    sc.hist.clear();
+                    sc.pos = 0;
+                    sc.pf_done = 0;
+                    sc.next_tok = 0;
+                    sc.use_dice = no_penalties(job->req.sp);
+                    sc.dice_cfg = make_dice_cfg(job->req.sp);
+                    sc.samp.reseed(job->req.sp.seed);
+                    sc.counts.n.clear();
+                    sc.counts.add_all(job->req.ids);
+                    sc.dec = Tokenizer::Stream{};
+                    sc.pend.clear();
+                    sc.max_stop = 0;
+                    for (const auto& ss : job->req.stop_strings)
+                        sc.max_stop = std::max(sc.max_stop, ss.size());
+                    sc.t_start = std::chrono::steady_clock::now();
+                    sc.job->res.prompt_tokens = (int)job->req.ids.size();
+                    sc.job->res.reused = 0;
+                    sc.df2_primed = (free_s == 0 && !any_other && q_empty_now &&
+                                     g_spec > 0 && df2::df2_ready(g_df2) &&
+                                     job->req.allow_spec && is_pure_greedy(job->req.sp) &&
+                                     std::getenv("GX_SERVE_NO_SPEC") == nullptr);
+                    if (sc.df2_primed) {
+                        g_df2.mod.reset_context();
+                        g_df2.ngram.reset();
+                        g_df2.high_pos[0] = -1000000;
+                        g_df2.high_pos[1] = -1000000;
+                        g_df2.high_pos[2] = -1000000;
+                    }
+                    // If a second slot just joined, invalidate solo DFlash-2 priming on Slot 0.
+                    if (free_s != 0 && slots_[0].phase != SLOT_FREE) {
+                        slots_[0].df2_primed = false;
+                    }
+
+                    lk.lock();
+                }
+
+                // Wait cleanly if all slots are idle and queue is empty.
+                bool any_active = false;
+                for (int s = 0; s < max_batch_; ++s) {
+                    if (slots_[s].phase != SLOT_FREE) { any_active = true; break; }
+                }
+                update_slot_gauges();
+                if (!any_active && queue_.empty() && !stop_flag_.load(std::memory_order_acquire)) {
+                    qcv_.wait(lk, [&]() {
+                        return !queue_.empty() || stop_flag_.load(std::memory_order_acquire);
+                    });
+                    continue;
+                }
+            }
+
+            // 3. Chunked-prefill interleaving: advance at most ONE prefilling slot by at most
+            //    `g_prefill_batch_chunk` (512..1024) tokens before running active decode steps.
+            int pf_slot = -1;
+            for (int k = 0; k < max_batch_; ++k) {
+                const int s = (pf_rr_ + k) % max_batch_;
+                if (slots_[s].phase == SLOT_PREFILL) {
+                    pf_slot = s;
+                    pf_rr_ = (s + 1) % max_batch_;
+                    break;
+                }
+            }
+            if (pf_slot >= 0) {
+                SlotCtx& sc = slots_[pf_slot];
+                if (sc.job->cancelled.load(std::memory_order_acquire)) {
+                    retire_slot(pf_slot, false);
+                } else {
+                    const auto& ids = sc.job->req.ids;
+                    const int nids = (int)ids.size();
+                    const int pf_body = nids - 1;
+                    // Drop solo DFlash-2 priming if another slot or queued job appeared.
+                    if (sc.df2_primed) {
+                        bool solo = !queue_nonempty();
+                        for (int s = 0; s < max_batch_; ++s)
+                            if (s != pf_slot && slots_[s].phase != SLOT_FREE) solo = false;
+                        if (!solo) sc.df2_primed = false;
+                    }
+                    bool pf_ok = true;
+                    if (sc.pf_done < pf_body) {
+                        const int take = std::min(g_prefill_batch_chunk, pf_body - sc.pf_done);
+                        if (sc.df2_primed) {
+                            const int win = g_df2.mod.cfg.win;
+                            const int fk  = g_df2.mod.cfg.n_taps * g_df2.mod.cfg.H;
+                            const int tail_start = std::max(0, pf_body - win);
+                            const int ov_a = std::max(sc.pf_done, tail_start);
+                            const int ov_b = sc.pf_done + take;
+                            const int ov_n = std::max(0, ov_b - ov_a);
+                            const bool try_wmma = (g_prefill_chunk >= 32 && take >= 64 &&
+                                                   std::getenv("GX_SERVE_NO_WMMA_PF") == nullptr);
+                            bool did_wmma_df2 = false;
+                            if (try_wmma && ov_n > 0) {
+                                __half* h_tap = nullptr;
+                                __half* d_tap = nullptr;
+                                GXH(hipSetDevice(E_.c[0].dev));
+                                GXH(hipHostMalloc((void**)&h_tap, (size_t)ov_n * (size_t)fk * sizeof(__half),
+                                                  hipHostMallocPortable | hipHostMallocMapped));
+                                GXH(hipHostGetDevicePointer((void**)&d_tap, h_tap, 0));
+                                prefill::pfch::pf_df2_tap_set(
+                                    d_tap, ov_a, ov_n, g_df2.mod.cfg.n_taps,
+                                    E_.c[0].P.df2_tap_entry, E_.c[0].P.df2_tap_block_input != 0);
+                                int prc = 4;
+                                {
+                                    HistSwapGuard hg(E_.hist, sc.hist);
+                                    SlotBindGuard bg(E_, 0);
+                                    prc = prefill::pfch::pf_chunk_run_at(
+                                        E_, ids.data() + sc.pf_done, take,
+                                        std::min(take, g_prefill_chunk), sc.pf_done, nullptr);
+                                }
+                                prefill::pfch::pf_df2_tap_clear();
+                                if (prc == 0) {
+                                    E_.dev_cur_pos = -1;
+                                    GXH(hipSetDevice(E_.c[0].dev));
+                                    for (int off = 0; off < ov_n; off += gx_df2::kMaxBlock) {
+                                        const int B = std::min(gx_df2::kMaxBlock, ov_n - off);
+                                        const int64_t nel = (int64_t)B * (int64_t)fk;
+                                        df2::k_df2_f16_to_f32<<<tp2::grd(nel, 256), 256, 0, E_.st[0]>>>(
+                                            d_tap + (size_t)off * (size_t)fk, g_df2.d_pf_batch_f32, nel);
+                                        g_df2.mod.ingest_context(g_df2.d_pf_batch_f32, B, ov_a + off, E_.st[0]);
+                                    }
+                                    GXH(hipStreamSynchronize(E_.st[0]));
+                                    did_wmma_df2 = true;
+                                } else {
+                                    sc.hist.resize((size_t)sc.pf_done);
+                                    if (prc == 5 || kv_pager_has_io_error()) pf_ok = false;
+                                }
+                                (void)hipHostFree(h_tap);
+                            }
+                            if (pf_ok && !did_wmma_df2) {
+                                if (ov_n == 0) {
+                                    pf_ok = slot_prefill_chunk(E_, 0, ids.data() + sc.pf_done, take,
+                                                               sc.pf_done, sc.hist, true);
+                                } else {
+                                    // Short prompt or WMMA fallback: ingest DFlash-2 context via T=1 taps.
+                                    for (int p = sc.pf_done; p < sc.pf_done + take; ++p) {
+                                        if (!run_token_slot_graph(E_, 0, ids[(size_t)p], p, sc.hist)) {
+                                            pf_ok = false;
+                                            break;
+                                        }
+                                        if (p >= tail_start) {
+                                            GXH(hipSetDevice(E_.c[0].dev));
+                                            g_df2.mod.ingest_context(g_df2.d_tap_t1, 1, p, E_.st[0]);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            pf_ok = slot_prefill_chunk(E_, pf_slot, ids.data() + sc.pf_done, take,
+                                                       sc.pf_done, sc.hist, true);
+                        }
+                        if (pf_ok) {
+                            sc.pf_done += take;
+                            stat_pf_chunks_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    if (!pf_ok) {
+                        retire_slot(pf_slot, false);
+                    } else if (sc.pf_done == pf_body) {
+                        if (!run_token_slot_graph(E_, pf_slot, ids[(size_t)pf_body], pf_body, sc.hist)) {
+                            retire_slot(pf_slot, false);
+                        } else {
+                            if (sc.df2_primed) {
+                                GXH(hipSetDevice(E_.c[0].dev));
+                                g_df2.mod.ingest_context(g_df2.d_tap_t1, 1, pf_body, E_.st[0]);
+                                for (int i = 0; i < nids; ++i) {
+                                    const int32_t pt = (int32_t)ids[(size_t)i];
+                                    g_df2.ngram.push(pt);
+                                    df2::df2_note_tok(g_df2, pt, i);
+                                }
+                            }
+                            sc.t_pf_done = std::chrono::steady_clock::now();
+                            sc.pos = nids;
+                            const int tok0 = sample_t1_slot(sc, sc.pos);
+                            if (sc.df2_primed) {
+                                g_df2.ngram.push((int32_t)tok0);
+                                df2::df2_note_tok(g_df2, (int32_t)tok0, sc.pos);
+                            }
+                            const EmitRc erc = emit_slot_tok(sc, tok0);
+                            if (erc != EMIT_FEED || sc.pos + 2 >= slot_kv_max) {
+                                retire_slot(pf_slot, erc != EMIT_GONE);
+                            } else {
+                                sc.next_tok = tok0;
+                                sc.phase = SLOT_DECODE;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Decode step for all currently DECODING slots (runs every tick between prefill chunks!).
+            int dec_slots[gx::tp2::kMaxBatchSlots];
+            int n_dec = 0;
+            int n_pf_rem = 0;
+            for (int s = 0; s < max_batch_; ++s) {
+                if (slots_[s].phase == SLOT_PREFILL) ++n_pf_rem;
+                if (slots_[s].phase == SLOT_DECODE) {
+                    if (slots_[s].job->cancelled.load(std::memory_order_acquire)) {
+                        retire_slot(s, false);
+                        continue;
+                    }
+                    dec_slots[n_dec++] = s;
+                }
+            }
+            update_slot_gauges();
+            if (n_dec == 0) continue;
+
+            if (n_dec == 1) {
+                // Tier-1 B==1 Zero-Regression Fast Path
+                const int s = dec_slots[0];
+                SlotCtx& sc = slots_[s];
+                if (s == 0 && sc.df2_primed && n_pf_rem == 0 && !queue_nonempty() &&
+                    sc.pos + tp2::kMaxT < slot_kv_max) {
+                    if (!run_df2_window_slot0(sc, slot_kv_max)) retire_slot(0, false);
+                    continue;
+                }
+                sc.df2_primed = false;
+                if (!run_token_slot_graph(E_, s, sc.next_tok, sc.pos, sc.hist)) {
+                    retire_slot(s, false);
+                    continue;
+                }
+                sc.pos += 1;
+                stat_t1_steps_.fetch_add(1, std::memory_order_relaxed);
+                const int tok = sample_t1_slot(sc, sc.pos);
+                const EmitRc erc = emit_slot_tok(sc, tok);
+                if (erc != EMIT_FEED || sc.pos + 2 >= slot_kv_max) {
+                    retire_slot(s, erc != EMIT_GONE);
+                } else {
+                    sc.next_tok = tok;
+                }
+            } else {
+                // Tier-2 B>=2 Continuous-Batching Non-Spec Decode (`T = n_dec`)
+                int64_t toks[gx::tp2::kMaxBatchSlots];
+                int pos_arr[gx::tp2::kMaxBatchSlots];
+                int abs_pos[gx::tp2::kMaxBatchSlots];
+                std::vector<int64_t>* hists[gx::tp2::kMaxBatchSlots];
+                gx_dice::DiceSampleCfg cfgs[gx::tp2::kMaxBatchSlots];
+                for (int i = 0; i < n_dec; ++i) {
+                    SlotCtx& sc = slots_[dec_slots[i]];
+                    sc.df2_primed = false;
+                    toks[i]    = sc.next_tok;
+                    pos_arr[i] = sc.pos;
+                    abs_pos[i] = sc.pos + 1;
+                    hists[i]   = &sc.hist;
+                    cfgs[i]    = sc.use_dice ? sc.dice_cfg : gx_dice::DiceSampleCfg{};
+                }
+                if (!run_batch_multislot(E_, dec_slots, toks, pos_arr, hists, n_dec, true)) {
+                    for (int i = 0; i < n_dec; ++i) retire_slot(dec_slots[i], false);
+                    continue;
+                }
+                stat_batch_steps_.fetch_add(1, std::memory_order_relaxed);
+                int sampled[gx::tp2::kMaxBatchSlots] = {0};
+                pick_toks_multislot_dice(E_, n_dec, abs_pos, cfgs, sampled, true);
+                for (int i = 0; i < n_dec; ++i) {
+                    SlotCtx& sc = slots_[dec_slots[i]];
+                    if (!sc.use_dice) {
+                        read_logits_batch_row(E_, i, scratch_logits_);
+                        sampled[i] = sc.samp.sample(scratch_logits_, sc.job->req.sp, sc.counts);
+                    }
+                    sc.pos += 1;
+                    const EmitRc erc = emit_slot_tok(sc, sampled[i]);
+                    if (erc != EMIT_FEED || sc.pos + 2 >= slot_kv_max) {
+                        retire_slot(dec_slots[i], erc != EMIT_GONE);
+                    } else {
+                        sc.next_tok = sampled[i];
+                    }
+                }
+            }
+        }
+
+        // Shutdown: cleanly finish any remaining active slots.
+        for (int s = 0; s < max_batch_; ++s) {
+            if (slots_[s].phase != SLOT_FREE) retire_slot(s, false);
+        }
+        update_slot_gauges();
+    }
+};
+
+static void handle_completion_batch(Engine& E, ContBatchScheduler& sched, int fd,
+                                    const HttpReq& hr, bool chat) {
+    JValue root;
+    std::string err;
+    if (!json_parse(hr.body, root, err)) {
+        send_json(fd, 400, std::string("{\"error\":") + jstr("bad JSON: " + err) + "}");
+        return;
+    }
+    GenReq req;
+    if (!parse_common(root, req, err)) {
+        send_json(fd, 400, std::string("{\"error\":") + jstr(err) + "}");
+        return;
+    }
+    if (chat) {
+        if (!chat_tokens(root, req)) {
+            send_json(fd, 400, "{\"error\":\"messages[] is required\"}");
+            return;
+        }
+    } else {
+        const JValue* p = root.find("prompt");
+        std::string text;
+        if (p != nullptr && p->kind == JValue::kStr) text = p->str;
+        else if (p != nullptr && p->kind == JValue::kArr) {
+            for (const JValue& s : p->arr)
+                if (s.kind == JValue::kStr) text += s.str;
+        }
+        req.ids = g_tok.encode(text, true);
+    }
+    if (req.ids.empty()) {
+        send_json(fd, 400, "{\"error\":\"empty prompt\"}");
+        return;
+    }
+    if (!kv_fits_or_die(E, req.ids.size() + (size_t)req.max_tokens + 8, "serve batch request")) {
+        send_json(fd, 400, "{\"error\":\"prompt+max_tokens exceeds per-slot KV capacity (raise --max-context)\"}");
+        return;
+    }
+    const std::string id = now_id();
+    const std::string model = g_cfg.pack;
+    auto job = std::make_shared<BatchJob>(req);
+    sched.enqueue(job);
+
+    if (req.stream) {
+        if (!send_sse_head(fd)) {
+            job->cancelled.store(true, std::memory_order_release);
+            sched.notify();
+            return;
+        }
+        OutParser sparser;
+        std::vector<ParsedToolCall> s_tcs;
+        auto emit_ev = [&](const OutEvent& ev) -> bool {
+            for (const ParsedToolCall& tc : ev.tool_calls) s_tcs.push_back(tc);
+            bool alive = true;
+            if (!ev.reasoning.empty())
+                alive = sse_data(fd, "{\"id\":" + jstr(id) +
+                                         ",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":" +
+                                         jstr(model) + ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":" +
+                                         jstr(ev.reasoning) + "},\"finish_reason\":null}]}");
+            if (alive && !ev.content.empty())
+                alive = sse_data(fd, "{\"id\":" + jstr(id) +
+                                         ",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":" +
+                                         jstr(model) + ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" +
+                                         jstr(ev.content) + "},\"finish_reason\":null}]}");
+            if (alive && !ev.tool_calls.empty())
+                alive = sse_data(fd, "{\"id\":" + jstr(id) +
+                                         ",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":" +
+                                         jstr(model) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" +
+                                         tool_calls_json(ev.tool_calls, true) + "},\"finish_reason\":null}]}");
+            return alive;
+        };
+        bool client_alive = true;
+        while (client_alive) {
+            std::deque<std::string> batch_deltas;
+            bool is_done = false;
+            {
+                std::unique_lock<std::mutex> lk(job->mu);
+                job->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                    return !job->deltas.empty() || job->done;
+                });
+                batch_deltas.swap(job->deltas);
+                is_done = job->done;
+            }
+            for (const std::string& d : batch_deltas) {
+                if (!chat) {
+                    client_alive = sse_data(fd, "{\"id\":" + jstr(id) +
+                                                    ",\"object\":\"text_completion\",\"created\":0,\"model\":" +
+                                                    jstr(model) + ",\"choices\":[{\"index\":0,\"text\":" + jstr(d) +
+                                                    ",\"finish_reason\":null}]}");
+                } else {
+                    client_alive = emit_ev(sparser.feed(d));
+                }
+                if (!client_alive) break;
+            }
+            if (!client_alive) {
+                job->cancelled.store(true, std::memory_order_release);
+                sched.notify();
+                return;
+            }
+            if (is_done) break;
+            if (batch_deltas.empty() && sock_peer_closed(fd)) {
+                job->cancelled.store(true, std::memory_order_release);
+                sched.notify();
+                return;
+            }
+        }
+        bool ok = false;
+        GenResult res;
+        {
+            std::lock_guard<std::mutex> lk(job->mu);
+            ok = job->ok;
+            res = job->res;
+        }
+        if (ok && chat) (void)emit_ev(sparser.flush());
+        if (!ok) {
+            sse_data(fd, "{\"error\":\"generation failed\"}");
+        } else {
+            char tb[320], sb[64];
+            sb[0] = 0;
+            if (res.spec_win > 0)
+                std::snprintf(sb, sizeof sb, ",\"spec_acc_per_win\":%.2f",
+                              (double)res.spec_acc / (double)res.spec_win);
+            std::snprintf(tb, sizeof tb,
+                          ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                          "\"prompt_tokens_cached\":%d},\"timings\":{\"prefill_ms\":%.3f,\"decode_ms\":%.3f,"
+                          "\"tok_per_s\":%.3f%s}",
+                          res.prompt_tokens, (int)res.ids.size(), res.prompt_tokens + (int)res.ids.size(),
+                          res.reused, res.prefill_ms, res.decode_ms,
+                          res.decode_ms > 0 ? (1000.0 * (double)res.ids.size() / res.decode_ms) : 0.0, sb);
+            std::string fin;
+            if (chat) {
+                fin = "{\"id\":" + jstr(id) + ",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":" +
+                      jstr(model) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" +
+                      jstr(!s_tcs.empty() ? "tool_calls" : (res.finish == 0 ? "length" : "stop")) + "}]" +
+                      tb + "}";
+            } else {
+                fin = "{\"id\":" + jstr(id) + ",\"object\":\"text_completion\",\"created\":0,\"model\":" +
+                      jstr(model) + ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" +
+                      jstr(res.finish == 0 ? "length" : "stop") + "}]" + tb + "}";
+            }
+            sse_data(fd, fin);
+        }
+        sse_data(fd, "[DONE]");
+        return;
+    }
+
+    // Non-streaming wait with periodic client disconnect polling.
+    while (true) {
+        bool is_done = false;
+        {
+            std::unique_lock<std::mutex> lk(job->mu);
+            job->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() { return job->done; });
+            is_done = job->done;
+        }
+        if (is_done) break;
+        if (sock_peer_closed(fd)) {
+            job->cancelled.store(true, std::memory_order_release);
+            sched.notify();
+            return;
+        }
+    }
+    bool ok = false;
+    GenResult res;
+    {
+        std::lock_guard<std::mutex> lk(job->mu);
+        ok = job->ok;
+        res = job->res;
+    }
+    if (!ok) {
+        send_json(fd, 500, "{\"error\":\"generation failed\"}");
+        return;
+    }
+    char tb[320], sb[64];
+    sb[0] = 0;
+    if (res.spec_win > 0)
+        std::snprintf(sb, sizeof sb, ",\"spec_acc_per_win\":%.2f",
+                      (double)res.spec_acc / (double)res.spec_win);
+    std::snprintf(tb, sizeof tb,
+                  "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+                  "\"prompt_tokens_cached\":%d},\"timings\":{\"prefill_ms\":%.3f,\"decode_ms\":%.3f,"
+                  "\"tok_per_s\":%.3f%s}",
+                  res.prompt_tokens, (int)res.ids.size(), res.prompt_tokens + (int)res.ids.size(), res.reused,
+                  res.prefill_ms, res.decode_ms,
+                  res.decode_ms > 0 ? (1000.0 * (double)res.ids.size() / res.decode_ms) : 0.0, sb);
+    std::string body;
+    if (chat) {
+        OutParser nparser;
+        OutEvent ev = nparser.feed(res.text);
+        const OutEvent tl = nparser.flush();
+        ev.content += tl.content;
+        ev.reasoning += tl.reasoning;
+        for (const ParsedToolCall& tc : tl.tool_calls) ev.tool_calls.push_back(tc);
+        std::string msg = "{\"role\":\"assistant\",\"content\":" +
+                          (ev.content.empty() && !ev.tool_calls.empty() ? std::string("null")
+                                                                       : jstr(ev.content));
+        if (!ev.reasoning.empty()) msg += ",\"reasoning_content\":" + jstr(ev.reasoning);
+        if (!ev.tool_calls.empty()) {
+            msg += ",\"tool_calls\":[";
+            for (size_t i = 0; i < ev.tool_calls.size(); ++i) {
+                if (i) msg += ",";
+                msg += "{\"id\":" + jstr(ev.tool_calls[i].id) + ",\"type\":\"function\",\"function\":{\"name\":" +
+                       jstr(ev.tool_calls[i].name) + ",\"arguments\":" + jstr(ev.tool_calls[i].arguments) + "}}";
+            }
+            msg += "]";
+        }
+        msg += "}";
+        body = "{\"id\":" + jstr(id) + ",\"object\":\"chat.completion\",\"created\":0,\"model\":" + jstr(model) +
+               ",\"choices\":[{\"index\":0,\"message\":" + msg + ",\"finish_reason\":" +
+               jstr(!ev.tool_calls.empty() ? "tool_calls" : (res.finish == 0 ? "length" : "stop")) + "}]," + tb + "}";
+    } else {
+        body = "{\"id\":" + jstr(id) + ",\"object\":\"text_completion\",\"created\":0,\"model\":" + jstr(model) +
+               ",\"choices\":[{\"index\":0,\"text\":" + jstr(res.text) + ",\"finish_reason\":" +
+               jstr(res.finish == 0 ? "length" : "stop") + "}]," + tb + "}";
+    }
+    send_json(fd, 200, body);
+}
+
 static int serve_main(Engine& E, const std::string& host, int port) {
     PrefixCache pc;
     // snapshot: only when there is VRAM headroom for the ~148 MB/card BatchSnap
@@ -2289,14 +3471,16 @@ static int serve_main(Engine& E, const std::string& host, int port) {
     g_cfg.idx_on = E.c[0].P.idx_on;
     g_cfg.spec = g_spec;
     g_cfg.mtp = mtp::mtp_ready(g_mtp);
+    g_cfg.df2 = df2::df2_ready(g_df2);
+    g_cfg.max_batch = E.max_batch;
     g_cfg.port = port;
     const char* kv_label = (E.c[0].P.kv_i8 == 2) ? "nvfp4" : (E.c[0].P.kv_i8 ? "int8" : "fp16");
     if (!g_kv_cache_dir.empty() || g_kv_ram_cache_bytes > 0) {
         if (E.c[0].P.kv_i8 == 0) {
             std::printf("serve: --kv-cache-dir/--kv-ram-cache-* ignored (needs --kv int8 or nvfp4)\n");
         } else if (!g_nvme_store.init(g_kv_cache_dir, g_kv_cache_slots, g_cfg.pack, false,
-                                      g_kv_cache_max_bytes, E.c[0].P.kv_i8,
-                                      g_kv_ram_cache_bytes)) {
+                                      g_kv_disk_budget_bytes, E.c[0].P.kv_i8,
+                                      g_kv_ram_cache_bytes, g_kv_ttl_days)) {
             g_nvme_on_reset_cb = nullptr;
             std::printf("serve: kv cache disabled (%s)\n",
                         g_kv_cache_dir.empty() ? "ram-only" : g_kv_cache_dir.c_str());
@@ -2305,9 +3489,10 @@ static int serve_main(Engine& E, const std::string& host, int port) {
         }
     }
     if (!g_gexec[0]) p2p_capture(E);
-    std::printf("serve: %s:%d pack %s kv %s max_context %d indexer %d mtp %d spec %d snap %d\n",
+    std::printf("serve: %s:%d pack %s kv %s max_context %d indexer %d mtp %d df2 %d spec %d max_batch %d snap %d\n",
                 host.c_str(), port, g_cfg.pack.c_str(), kv_label, g_cfg.max_ctx,
-                g_cfg.idx_on, (int)g_cfg.mtp, g_cfg.spec, (int)g_cfg.snap_enabled);
+                g_cfg.idx_on, (int)g_cfg.mtp, (int)g_cfg.df2, g_cfg.spec, g_cfg.max_batch,
+                (int)g_cfg.snap_enabled);
     std::fflush(stdout);
 
     ::signal(SIGPIPE, SIG_IGN);
@@ -2342,6 +3527,116 @@ static int serve_main(Engine& E, const std::string& host, int port) {
     };
     ::signal(SIGINT, on_sig);
     ::signal(SIGTERM, on_sig);
+
+    std::unique_ptr<ContBatchScheduler> sched;
+    if (E.max_batch > 1) {
+        sched = std::make_unique<ContBatchScheduler>(E);
+        sched->start();
+    }
+    auto build_health = [&]() -> std::string {
+        std::string b = "{\"status\":\"ok\",\"pack\":" + jstr(g_cfg.pack) +
+                        ",\"kv_mode\":" + jstr(kv_label) +
+                        ",\"max_context\":" + jnum((double)g_cfg.max_ctx) +
+                        ",\"qsa_indexer\":" + jnum((double)g_cfg.idx_on) +
+                        ",\"mtp\":" + jbool(g_cfg.mtp) + ",\"df2\":" + jbool(g_cfg.df2) +
+                        ",\"spec\":" + jnum((double)g_cfg.spec) +
+                        ",\"max_batch\":" + jnum((double)g_cfg.max_batch) +
+                        ",\"prefix_cache\":{\"live\":" + jnum((double)g_cfg.pre_total) +
+                        ",\"reused\":" + jnum((double)g_cfg.pre_reused) + "}" +
+                        ",\"kv_cache\":{\"enabled\":" + jbool(g_nvme_store.enabled()) +
+                        ",\"dir\":" + jstr(g_nvme_store.dir) +
+                        ",\"sessions\":" + jnum((double)g_nvme_store.slots.size()) +
+                        ",\"saves\":" + jnum((double)g_nvme_store.stats.saves) +
+                        ",\"loads\":" + jnum((double)g_nvme_store.stats.loads) +
+                        ",\"hits\":" + jnum((double)g_nvme_store.stats.hits) +
+                        ",\"switches\":" + jnum((double)g_nvme_store.stats.switches) +
+                        ",\"ram_cache_enabled\":" + jbool(g_nvme_store.ram_cache_enabled()) +
+                        ",\"ram_budget_bytes\":" + jnum((double)g_nvme_store.ram_budget_bytes) +
+                        ",\"ram_used_bytes\":" + jnum((double)g_nvme_store.ram_used_bytes) +
+                        ",\"ram_hits\":" + jnum((double)g_nvme_store.stats.ram_hits) +
+                        ",\"disk_hits\":" + jnum((double)g_nvme_store.stats.disk_hits) +
+                        ",\"disk_reads\":" + jnum((double)g_nvme_store.stats.disk_reads) +
+                        ",\"ram_evictions\":" + jnum((double)g_nvme_store.stats.ram_evictions) +
+                        ",\"async_pending\":" + jnum((double)g_nvme_store.async_pending_jobs()) +
+                        ",\"async_flushed\":" + jnum((double)g_nvme_store.async_flushed_jobs()) +
+                        ",\"io_err\":" + jnum((double)g_nvme_store.io_error()) +
+                        ",\"direct_io\":" + jbool(g_nvme_store.is_direct_io()) +
+                        ",\"kvdat_bytes_written\":" + jnum((double)g_nvme_store.stats.kvdat_bytes_written) +
+                        ",\"meta_bytes_written\":" + jnum((double)g_nvme_store.stats.meta_bytes_written) +
+                        ",\"disk_bytes\":" + jnum((double)g_nvme_store.total_disk_bytes()) +
+                        ",\"disk_budget_bytes\":" + std::to_string((unsigned long long)g_nvme_store.disk_budget_bytes) +
+                        ",\"ttl_days\":" + std::to_string(g_nvme_store.ttl_days) +
+                        ",\"pruned_sessions\":" + std::to_string((unsigned long long)g_nvme_store.stats.pruned_sessions) +
+                        ",\"pruned_bytes\":" + std::to_string((unsigned long long)g_nvme_store.stats.pruned_bytes) +
+                        ",\"pages_reused\":" + jnum((double)g_nvme_store.stats.pages_reused) +
+                        ",\"pages_written\":" + jnum((double)g_nvme_store.stats.pages_written) +
+                        ",\"last_save_ms\":" + jnum(g_nvme_store.stats.last_save_ms) +
+                        ",\"last_load_ms\":" + jnum(g_nvme_store.stats.last_load_ms) +
+                        ",\"last_load_source\":" + jstr(g_nvme_store.stats.last_load_from_ram ? "ram" : "disk") + "}" +
+                        ",\"prefill\":" + jstr(g_prefill_chunk >= 32 && std::getenv("GX_SERVE_NO_WMMA_PF") == nullptr
+                                                    ? ("wmma chunked (C=" + std::to_string(g_prefill_chunk) + ")")
+                                                    : std::string("batched T<=8 (bit-exact)")) +
+                        ",\"tail_replay\":{\"slots\":" + jnum((double)TailReplayCache::inst().slot_count()) +
+                        ",\"max_slots\":" + jnum((double)TailReplayCache::inst().max_slots_val()) +
+                        ",\"stride\":" + jnum((double)TailReplayCache::inst().stride_val()) +
+                        ",\"captures\":" + jnum((double)TailReplayCache::inst().stats.captures) +
+                        ",\"hits\":" + jnum((double)TailReplayCache::inst().stats.hits) +
+                        ",\"tokens_saved\":" + jnum((double)TailReplayCache::inst().stats.tokens_saved) +
+                        "}";
+        if (sched) {
+            const ContBatchStats cs = sched->stats();
+            b += ",\"continuous_batching\":{\"enabled\":true,\"max_batch\":" + jnum((double)cs.max_batch) +
+                 ",\"active_slots\":" + jnum((double)cs.active_slots) +
+                 ",\"prefilling_slots\":" + jnum((double)cs.prefilling_slots) +
+                 ",\"decoding_slots\":" + jnum((double)cs.decoding_slots) +
+                 ",\"queued_requests\":" + jnum((double)cs.queued_requests) +
+                 ",\"total_t1_steps\":" + jnum((double)cs.total_t1_steps) +
+                 ",\"total_batch_steps\":" + jnum((double)cs.total_batch_steps) +
+                 ",\"total_prefill_chunks\":" + jnum((double)cs.total_prefill_chunks) +
+                 ",\"total_cancelled\":" + jnum((double)cs.total_cancelled) + "}";
+        } else {
+            b += ",\"continuous_batching\":{\"enabled\":false,\"max_batch\":1}";
+        }
+        {
+            uint64_t t3_rd = 0, t2_hit = 0, t3_fl = 0, t2_dfl = 0, t3_nfl = 0;
+            uint64_t t3_wc = 0, t3_wb = 0, t3_dw = 0;
+            uint32_t t3_ie = 0;
+            bool t3_on = false;
+            bool t3_dram_only = false;
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (!g_kv_pager[r]) continue;
+                t3_on = true;
+                if (g_kv_pager[r]->dram_only) t3_dram_only = true;
+                t3_rd += g_kv_pager[r]->stats.t3_nvme_reads.load(std::memory_order_relaxed);
+                t2_hit += g_kv_pager[r]->stats.t2_dram_hits.load(std::memory_order_relaxed);
+                t3_fl += g_kv_pager[r]->stats.t3_flushes.load(std::memory_order_relaxed);
+                t2_dfl += g_kv_pager[r]->stats.t2_dram_flushes.load(std::memory_order_relaxed);
+                t3_nfl += g_kv_pager[r]->stats.t3_flushes_nvme.load(std::memory_order_relaxed);
+                t3_wc += g_kv_pager[r]->stats.pwrite_calls.load(std::memory_order_relaxed);
+                t3_wb += g_kv_pager[r]->stats.pwrite_bytes.load(std::memory_order_relaxed);
+                t3_dw += g_kv_pager[r]->stats.duplicate_page_writes.load(std::memory_order_relaxed);
+                if (g_kv_pager[r]->has_io_error()) t3_ie = 1;
+            }
+            b += ",\"kv_tier3\":{\"enabled\":" + jbool(t3_on) +
+                 ",\"dram_only\":" + jbool(t3_dram_only) +
+                 ",\"t2_dram_hits\":" + jnum((double)t2_hit) +
+                 ",\"t3_nvme_reads\":" + jnum((double)t3_rd) +
+                 ",\"flushes\":" + jnum((double)t3_fl) +
+                 ",\"t3_flushes\":" + jnum((double)t3_fl) +
+                 ",\"t2_dram_flushes\":" + jnum((double)t2_dfl) +
+                 ",\"t3_flushes_nvme\":" + jnum((double)t3_nfl) +
+                 ",\"pwrite_calls\":" + jnum((double)t3_wc) +
+                 ",\"pwrite_bytes\":" + jnum((double)t3_wb) +
+                 ",\"dup_writes\":" + jnum((double)t3_dw) +
+                 ",\"io_err\":" + jnum((double)t3_ie) + "}}";
+        }
+        return b;
+    };
+
+    std::mutex conn_mu;
+    std::condition_variable conn_cv;
+    int active_conns = 0;
+
     while (!stop.load()) {
         sockaddr_in cli{};
         socklen_t cl = sizeof cli;
@@ -2354,88 +3649,46 @@ static int serve_main(Engine& E, const std::string& host, int port) {
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
         timeval tv{600, 0};
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        if (sched) {
+            {
+                std::lock_guard<std::mutex> lk(conn_mu);
+                ++active_conns;
+            }
+            std::thread([&, fd]() {
+                HttpReq hr;
+                if (read_request(fd, hr)) {
+                    if (hr.method == "OPTIONS") {
+                        send_json(fd, 200, "{}");
+                    } else if (hr.method == "GET" && (hr.path == "/health" || hr.path == "/v1/health")) {
+                        send_json(fd, 200, build_health());
+                    } else if (hr.method == "GET" && hr.path == "/v1/models") {
+                        send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + jstr(g_cfg.pack) +
+                                               ",\"object\":\"model\",\"owned_by\":\"gfx11-engine\",\"context_length\":" +
+                                               jnum((double)g_cfg.max_ctx) + "}]}");
+                    } else if (hr.method == "POST" && hr.path == "/v1/chat/completions") {
+                        handle_completion_batch(E, *sched, fd, hr, true);
+                    } else if (hr.method == "POST" && hr.path == "/v1/completions") {
+                        handle_completion_batch(E, *sched, fd, hr, false);
+                    } else {
+                        send_json(fd, 400, "{\"error\":\"unknown path\"}");
+                    }
+                }
+                ::shutdown(fd, SHUT_RDWR);
+                ::close(fd);
+                {
+                    std::lock_guard<std::mutex> lk(conn_mu);
+                    --active_conns;
+                }
+                conn_cv.notify_all();
+            }).detach();
+            continue;
+        }
         HttpReq hr;
         if (read_request(fd, hr)) {
             if (hr.method == "OPTIONS") {
                 send_json(fd, 200, "{}");
             } else if (hr.method == "GET" && (hr.path == "/health" || hr.path == "/v1/health")) {
-                std::string b = "{\"status\":\"ok\",\"pack\":" + jstr(g_cfg.pack) +
-                                ",\"kv_mode\":" + jstr(kv_label) +
-                                ",\"max_context\":" + jnum((double)g_cfg.max_ctx) +
-                                ",\"qsa_indexer\":" + jnum((double)g_cfg.idx_on) +
-                                ",\"mtp\":" + jbool(g_cfg.mtp) + ",\"spec\":" + jnum((double)g_cfg.spec) +
-                                ",\"prefix_cache\":{\"live\":" + jnum((double)g_cfg.pre_total) +
-                                ",\"reused\":" + jnum((double)g_cfg.pre_reused) + "}" +
-                                ",\"kv_cache\":{\"enabled\":" + jbool(g_nvme_store.enabled()) +
-                                ",\"dir\":" + jstr(g_nvme_store.dir) +
-                                ",\"sessions\":" + jnum((double)g_nvme_store.slots.size()) +
-                                ",\"saves\":" + jnum((double)g_nvme_store.stats.saves) +
-                                ",\"loads\":" + jnum((double)g_nvme_store.stats.loads) +
-                                ",\"hits\":" + jnum((double)g_nvme_store.stats.hits) +
-                                ",\"switches\":" + jnum((double)g_nvme_store.stats.switches) +
-                                ",\"ram_cache_enabled\":" + jbool(g_nvme_store.ram_cache_enabled()) +
-                                ",\"ram_budget_bytes\":" + jnum((double)g_nvme_store.ram_budget_bytes) +
-                                ",\"ram_used_bytes\":" + jnum((double)g_nvme_store.ram_used_bytes) +
-                                ",\"ram_hits\":" + jnum((double)g_nvme_store.stats.ram_hits) +
-                                ",\"disk_hits\":" + jnum((double)g_nvme_store.stats.disk_hits) +
-                                ",\"disk_reads\":" + jnum((double)g_nvme_store.stats.disk_reads) +
-                                ",\"ram_evictions\":" + jnum((double)g_nvme_store.stats.ram_evictions) +
-                                ",\"async_pending\":" + jnum((double)g_nvme_store.async_pending_jobs()) +
-                                ",\"async_flushed\":" + jnum((double)g_nvme_store.async_flushed_jobs()) +
-                                ",\"io_err\":" + jnum((double)g_nvme_store.io_error()) +
-                                ",\"direct_io\":" + jbool(g_nvme_store.is_direct_io()) +
-                                ",\"kvdat_bytes_written\":" + jnum((double)g_nvme_store.stats.kvdat_bytes_written) +
-                                ",\"meta_bytes_written\":" + jnum((double)g_nvme_store.stats.meta_bytes_written) +
-                                ",\"disk_bytes\":" + jnum((double)g_nvme_store.total_disk_bytes()) +
-                                ",\"pages_reused\":" + jnum((double)g_nvme_store.stats.pages_reused) +
-                                ",\"pages_written\":" + jnum((double)g_nvme_store.stats.pages_written) +
-                                ",\"last_save_ms\":" + jnum(g_nvme_store.stats.last_save_ms) +
-                                ",\"last_load_ms\":" + jnum(g_nvme_store.stats.last_load_ms) +
-                                ",\"last_load_source\":" + jstr(g_nvme_store.stats.last_load_from_ram ? "ram" : "disk") + "}" +
-                                ",\"prefill\":" + jstr(g_prefill_chunk >= 32 && std::getenv("GX_SERVE_NO_WMMA_PF") == nullptr
-                                                            ? ("wmma chunked (C=" + std::to_string(g_prefill_chunk) + ")")
-                                                            : std::string("batched T<=8 (bit-exact)")) +
-                                ",\"tail_replay\":{\"slots\":" + jnum((double)TailReplayCache::inst().slot_count()) +
-                                ",\"max_slots\":" + jnum((double)TailReplayCache::inst().max_slots_val()) +
-                                ",\"stride\":" + jnum((double)TailReplayCache::inst().stride_val()) +
-                                ",\"captures\":" + jnum((double)TailReplayCache::inst().stats.captures) +
-                                ",\"hits\":" + jnum((double)TailReplayCache::inst().stats.hits) +
-                                ",\"tokens_saved\":" + jnum((double)TailReplayCache::inst().stats.tokens_saved) +
-                                "}";
-                {
-                    uint64_t t3_rd = 0, t2_hit = 0, t3_fl = 0, t2_dfl = 0, t3_nfl = 0;
-                    uint64_t t3_wc = 0, t3_wb = 0, t3_dw = 0;
-                    uint32_t t3_ie = 0;
-                    bool t3_on = false;
-                    bool t3_dram_only = false;
-                    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
-                        if (!g_kv_pager[r]) continue;
-                        t3_on = true;
-                        if (g_kv_pager[r]->dram_only) t3_dram_only = true;
-                        t3_rd += g_kv_pager[r]->stats.t3_nvme_reads.load(std::memory_order_relaxed);
-                        t2_hit += g_kv_pager[r]->stats.t2_dram_hits.load(std::memory_order_relaxed);
-                        t3_fl += g_kv_pager[r]->stats.t3_flushes.load(std::memory_order_relaxed);
-                        t2_dfl += g_kv_pager[r]->stats.t2_dram_flushes.load(std::memory_order_relaxed);
-                        t3_nfl += g_kv_pager[r]->stats.t3_flushes_nvme.load(std::memory_order_relaxed);
-                        t3_wc += g_kv_pager[r]->stats.pwrite_calls.load(std::memory_order_relaxed);
-                        t3_wb += g_kv_pager[r]->stats.pwrite_bytes.load(std::memory_order_relaxed);
-                        t3_dw += g_kv_pager[r]->stats.duplicate_page_writes.load(std::memory_order_relaxed);
-                        if (g_kv_pager[r]->has_io_error()) t3_ie = 1;
-                    }
-                    b += ",\"kv_tier3\":{\"enabled\":" + jbool(t3_on) +
-                         ",\"dram_only\":" + jbool(t3_dram_only) +
-                         ",\"t2_dram_hits\":" + jnum((double)t2_hit) +
-                         ",\"t3_nvme_reads\":" + jnum((double)t3_rd) +
-                         ",\"flushes\":" + jnum((double)t3_fl) +
-                         ",\"t3_flushes\":" + jnum((double)t3_fl) +
-                         ",\"t2_dram_flushes\":" + jnum((double)t2_dfl) +
-                         ",\"t3_flushes_nvme\":" + jnum((double)t3_nfl) +
-                         ",\"pwrite_calls\":" + jnum((double)t3_wc) +
-                         ",\"pwrite_bytes\":" + jnum((double)t3_wb) +
-                         ",\"dup_writes\":" + jnum((double)t3_dw) +
-                         ",\"io_err\":" + jnum((double)t3_ie) + "}}";
-                }
-                send_json(fd, 200, b);
+                send_json(fd, 200, build_health());
             } else if (hr.method == "GET" && hr.path == "/v1/models") {
                 send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + jstr(g_cfg.pack) +
                                        ",\"object\":\"model\",\"owned_by\":\"gfx11-engine\",\"context_length\":" +
@@ -2452,6 +3705,11 @@ static int serve_main(Engine& E, const std::string& host, int port) {
         }
         ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
+    }
+    if (sched) {
+        sched->stop();
+        std::unique_lock<std::mutex> lk(conn_mu);
+        conn_cv.wait(lk, [&]() { return active_conns == 0; });
     }
     if (g_nvme_store.enabled() && pc.live.size() >= 64) {
         double ms = 0.0;
