@@ -4,11 +4,11 @@
 
 ## Planned for `v0.3.0`
 
-- **Improved NVMe weight streaming & makespan-aware Ostinato allocation.** Rework Tier-4 NVMe MoE spilling with `RssAnon`-anchored DDR5 budgeting, straggler-aware VRAM/NVMe expert placement, non-blocking async `HipFile` P2P submission, and a persistent cross-window victim cache.
-- **High-throughput sparse NVMe KV paging (`NV-KV+`).** Replace per-token KV pager doorbells with batched window-union paging, zero-copy `HipFile` P2P gather, temporal top-k delta-page fetching with coalesced extents, and MoE-first RAM partitioning so long-context KV overflow does not evict warm DDR5 MoE weights.
-- **Significantly faster `SAM + PfBurst` file-edit verification.** Upgrade to a full `O(N)` suffix automaton with source-cursor splice tracking, lazy burst allocation, and single-pass `TP=2` burst verification for consistent end-to-end speedups on real file-edit workloads.
-- **Long-context decode & prefill uplift.** Stateless single-pass Self-Sampling `GVR` sparse top-k indexing, early FP32 P2P MoE all-reduce overlap behind cold-tier execution, and `DFlash-2` drafter graph pre-warming to eliminate lazy capture spikes.
-- **Opt-in `DC-Box` exact bounding-box KV indexer.** Calibration-free NVMe KV block indexer for future MLA / dense-GQA model families without a native `QSAIndexer` (strictly opt-in behind `sym_KLD <= 1e-3` and long-context needle gates).
+- **Improved NVMe weight streaming & makespan-aware Ostinato allocation.** Rework Tier-4 NVMe MoE spilling with `RssAnon`-anchored DDR5 budgeting, shadow-under-DDR5 Tier-4 eviction, a retained/ephemeral `MTYPE_UC` VRAM cache paired with a bounded anonymous-RAM hot-promotion ring (`T35HotRing`), and auto-gated scan-resistant layer-wise streaming Tier-4 prefill.
+- **High-throughput sparse NVMe KV paging (`NV-KV+`).** Replace per-token KV pager doorbells with batched window-union paging, zero-sync spilled prefill over zero-copy `HipFile` P2P, temporal hot-tail delta-page protection, and MoE-first `3.0 GiB` auto KV-RAM partitioning so long-context KV overflow does not evict warm DDR5 MoE weights.
+- **Long-context decode & prefill uplift.** Stateless single-pass Self-Sampling `GVR` sparse top-k indexing (decode + prefill), early FP32 P2P MoE all-reduce overlap behind cold-tier execution (with automatic per-layer Tier-4 NVMe bypass), and `DFlash-2` drafter graph pre-warming + prompt n-gram pre-indexing.
+- **Opt-in `DC-Box` exact bounding-box KV indexer.** Calibration-free NVMe KV block indexer for future MLA / dense-GQA model families without a native `QSAIndexer` (strictly opt-in via `--qsa-indexer 0 --kv-dc-box`, verified against sparse argmax fidelity, long-context passkey recall, and `DIFF=0`).
+- **Unsloth Dynamic 3.5 GGUF & single-XTX (`TP=1`) polish.** Fixed `TP=1` Ostinato calibration and placement, automatic backwards-compatible `.cal` GGUF fingerprint verification and mismatch warnings, a 0-ULP streaming `Q8_0` `lm_head` fastpath + `(Q6_K, Q8_0)` persistent MoE pair, and Zen 4 AVX-512 `Q8_0` `2row` CPU MoE.
 
 ## Planned for `v0.3.5`
 
@@ -30,8 +30,8 @@ Model-family additions are best-effort and may land incrementally across future 
 
 ## Later & backlog
 
-- **Multi-NVMe weight streaming & dual-source P2P.** Additive dual-source DDR5 + NVMe P2P load balancing, bounded cross-layer P2P overlap, optional read-only multi-NVMe weight striping, and scan-resistant layer-wise streaming prefill.
-- **Next-generation speculative drafting (`DFly-2` & tier-biased WMMA verify).** Zero-KV sparse MoE drafting (`DFly-2`) reusing target sparse KV latents, RDNA3 `WMMA` `T=8..64` verification, and confidence-gated cold-tier pruning so outer speculative tokens do not saturate NVMe queues.
+- **Multi-NVMe weight streaming & dual-source P2P.** Additive dual-source DDR5 + NVMe P2P load balancing, bounded cross-layer P2P overlap, and optional read-only multi-NVMe weight striping.
+- **Next-generation speculative drafting (`DFly-2` & tier-biased WMMA verify).** Zero-KV sparse MoE drafting (`DFly-2`) reusing target sparse KV latents, RDNA3 `WMMA` `T=8..64` verification (which also unlocks `SAM + PfBurst` file-edit verification beyond scalar/`sdot4` limits), and confidence-gated cold-tier pruning so outer speculative tokens do not saturate NVMe queues.
 - **Build & prefill backlog.** Multi-TU build split (`src/main.hip` + retiring superseded intermediate kernels to cut build time) and opt-in offline pre-packed `W4A4` prefill.
 
 ## Recently shipped (`v0.2.0` / `v0.2.1`)
