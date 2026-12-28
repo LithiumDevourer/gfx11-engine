@@ -10,6 +10,13 @@
 - **Long-context decode & prefill uplift.** Stateless single-pass Self-Sampling `GVR` sparse top-k indexing, early FP32 P2P MoE all-reduce overlap behind cold-tier execution, and `DFlash-2` drafter graph pre-warming to eliminate lazy capture spikes.
 - **Opt-in `DC-Box` exact bounding-box KV indexer.** Calibration-free NVMe KV block indexer for future MLA / dense-GQA model families without a native `QSAIndexer` (strictly opt-in behind `sym_KLD <= 1e-3` and long-context needle gates).
 
+## Planned for `v0.3.5`
+
+- **Vision support.** Multimodal vision encoder support with three residency modes:
+  - **On-demand (planned default):** keep the vision encoder hot in host DRAM (or optionally NVMe), stage it into VRAM on demand when images arrive, and offload it back once all images are processed so zero VRAM is displaced during text-only decode.
+  - **Static VRAM:** keep the vision encoder permanently resident in VRAM for minimum image-turn latency.
+  - **Static DRAM:** keep and execute the vision encoder in host DRAM without touching VRAM.
+
 ## Planned model support
 
 Model-family additions are best-effort and may land incrementally across future releases:
