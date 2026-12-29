@@ -104,6 +104,9 @@ Measured on dual RX 7900 XTX (`gfx1100`, 24 GB each), Ryzen 7 7800X3D, and 64 GB
 
 *\*`Failed` = timed out at 300 s under Strata-rdna3's default arena loader. Passing `--resident-experts` allows Strata-rdna3 to load at `80.8 GiB` combined / `33.4 GiB` system RAM on `UD-Q4_K_XL` and `100.9 GiB` combined / `53.3 GiB` system RAM (`+0.3 GiB` swap) on `UD-Q5_K_XL`. `Pyroclast 0.6.3` is single-GPU only (`--gpu 0`, ~20.7 GiB VRAM). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md#suite-g--host-ram--vram-footprint-shootout-pure-rx-7900-xtx) for the full `MemAvail` / `VmHWM` / `RssAnon` / `RssFile` / per-card VRAM table.*
 
+> [!NOTE]
+> **Startup vs. long-session RAM:** The `3.8–5.3 GiB` system RAM figures above are matched 1-token startup measurements (`~3.5 GiB` unreclaimable `RssAnon`). During long multi-turn sessions, Linux caches touched cold experts in reclaimable OS page cache (up to `~35 GiB` on `UD-Q4_K_XL` and `~55 GiB` on `UD-Q5_K_XL` on `TP=2`). Because those pages are read-only file cache rather than anonymous RAM, the engine won't swap or OOM under pressure, but **64 GB DDR5** is still required on `TP=2` for full-speed operation without NVMe re-faulting.
+
 ## Requirements
 
 ### Supported models (`v0.3.0`, stock GGUF, no repack)
