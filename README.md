@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Run Qwen4-35B-A3B and Qwen3.8-Flash-Next (125B) on AMD RDNA3 GPUs with stock GGUFs.</strong><br>
-  Up to 950K context · Continuous batching · Optional HIP &amp; CUDA sidecars · Tier-4 NVMe P2P MoE · Linux · ROCm/HIP · <code>gfx1100</code> / <code>gfx1101</code> / <code>gfx1102</code> · <code>v0.2.1</code>
+  Up to 950K context · Continuous batching · Optional HIP &amp; CUDA sidecars · Tier-4 NVMe P2P MoE &amp; NV-KV+ · Linux · ROCm/HIP · <code>gfx1100</code> / <code>gfx1101</code> / <code>gfx1102</code> · <code>v0.3.0</code>
 </p>
 
 <p align="center">
@@ -16,75 +16,72 @@
   <a href="docs/ROADMAP.md">Roadmap</a>
 </p>
 
-`gfx11-engine` is a from-scratch ROCm/HIP Ostinato inference engine for AMD RDNA3 discrete GPUs. It loads stock GGUF shards with no weight repacking, uses zero-copy `mmap` cold experts so 125B MoE checkpoints (`IQ3_S` through `UD-Q6_K_XL`) run with only **4.1–5.1 GiB** net host RAM drop, supports multi-request continuous batching, an optional CUDA static expert sidecar, and live Tier-4 NVMe-to-VRAM P2P MoE streaming, and serves an OpenAI-compatible HTTP API.
+`gfx11-engine` is a from-scratch ROCm/HIP Ostinato inference engine for AMD RDNA3 discrete GPUs. It loads stock GGUF shards (including Unsloth Dynamic 3.5) with no weight repacking, uses zero-copy `mmap` cold experts so 125B MoE checkpoints (`IQ3_S` through `UD-Q6_K_XL`) run with only **3.8–5.3 GiB** system RAM drop, supports multi-request continuous batching, optional non-P2P AMD HIP and NVIDIA CUDA static expert sidecars, high-throughput Tier-3 NVMe KV paging (`NV-KV+`) and Tier-4 NVMe-to-VRAM P2P MoE streaming, and serves an OpenAI-compatible HTTP API.
 
 > Personal project released as-is under MIT. No support SLA; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Performance
 
-Measured on dual RX 7900 XTX (`gfx1100`, 24 GB each), Ryzen 7 7800X3D, and 64 GB DDR5 with DFlash-2 speculative decoding. All primary suites below run on **pure dual RX 7900 XTX (`--cuda-moe` OFF)**; optional RTX 4070 Ti CUDA sidecar numbers are reported in their own section below. All tables use Qwen's recommended sampling presets (never greedy-only) and pass fixed-seed lossless `DICE` parity checks (`DIFF=0`); any opt-in or quality-gated approximation must pass the `sym_KLD <= 1e-3` logit gate against the FP32 reference. Unchanged `< 5%` `v0.1.2` baseline rows are carried forward verbatim (marked `v0.1.2`). Summary tables report Combined and Think tok/s; Answer tok/s is recorded in raw logs and omitted here because short `<50`-token answer spans produce timing noise.
+Measured on dual RX 7900 XTX (`gfx1100`, 24 GB each), Ryzen 7 7800X3D, and 64 GB DDR5 with DFlash-2 speculative decoding. All primary suites run on **pure dual RX 7900 XTX (`--cuda-moe` OFF)**; optional RTX 4070 Ti CUDA sidecar numbers are reported in their own section below. All tables use Qwen's recommended sampling presets (never greedy-only) and pass fixed-seed lossless `DICE` parity checks (`DIFF=0`); any opt-in quality-gated approximation must pass the `sym_KLD <= 1e-3` gate against the FP32 reference (or sparse argmax + passkey recall for `--kv-dc-box`). Summary tables report Combined and Think tok/s; Answer tok/s is recorded in raw logs and omitted here because short `<50`-token answer spans produce timing noise.
 
 <details open>
-<summary><strong>4K everyday decode (pure RX 7900 XTX)</strong> · median across <code>prose_4k</code> + <code>code_4k</code> + <code>json_4k</code></summary>
+<summary><strong>4K everyday decode (pure RX 7900 XTX)</strong> · median across <code>prose_4k</code> / <code>code_4k</code> / <code>json_4k</code></summary>
 
-| Model | Quant | Topology / KV | Thinking OFF | Thinking ON | Host RAM (`VmHWM`) |
+| Model | Quant | Topology / KV | Thinking OFF (`prose/code/json`) | Thinking ON (`prose/code/json`) | Host RAM (`VmHWM`) |
 |---|---|---|---:|---:|---:|
-| `Qwen4-35B-A3B` *(v0.1.2)* | `UD-Q4_K_XL` | `TP=2` · `nvfp4` | **343.1 tok/s** | **268.0 tok/s** | 3.68 GB |
-| `Qwen4-35B-A3B` *(v0.1.2)* | `UD-Q4_K_XL` | `TP=1` · `nvfp4` | **256.4 tok/s** | **185.7 tok/s** | 4.84 GB |
-| `Qwen4-35B-A3B` *(v0.1.2)* | `Q8_0` | `TP=2` · `nvfp4` | **304.1 tok/s** | **255.1 tok/s** | 3.83 GB |
-| `Qwen3.8-Flash-Next` (125B) *(v0.1.2)* | `IQ3_S` | `TP=2` · `int8` | **175.7 tok/s** | **166.0 tok/s** | 5.87 GiB\* |
-| `Qwen3.8-Flash-Next` (125B) *(v0.1.2)* | `UD-Q4_K_XL` | `TP=2` · `int8` | **104.4 tok/s** | **110.3 tok/s** | 6.75 GiB\* |
-| `Qwen3.8-Flash-Next` (125B) | `UD-Q5_K_XL` | `TP=2` · `int8` | **56.6 tok/s** | **57.9 tok/s** | 6.75 GiB\* |
-| `Qwen3.8-Flash-Next` (125B) | `UD-Q6_K_XL` | `TP=2` · `int8` | **41.9 tok/s** | **39.2 tok/s** | 6.75 GiB\* |
+| `Qwen4-35B-A3B` (UD3.5) | `UD-Q4_K_XL` | `TP=2` · `nvfp4` | **315.5 / 341.2 / 256.3** | **246.4 / 310.8 / 298.0** | 3.79 GiB |
+| `Qwen4-35B-A3B` (UD3.5) | `UD-Q4_K_XL` | `TP=1` · `nvfp4` (Ostinato) | **188.1 / 251.6 / 230.4** | **187.6 / 194.8 / 227.1** | 4.96 GiB |
+| `Qwen4-35B-A3B` | `Q8_0` | `TP=1` · `nvfp4` (Ostinato) | **162.5 / 162.8 / 135.9** | **140.1 / 143.3 / 135.7** | 4.96 GiB\* |
+| `Qwen3.8-Flash-Next` (125B) | `IQ3_S` | `TP=2` · `int8` | **169.1 / 198.9 / 243.1** | **160.3 / 188.7 / 184.4** | 3.01 GiB\* |
+| `Qwen3.8-Flash-Next` (125B) | `UD-Q4_K_XL` | `TP=2` · `int8` | **98.6 / 131.4 / 117.4** | **80.4 / 120.3 / 94.2** | 3.57 GiB\* |
+| `Qwen3.8-Flash-Next` (125B) | `UD-Q5_K_XL` | `TP=2` · `int8` | **57.8 / 60.8 / 55.2** | **61.8 / 59.8 / 58.2** | 6.75 GiB\* |
+| `Qwen3.8-Flash-Next` (125B) | `UD-Q6_K_XL` | `TP=2` · `int8` (`mmap`) | **38.9 / 40.4 / 57.9** | **42.9 / 42.1 / 42.7** | 6.75 GiB\* |
 
-*Thinking ON uses `temp=1.0, top_p=0.95, top_k=20`; Thinking OFF uses `temp=0.7, top_p=0.80, top_k=20` (`presence_penalty=0.0`). `v0.1.2` rows report `MAXRSS` in decimal `GB`; `v0.2.0` rows report `VmHWM` in `GiB`. \*1-token `--cpu-moe-mmap` startup `VmHWM` (`RssAnon` stays `2.83–3.48 GiB`; reclaimable page-cache `VmHWM` grows as cold shards are faulted in during long generations).*
+*Thinking ON uses `temp=1.0, top_p=0.95, top_k=20`; Thinking OFF uses `temp=0.7, top_p=0.80, top_k=20` (`presence_penalty=0.0`). `35B UD-Q4_K_XL TP=2` peaks at **381.5 tok/s** (`json` ON). \*Startup / `--cpu-moe-mmap` `VmHWM` (`RssAnon` stays `2.83–3.48 GiB`; reclaimable OS page cache faults in cold shards on demand).*
 
 </details>
 
 <details open>
-<summary><strong>Long context scaling (64K → 950K, pure RX 7900 XTX)</strong> · cold prompt, zero prefix cache, Thinking ON</summary>
+<summary><strong>Long context scaling (128K → 950K, pure RX 7900 XTX)</strong> · cold prompt, zero prefix cache, Thinking ON</summary>
 
-`v0.2.0` auto-sizes `--kv-resident` to free VRAM first (`Qwen4-35B-A3B` runs 100% pure-VRAM KV up to `950K` on `TP=2` out of the box), adds zero-spill `QSA+idx` prefill/decode kernels, and uses an unpaged Tier-2 DRAM fast path when `QFN` spills to DDR5.
+`v0.3.0` adds single-pass Self-Sampling `GVR` sparse QSA indexing (decode + prefill), `DFlash-2` drafter graph pre-warming, and `NV-KV+` batched Tier-3 NVMe KV paging (`1.48×–1.58×` faster spilled 128K decode).
 
 | Model / KV / mode | Context | Prefill | Decode (Combined) | Passkey | Host RAM (`VmHWM`) |
 |---|---:|---:|---:|---:|---:|
-| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, pure VRAM) *(v0.1.2)* | 64K | 10,695 tok/s | **251.4 tok/s** | 1/1 | 3.61 GB |
-| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, pure VRAM) *(v0.1.2)* | 128K | 10,367 tok/s | **215.3 tok/s** | 1/1 | 3.62 GB |
-| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, pure VRAM) *(v0.1.2)* | 256K | 9,073 tok/s | **211.2 tok/s** | 1/1 | 3.62 GB |
-| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, pure VRAM, **v0.2.0**) | 512K | **7,948 tok/s** | **206.2 tok/s** | 2/2 | **3.62 GiB** |
-| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, pure VRAM, **v0.2.0**) | 950K | **6,535 tok/s** | **201.9 tok/s** | 1/1 | **3.61 GiB** |
-| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=1`, `nvfp4`, pure VRAM) *(v0.1.2)* | 256K | 6,023 tok/s | **182.9 tok/s** | 1/1 | 6.32 GB |
-| `Qwen3.8-Flash-Next` `IQ3_S` (`TP=2`, `int8`, auto pure VRAM, **v0.2.0**) | 128K | **5,267 tok/s** | **152.5 tok/s** | 2/2 | **8.94 GiB** |
+| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, pure VRAM) | 128K | **10,500 tok/s** | **244.3 / 212.8 tok/s** | 2/2 | 3.79 GiB |
+| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, pure VRAM) | 512K | **8,373 tok/s** (`+5.4%`) | **213.3 / 198.7 tok/s** | 2/2 | 3.79 GiB |
+| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, pure VRAM) | 950K | **7,236 tok/s** (`+10.7%`) | **193.5 tok/s** | 1/1 | 3.79 GiB |
+| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `nvfp4`, **forced Tier-3 NVMe KV**) | 128K | — | **142.2 tok/s** (`1.58×`) | 1/1 | — |
+| `Qwen4-35B-A3B` `UD-Q4_K_XL` (`TP=2`, `int8`, **forced Tier-3 NVMe KV**) | 128K | — | **141.7 tok/s** (`1.48×`) | 1/1 | — |
+| `Qwen3.8-Flash-Next` `IQ3_S` (`TP=2`, `int8`, auto pure VRAM) | 128K | **5,268 tok/s** | **162.2 / 159.3 tok/s** (`+7.5%`) | 2/2 | 8.99 GiB |
 | `Qwen3.8-Flash-Next` `IQ3_S` (`TP=2`, `int8`) *(v0.1.2)* | 950K | 1,269 tok/s | **69.4 tok/s** | 1/1 | 31.10 GB |
-| `Qwen3.8-Flash-Next` `UD-Q4_K_XL` (`TP=2`, `int8`, mmap, **v0.2.0**) | 128K | 2,313 tok/s | **53.4 tok/s** | 2/2 | **27.91 GiB** |
+| `Qwen3.8-Flash-Next` `UD-Q4_K_XL` (`TP=2`, `int8`, mmap) | 128K | 2,243 tok/s | **49.5 / 51.8 tok/s** | 2/2 | 28.8 GiB |
 
 </details>
 
 <details open>
-<summary><strong>New in <code>v0.2.0</code>: continuous batching, CUDA static sidecar, Tier-4 NVMe P2P MoE &amp; AVX2</strong></summary>
+<summary><strong>Tier-4 NVMe P2P MoE, NV-KV+, Sidecars, Batching &amp; AVX2</strong></summary>
 
-- **Continuous batching (`--serve --max-batch 8`, diverse per-slot prompts, `--batch-selftest` `0/156 + 0/72 DIFF=0`):**
-  - `Qwen4-35B-A3B` `UD-Q4_K_XL` `TP=2`: `B=1` `122.6` → `B=2` **225.3** → `B=4` **339.9** → `B=8` **461.1 tok/s** aggregate (**3.76×**, `57.6 tok/s/slot`)
-  - `Qwen4-35B-A3B` `UD-Q4_K_XL` `TP=1`: `B=1` `71.4` → `B=8` **165.0 tok/s** aggregate (**2.31×**)
-  - `Qwen3.8-Flash-Next` `IQ3_S` `TP=2`: `B=1` `53.8` → `B=8` **155.6 tok/s** aggregate (**2.89×**)
-- **Optional non-P2P AMD HIP static expert sidecar (`--hip-moe`, `build/libgx_hip_moe.so`, `0` spills, 45/45 parity, `DIFF=0`):**
-  - Lets non-P2P multi-GPU AMD rigs (PCIe x16 + chipset x4 or 3-GPU AMD setups) offload cold routed experts onto a secondary AMD GPU without PCIe P2P. Certified live on `35B Q8_0` `TP=1` + sidecar (`12.08 GiB`, `100%` cold experts): `T=1` `63.4 → 84.2 tok/s` (**`+32.8%`**), `--dflash2 --spec 15` `88.7 → 138.9 tok/s` (**`1.57×` / `+56.6%`**).
-- **Optional CUDA static expert sidecar (`--cuda-moe`, 2× RX 7900 XTX + RTX 4070 Ti `10.66 GiB`, `spills=0`, `DIFF=0`):**
-  - `QFN UD-Q4_K_XL`: `4K` Think ON **124.8 / 124.2 / 131.9 tok/s** (`prose/code/json`) · Think OFF **107.8 / 146.3 / 168.2 tok/s** · `128K` Think ON **80.9 / 78.4 tok/s** (**+56% / +43%** vs. pure XTX) · `B=1→8` serve **36.0 → 118.5 tok/s** (**3.29×**) · `rocprofv3` exposed CPU cold-MoE wait cut **-42.1%** (`37.13 → 21.51 ms/win`, `+24.3%` unprofiled)
-  - `QFN UD-Q6_K_XL`: `4K` Think ON **37.4 / 42.8 / 47.6 tok/s** · Think OFF **46.7 / 46.4 / 65.6 tok/s** (`+36%` JSON), 1-tok RAM drop `4.92 GiB` (`VmHWM 6.75 GiB`)
-- **Live Tier-4 NVMe-to-VRAM P2P MoE streaming (`--nvme-moe <dir>`, opt-in, `0` overhead when OFF, `DIFF=0`):**
-  - `--nvme-p2p-selftest` **12/12 PASS**: Branch B strict `HipFile` P2P **12.06–12.07 GB/s** (`n_posix_rd=0`) · Branch A `io_uring SQPOLL` **14.21 GB/s** (`crc_bad=0`).
-  - `QFN UD-Q6_K_XL` (`--nvme-moe` auto): `26.3 / 27.1 / 28.3 tok/s` ON (`8.11–9.33 GB/s`, `posix_rd=0`, `DIFF=0/512`).
-  - **400B-class preview (`--nvme-moe-ddr5-gib 16`, `48.42 GiB` live NVMe P2P):** **22.9 tok/s** (`prose`) / **24.9 tok/s** (`code`), `7.60–8.91 GB/s`, `posix_rd=0`, `DIFF=0/512`.
-- **AVX2 CPU-MoE fallback (`src/kernels/cpu_moe_avx2.hpp`, 13 formats, `t1_bdiff=0`):**
-  - `QFN UD-Q4_K_XL` `--spec 0` live decode: AVX-512 `58.3 tok/s` · **AVX2 `55.6 tok/s` (`8.42×` over scalar, `95.4%` of AVX-512)** · scalar `6.6 tok/s`.
+- **Tier-4 NVMe-to-VRAM P2P MoE (`--nvme-moe <dir>`, `RssAnon` budgeting + `MTYPE_UC` VRAM victim cache + auto `NV-W4` streaming prefill, `DIFF=0`, `posix_rd=0`):**
+  - `QFN UD-Q6_K_XL` (`--nvme-moe` auto small-spill): **32.2 / 35.9 / 35.9 tok/s** Thinking ON (**`+22%..+32%`** vs. `v0.2.0`), cutting NVMe reads by `-83.7%` (`8.87 GB/s`, `0` swap).
+  - **400B-class preview (`--nvme-moe-ddr5-gib 16`, `48.42 GiB` live NVMe P2P, `NV-W4` auto-ON):** `4K` **36.5 tok/s** (`prose`, **`+59.4%`**) / **34.5 tok/s** (`code`, **`+38.6%`**) at **150–161 tok/s** prefill (`2.6×`); `16K` **778.9 tok/s** streaming prefill / **18.9 tok/s** decode (`DIFF=0`).
+  - `--nvme-p2p-selftest` **12/12 PASS**: strict `HipFile` P2P (`n_posix_rd=0`, `crc_bad=0`).
+- **Tier-3 NVMe KV Paging (`NV-KV+`) & opt-in `--kv-dc-box` (`DIFF=0`, `n_posix_reads=0`):**
+  - `35B TP=2` `128K` forced spill (`--kv-resident 32768 --kv-dram-mib 64`): `int8` `96.0 →` **141.7 tok/s** (**`1.48×`**), `nvfp4` `90.2 →` **142.2 tok/s** (**`1.58×`**), `85.9%` delta reuse; `35B TP=1` `34K` spill `99.1 →` **128.7 tok/s** (**`1.30×`**).
+  - Opt-in `--qsa-indexer 0 --kv-dc-box` (zero trained indexer weights): **90.4 tok/s** on `35B` `128K` forced spill (`DIFF=0/256`, `PASSKEY=YES`) and **115.1 tok/s** on `QFN IQ3_S` `34K`.
+- **Optional static expert sidecars (`--hip-moe` &amp; `--cuda-moe`, `0` spills, `DIFF=0`):**
+  - **CUDA (`--cuda-moe`, 2× XTX + RTX 4070 Ti `10.66 GiB`):** `QFN UD-Q4_K_XL` `4K` Think ON **101.5 / 128.9 / 109.8 tok/s** · Think OFF **110.1 / 140.8 / 153.3 tok/s** (`rocprofv3` `ar/p2p` wait cut **-39.5%**); `QFN UD-Q6_K_XL` `4K` Think ON **51.5 / 50.5 / 51.6 tok/s** (**`+20.3%`** vs. `v0.2.0`) · Think OFF **47.2 / 48.5 / 71.8 tok/s**.
+  - **Non-P2P AMD HIP (`--hip-moe`, `build/libgx_hip_moe.so`):** Certified on `35B Q8_0 TP=1` + sidecar (`12.08 GiB` cold experts): `T=1` `63.4 → 84.2 tok/s` (`+32.8%`), `--spec 15` `88.7 → 138.9 tok/s` (`1.57×`).
+- **Continuous batching (`--serve --max-batch 8`, diverse prompts, `v0.2.0` carried forward; `--batch-selftest` PASS in `v0.3.0`):**
+  - `35B TP=2`: `B=1` `122.6` → `B=8` **461.1 tok/s** (`3.76×`); `35B TP=1`: `B=8` **165.0 tok/s** (`2.31×`); `QFN IQ3_S TP=2`: `B=8` **155.6 tok/s** (`2.89×`).
+- **AVX2 CPU-MoE fallback (`src/kernels/cpu_moe_avx2.hpp`, 13 formats, `t1_bdiff=0`):** `QFN UD-Q4_K_XL` `--spec 0` AVX2 **55.6 tok/s** (`8.42×` over scalar, `95.4%` of AVX-512).
 
 </details>
 
 <details>
-<summary><strong>Decode stage anatomy (<code>rocprofv3</code>, 64-token pure-VRAM capture)</strong></summary>
+<summary><strong>Decode stage anatomy (<code>rocprofv3</code>, 64-token capture)</strong></summary>
 
-![Decode stage anatomy (v0.2.0)](docs/assets/stage_anatomy_v020.png)
+![Decode stage anatomy (v0.3.0)](docs/assets/stage_anatomy_v030.png)
 
 </details>
 
@@ -92,34 +89,29 @@ Measured on dual RX 7900 XTX (`gfx1100`, 24 GB each), Ryzen 7 7800X3D, and 64 GB
 
 ## Memory
 
-`v0.2.0` adds zero-copy read-only `mmap` for static cold experts (`--cpu-moe-mmap`, default ON) and trims unused swap padding, dropping unreclaimable anonymous host RAM (`RssAnon`) by **81%–92%** vs. `v0.1.2`. Matched 32K-context, `--kv int8` 1-token forward-pass footprint on pure dual RX 7900 XTX (`--cuda-moe` OFF) vs. `v0.1.2` and pinned upstream clones of `Strata-rdna3` (`ad11c0a`) and `Carnelian` (`a224139` / `v2026.12.8`):
+`gfx11-engine` keeps cold MoE experts in zero-copy read-only `mmap` (`--cpu-moe-mmap`, default ON) with `0 B` of GPU-pinned cold-expert RAM, cutting system RAM usage by **84%–93%** versus `Strata-rdna3`, `Carnelian`, and `Pyroclast`. Matched 32K-context, `int8` KV, 1-token forward-pass footprint on a 64 GB DDR5 + dual RX 7900 XTX host (`--cuda-moe` OFF):
 
-| Model / engine | Net host RAM drop | `VmHWM` / `RssAnon` / `RssFile` | VRAM (Card 0 + 1) | Status |
-|---|---:|---|---|---|
-| `QFN IQ3_S` — **gfx11-engine v0.2.0** (`--cpu-moe-mmap`) | **4.09 GiB** | 5.87 / 2.83 / 2.82 GiB | 23.67 + 23.70 GiB | **PASS** |
-| `QFN IQ3_S` — gfx11-engine v0.1.2 | 17.40 GiB | 17.95 / 15.11 / 2.94 GiB | 23.67 + 23.70 GiB | PASS |
-| `QFN IQ3_S` — Strata-rdna3 `ad11c0a` | 47.85 GiB | 48.31 / 47.47 / 3.20 GiB | 23.66 + 23.73 GiB | PASS |
-| `QFN IQ3_S` — Carnelian `a224139` | 47.63 GiB | 48.42 / 47.59 / 1.96 GiB | 23.67 + 22.97 GiB | PASS |
-| `QFN UD-Q4_K_XL` — **gfx11-engine v0.2.0** (`--cpu-moe-mmap`) | **4.46 GiB** | 6.75 / 3.48 / 3.15 GiB | 23.70 + 23.73 GiB | **PASS** (47.6 s) |
-| `QFN UD-Q4_K_XL` — gfx11-engine v0.1.2 | 48.91 GiB | 49.75 / 44.88 / 2.93 GiB | 23.71 + 23.73 GiB | PASS (50.1 s) |
-| `QFN UD-Q4_K_XL` — Strata-rdna3 default arena | 0.63 GiB partial | 3.08 / 0.28 / 1.65 GiB | 0.04 + 5.65 GiB | **TIMEOUT** `rc=124` (300 s) |
-| `QFN UD-Q4_K_XL` — Strata-rdna3 `--resident-experts` | 33.39 GiB | 42.13 / 0.79 / 40.75 GiB | 23.70 + 23.74 GiB | PASS (73.9 s) |
-| `QFN UD-Q4_K_XL` — Carnelian `a224139` | 39.54 GiB | 42.54 / 4.85 / 5.25 GiB | 23.70 + 23.01 GiB | PASS (62.8 s) |
-| `QFN UD-Q5_K_XL` (147.4 GiB) — **gfx11-engine v0.2.0** | **4.96 GiB** | 6.75 / 3.48 / 3.29 GiB | 23.80 + 23.82 GiB | **PASS** (58.6 s) |
-| `QFN UD-Q6_K_XL` (157.6 GiB) — **gfx11-engine v0.2.0** | **5.10 GiB** | 6.75 / 3.48 / 3.17 GiB | 23.96 + 23.94 GiB | **PASS** (59.6 s) |
+| Model / engine | Combined RAM (VRAM + DRAM) | System RAM (DRAM) |
+|---|---:|---:|
+| **`QFN UD-Q4_K_XL` — gfx11-engine v0.3.0** | **52.8 GiB** | **5.3 GiB** |
+| `QFN UD-Q4_K_XL` — Strata-rdna3 | Failed\* | Failed\* |
+| `QFN UD-Q4_K_XL` — Carnelian | 86.3 GiB | 39.5 GiB |
+| `QFN UD-Q4_K_XL` — Pyroclast 0.6.3 *(1× XTX)* | 75.9 GiB | 55.2 GiB |
+| **`QFN UD-Q5_K_XL` — gfx11-engine v0.3.0** | **51.4 GiB** | **3.8 GiB** |
+| `QFN UD-Q5_K_XL` — Strata-rdna3 | Failed\* | Failed\* |
+| `QFN UD-Q5_K_XL` — Carnelian | 104.0 GiB | 57.2 GiB *(+1.4 GiB swap)* |
+| `QFN UD-Q5_K_XL` — Pyroclast 0.6.3 *(1× XTX)* | 75.3 GiB | 54.5 GiB |
 
-- On **`QFN IQ3_S`**, `gfx11-engine v0.2.0` uses **43.76 GiB (-91.4%)** less net host RAM than `Strata-rdna3` and **43.54 GiB (-91.4%)** less than `Carnelian` (**-13.31 GiB / -76.5%** vs. `v0.1.2`).
-- On **`QFN UD-Q4_K_XL`**, zero-copy `--cpu-moe-mmap` cuts net host RAM drop by **-44.46 GiB (-90.9%)** vs. `v0.1.2` — **28.94 GiB (-86.7%)** less than `Strata-rdna3 --resident-experts` and **35.09 GiB (-88.7%)** less than `Carnelian`.
-- Competitor throughput (`tok/s`) on identical hardware has not been measured and is marked `[TBD]` in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+*\*`Failed` = timed out at 300 s under Strata-rdna3's default arena loader. Passing `--resident-experts` allows Strata-rdna3 to load at `80.8 GiB` combined / `33.4 GiB` system RAM on `UD-Q4_K_XL` and `100.9 GiB` combined / `53.3 GiB` system RAM (`+0.3 GiB` swap) on `UD-Q5_K_XL`. `Pyroclast 0.6.3` is single-GPU only (`--gpu 0`, ~20.7 GiB VRAM). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md#suite-g--host-ram--vram-footprint-shootout-pure-rx-7900-xtx) for the full `MemAvail` / `VmHWM` / `RssAnon` / `RssFile` / per-card VRAM table.*
 
 ## Requirements
 
-### Supported models (`v0.2.0`, stock GGUF, no repack)
+### Supported models (`v0.3.0`, stock GGUF, no repack)
 
 | Model | Supported quants | Topology | Minimum VRAM / RAM |
 |---|---|---|---|
-| `Qwen4-35B-A3B` | `UD-Q4_K_XL`, `Q8_0`, `IQ3_S` | `TP=1` (1 card) or `TP=2` (2 cards) | 24 GB VRAM (`TP=1` Q4) or 2× 24 GB (`TP=2`) · 16 GB+ RAM |
-| `Qwen3.8-Flash-Next` (125B) | `IQ3_S`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q2_0` | `TP=2` (2 cards; optional `--cuda-moe` sidecar) | 2× 24 GB VRAM · 64 GB DDR5 |
+| `Qwen4-35B-A3B` (incl. Unsloth Dynamic 3.5) | `UD-Q4_K_XL`, `Q8_0`, `IQ3_S` | `TP=1` (1 card) or `TP=2` (2 cards) | 24 GB VRAM (`TP=1` Q4) or 2× 24 GB (`TP=2`) · 16 GB+ RAM |
+| `Qwen3.8-Flash-Next` (125B) | `IQ3_S`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q2_0` | `TP=2` (2 cards; optional `--hip-moe` / `--cuda-moe` sidecar) | 2× 24 GB VRAM · 64 GB DDR5 |
 
 ### Hardware & OS checklist
 
@@ -133,7 +125,7 @@ Measured on dual RX 7900 XTX (`gfx1100`, 24 GB each), Ryzen 7 7800X3D, and 64 GB
 | CPU | Runtime CPUID dispatch: **AVX-512** (Zen 4/5) → **AVX2+FMA+F16C** → portable scalar. |
 | NVMe KV / P2P tier (optional) | Dedicated non-OS `ext4`/`xfs` directory with `O_DIRECT` (off by default). `HipFile` strict P2P optionally uses an AIS-capable `amdgpu-dkms` driver (e.g., `amdgpu/7.2.3` in `dkms status`, `ais-check -v` 4/4 `True`) + `nvme_core.multipath=N`, with automatic `io_uring` fallback. |
 
-**Not supported in `v0.2.1`:** WSL2, RDNA3 APUs (`gfx1103`, `gfx115x`), RDNA2/RDNA4 as *primary* GPUs, standalone CUDA (NVIDIA GPUs are sidecar static-expert tier only), and non-P2P `TP=2` all-reduce (use `--hip-moe` static sidecar instead). Full BIOS/GRUB checklist in [docs/SETUP.md](docs/SETUP.md).
+**Not supported in `v0.3.0`:** WSL2, RDNA3 APUs (`gfx1103`, `gfx115x`), RDNA2/RDNA4 as *primary* GPUs, standalone CUDA (NVIDIA GPUs are sidecar static-expert tier only), and non-P2P `TP=2` all-reduce (use `--hip-moe` static sidecar instead). Full BIOS/GRUB checklist in [docs/SETUP.md](docs/SETUP.md).
 
 ## Quick start
 
@@ -146,7 +138,7 @@ GX_BUILD_TARGET=gfx11-35b-tp2 ./tools/build_tp2_fast.sh   # Qwen4-35B-A3B (2 GPU
 ```
 
 <details>
-<summary>Other build targets (1 GPU, QFN 125B, multi-arch, optional CUDA sidecar)</summary>
+<summary>Other build targets (1 GPU, QFN 125B, multi-arch, optional HIP &amp; CUDA sidecars)</summary>
 
 ```sh
 GX_BUILD_TARGET=gfx11-35b-tp1 ./tools/build_tp2_fast.sh   # Qwen4-35B-A3B (1 GPU)
@@ -172,15 +164,16 @@ See [docs/SETUP.md](docs/SETUP.md#optional-sidecar-builds-hip--cuda) for buildin
   --serve 127.0.0.1:8090
 ```
 
-`v0.2.0` auto-sizes `--kv-resident` to free VRAM first (`1M` of `nvfp4` KV fits 100% in VRAM on `35B TP=2` at `~2.8 GiB/card`). Only enable `--kv-auto` when your target context exceeds available VRAM + DRAM.
+`--kv-resident` auto-sizes to free VRAM first (`1M` of `nvfp4` KV fits 100% in VRAM on `35B TP=2` at `~2.8 GiB/card`). Only enable `--kv-auto` when your target context exceeds available VRAM + DRAM.
 
 <details>
-<summary>Single-GPU (35B TP=1), 125B (QFN IQ3_S), and CUDA sidecar commands</summary>
+<summary>Single-GPU (35B TP=1), 125B (QFN IQ3_S), and sidecar / NVMe commands</summary>
 
 ```sh
-# Qwen4-35B-A3B on a single 24 GB card (TP=1, pure VRAM up to 256K)
+# Qwen4-35B-A3B on a single 24 GB card (TP=1, pure VRAM up to 256K; optional --ostinato .cal)
 ./build/gfx11-35b-tp1 \
   --model /path/to/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --ostinato /path/to/cal/35b_udq4kxl.cal \
   --dflash2 /path/to/models/Qwen4-35B-A3B-Dflash2/model.safetensors \
   --device 0 --mode sdot4 --hc-quant q8 --kv nvfp4 --prefill-chunk 2048 --spec 15 \
   --max-context 131072 --serve 127.0.0.1:8090
@@ -198,7 +191,7 @@ See [docs/SETUP.md](docs/SETUP.md#optional-sidecar-builds-hip--cuda) for buildin
 # Add --nvme-moe /mnt/nvme_scratch/gfx11-t4 for live Tier-4 NVMe-to-VRAM P2P MoE spilling on oversized models
 ```
 
-More recipes (`QFN UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `--kv-cache-dir`, `--kv-disk-budget-gib`, Ostinato `.cal` generation) are in [docs/USAGE.md](docs/USAGE.md).
+More recipes (`QFN UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `--kv-cache-dir`, `--kv-dc-box`, Ostinato `.cal` generation) are in [docs/USAGE.md](docs/USAGE.md).
 
 </details>
 
@@ -216,9 +209,9 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 <details>
 <summary><strong>How it works under the hood</strong></summary>
 
-- **4-way Ostinato MoE tiering (`Primary VRAM / CUDA Sidecar / CPU mmap DDR5 / Tier-4 NVMe-to-VRAM P2P`):** Per-rank sequential upload with `release_host()` + `drop_shard_pages()`, `0 B` of GPU-pinned cold-expert RAM, zero-copy read-only `--cpu-moe-mmap` for static cold experts, optional `dlopen` CUDA sidecar (`CuMoePool` with unshadowed makespan placement and `0-ULP` router-rank accumulation), opt-in live Tier-4 `--nvme-moe` NVMe-to-VRAM P2P execution (`0` overhead when OFF), runtime `AVX-512 -> AVX2 -> scalar` CPU-MoE dispatch, and zero-dependency `io_uring` NVMe PLE streaming.
-- **Continuous batching & lossless speculation:** `SlotState[B]` multi-request decode with chunked-prefill interleaving (`B == 1` stays on full `DFlash-2 + SAM` with `0%` regression), 0-ULP greedy parity (`cos 1.00000000`), distribution-exact `DICE` rejection sampling, bit-plane `Q8_0` `lm_head` pruning, and `llvm-readelf` zero-new-spill verification.
-- **Auto-sized KV, unpaged DRAM & unified NVMe P2P transport:** Auto-sized pure-VRAM `--kv-resident`, unpaged Tier-2 DRAM fast path (`--kv-dram-only`), `HipFileP2pTransport` with automatic `IoUringBounceTransport` fallback for Tier-4 NVMe-to-VRAM P2P MoE spilling, configurable `SessionStore` auto-pruning (`--kv-disk-budget-gib`, `--kv-ttl-days`), and zero-spill `QSA+idx` prefill. *(Reworked `SAM + PfBurst` and high-throughput NVMe KV at long context are planned for `v0.3.0`.)*
+- **4-way Ostinato MoE tiering (`Primary VRAM / HIP or CUDA Sidecar / CPU mmap DDR5 / Tier-4 NVMe-to-VRAM P2P`):** Per-rank sequential upload with `release_host()` + `drop_shard_pages()`, `0 B` of GPU-pinned cold-expert RAM, zero-copy read-only `--cpu-moe-mmap`, optional `dlopen` HIP/CUDA static sidecars (`0-ULP` router-rank accumulation), `v0.3.0` `RssAnon`-anchored Tier-4 `--nvme-moe` with retained/ephemeral `MTYPE_UC` VRAM cache, `T35HotRing`, and auto-gated scan-resistant streaming prefill, early FP32 P2P MoE all-reduce overlap, runtime `AVX-512 -> AVX2 -> scalar` CPU-MoE dispatch, and zero-dependency `io_uring` NVMe PLE streaming.
+- **Long-context sparse indexing & `NV-KV+`:** Single-pass stateless Self-Sampling `GVR` sparse top-k indexing (decode + prefill), batched window-union Tier-3 NVMe KV paging with zero-sync spilled prefill, Tideway hot-tail delta protection, MoE-first `3.0 GiB` auto KV-RAM partitioning, and opt-in `--kv-dc-box` exact bounding-box KV indexing.
+- **Continuous batching & lossless speculation:** `SlotState[B]` multi-request decode with chunked-prefill interleaving (`B == 1` stays on full `DFlash-2 + SAM` with `0%` regression), pre-warmed `DFlash-2` drafter graphs, 0-ULP greedy parity (`cos 1.00000000`), distribution-exact `DICE` rejection sampling, 0-ULP streaming `Q8_0` `lm_head` + bit-plane pruning, backwards-compatible `.cal` GGUF fingerprinting, and `llvm-readelf` zero-new-spill verification.
 
 Full technical details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 

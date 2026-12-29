@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -48,6 +49,8 @@
 #include <vector>
 
 #include <hip/hip_runtime.h>
+
+#include "serve/kv_tier3_v03_batch.hpp"
 
 namespace gxt3 {
 
@@ -95,6 +98,15 @@ struct alignas(4096) CoherentDoorbell {
     uint8_t evict_drop[kMaxMissPages];
     alignas(64) int8_t* gather_vram;             // Stage 6 Wave 6.3: GPU VRAM gather scratchpad (0 B added to Args!)
     int32_t stage_vram_idx[kMaxMissPages];       // >=0: page index inside gather_vram (HipFile P2P); <0: stage_kv[k]
+    alignas(64) uint32_t pending_cur_cnt;        // v0.3.0 P1: pending cur_pgs waiting on dirty victim flush (0 B added to Args!)
+    int32_t pending_cur_pgs[gxt3_v03::kP1MaxPendingCur];
+    int32_t pending_cur_slots[gxt3_v03::kP1MaxPendingCur];
+    alignas(64) uint32_t delta_sel_pages;        // v0.3.0 P2A: unique selected non-cur_pg pages in doorbell window
+    uint32_t delta_vram_hits;                    // v0.3.0 P2A: Tier-1 VRAM hits in doorbell window
+    uint32_t last_cur_pg_hint;                   // v0.3.0 P2A: cur_hi page hint for DramLru hot-zone protection
+    uint32_t delta_pad0;
+    uint64_t zero_db_sel_pages;                  // v0.3.0 P2A: cumulative 0-doorbell selected pages
+    uint64_t zero_db_vram_hits;                  // v0.3.0 P2A: cumulative 0-doorbell VRAM hits
     alignas(4096) int8_t stage_kv[kMaxMissPages][kMaxPageBytes];  // pre-registered read staging
     alignas(4096) int8_t evict_kv[kMaxMissPages][kMaxPageBytes];  // dirty writeback staging
 };
@@ -662,13 +674,15 @@ struct DramLru {
         int32_t flat_id = -1;  // sl * max_pgs + pg, or -1 if invalid
         int prev = -1;
         int next = -1;
-        uint8_t on_nvme = 0;   // §52.2 write-back: 1 = clean copy on NVMe (free drop); 0 = dirty in DRAM only
+        uint8_t on_nvme = 0;      // §52.2 write-back: 1 = clean copy on NVMe (free drop); 0 = dirty in DRAM only
+        uint8_t wb_inflight = 0;  // v0.3.0 P1: 1 = async watermark O_DIRECT write currently in flight (NV-8: on_nvme stays 0 until verified!)
     };
     uint8_t* pool = nullptr;
     size_t entry_bytes = kAlignBytes;
     int max_pgs = 0;
     int cap_pages = 0;
     int used_pages = 0;
+    int dirty_pages = 0;    // v0.3.0 P1: exact count of valid nodes with on_nvme == 0
     int head = -1;  // MRU
     int tail = -1;  // LRU
     bool no_evict = false;  // §52.2: true in --kv-dram-only (never silently evict flat_id >= 0)
@@ -695,6 +709,7 @@ struct DramLru {
         std::fill(slot_lut.begin(), slot_lut.end(), -1);
         for (auto& n : nodes) n = Node{};
         used_pages = 0;
+        dirty_pages = 0;
         head = tail = -1;
     }
 
@@ -755,6 +770,44 @@ struct DramLru {
                nodes[(size_t)tail].on_nvme == 0;
     }
 
+    inline bool tail_is_wb_inflight() const {
+        return used_pages >= cap_pages && tail >= 0 && nodes[(size_t)tail].flat_id >= 0 &&
+               nodes[(size_t)tail].wb_inflight != 0;
+    }
+
+    inline bool is_wb_inflight(uint32_t sl, uint32_t pg) const {
+        if (sl >= (uint32_t)kQsaLayers || pg >= (uint32_t)max_pgs) return false;
+        const int idx = slot_lut[(size_t)sl * (size_t)max_pgs + (size_t)pg];
+        return idx >= 0 && nodes[(size_t)idx].wb_inflight != 0;
+    }
+
+    inline void mark_on_nvme(int idx) {
+        if (idx >= 0 && idx < cap_pages && nodes[(size_t)idx].flat_id >= 0 &&
+            nodes[(size_t)idx].on_nvme == 0) {
+            nodes[(size_t)idx].on_nvme = 1;
+            if (dirty_pages > 0) --dirty_pages;
+        }
+    }
+
+    // Phase 2A (Tideway Hot-KV Ring Protection): detect sinks [0..3] & local sliding tail
+    // [cur_pg_hint - 8 .. cur_pg_hint] in DramLru and rotate them off LRU tail before eviction.
+    inline bool is_hot_node(int idx, int cur_pg_hint) const {
+        if (idx < 0 || idx >= cap_pages || max_pgs <= 0 || cur_pg_hint < 0) return false;
+        const int32_t fid = nodes[(size_t)idx].flat_id;
+        if (fid < 0) return false;
+        const int pg = (int)(fid % max_pgs);
+        return gxt3_v03::p1_is_hot_zone_page(pg, cur_pg_hint, cur_pg_hint);
+    }
+
+    inline void protect_hot_tail(int cur_pg_hint) {
+        if (used_pages < cap_pages || tail < 0 || max_pgs <= 0 || cur_pg_hint < 0) return;
+        const int max_rot = std::min(128, cap_pages - 1);
+        for (int r = 0; r < max_rot && tail >= 0; ++r) {
+            if (!is_hot_node(tail, cur_pg_hint)) break;
+            touch(tail);
+        }
+    }
+
     inline bool insert(uint32_t sl, uint32_t pg, const void* src, uint8_t on_nvme_flag = 0) {
         if (sl >= (uint32_t)kQsaLayers || pg >= (uint32_t)max_pgs) return false;
         const size_t fid = (size_t)sl * (size_t)max_pgs + (size_t)pg;
@@ -764,27 +817,38 @@ struct DramLru {
                 idx = used_pages++;
                 nodes[(size_t)idx].flat_id = (int32_t)fid;
                 nodes[(size_t)idx].on_nvme = on_nvme_flag;
+                nodes[(size_t)idx].wb_inflight = 0;
                 nodes[(size_t)idx].prev = -1;
                 nodes[(size_t)idx].next = head;
                 if (head >= 0) nodes[(size_t)head].prev = idx;
                 head = idx;
                 if (tail < 0) tail = idx;
                 slot_lut[fid] = idx;
+                if (on_nvme_flag == 0) ++dirty_pages;
             } else {
                 idx = tail;
                 if (idx < 0) return false;
                 const int32_t old_fid = nodes[(size_t)idx].flat_id;
                 if (old_fid >= 0) {
                     if (no_evict) return false;  // Hard capacity safety: never silently lose committed KV
-                    if (nodes[(size_t)idx].on_nvme == 0) return false;  // Must flush dirty tail to NVMe first
+                    if (nodes[(size_t)idx].on_nvme == 0 || nodes[(size_t)idx].wb_inflight != 0)
+                        return false;  // Must flush dirty tail to NVMe first
                     if ((size_t)old_fid < slot_lut.size()) slot_lut[(size_t)old_fid] = -1;
                 }
                 nodes[(size_t)idx].flat_id = (int32_t)fid;
                 nodes[(size_t)idx].on_nvme = on_nvme_flag;
+                nodes[(size_t)idx].wb_inflight = 0;
                 slot_lut[fid] = idx;
+                if (on_nvme_flag == 0) ++dirty_pages;
             }
         } else {
+            const uint8_t prev_nv = nodes[(size_t)idx].on_nvme;
             nodes[(size_t)idx].on_nvme = on_nvme_flag;
+            if (prev_nv == 0 && on_nvme_flag != 0) {
+                if (dirty_pages > 0) --dirty_pages;
+            } else if (prev_nv != 0 && on_nvme_flag == 0) {
+                ++dirty_pages;
+            }
         }
         std::memcpy(pool + (size_t)idx * entry_bytes, src, entry_bytes);
         touch(idx);
@@ -811,9 +875,14 @@ struct DramLru {
             for (uint32_t pg = pg_dead; pg < (uint32_t)max_pgs; ++pg) {
                 const int idx = row[pg];
                 if (idx >= 0) {
+                    if (nodes[(size_t)idx].flat_id >= 0 && nodes[(size_t)idx].on_nvme == 0 &&
+                        dirty_pages > 0) {
+                        --dirty_pages;
+                    }
                     row[pg] = -1;
                     nodes[(size_t)idx].flat_id = -1;
                     nodes[(size_t)idx].on_nvme = 0;
+                    nodes[(size_t)idx].wb_inflight = 0;
                     demote_to_tail(idx);
                 }
             }
@@ -837,6 +906,12 @@ struct PagerStats {
     std::atomic<uint64_t> t3_coalesced_runs{0};
     std::atomic<uint64_t> t3_gap_pages_bridged{0};
     std::atomic<uint64_t> t3_lazy_kvdat_reads{0};
+    std::atomic<uint64_t> t3_async_wb_flushes{0};
+    // v0.3.0 Phase 2A (Tideway Delta-Fetch Telemetry): host-side counters (0 GPU hot-path tax).
+    std::atomic<uint64_t> delta_sel_pages{0};
+    std::atomic<uint64_t> delta_vram_hits{0};
+    std::atomic<uint64_t> delta_dram_hits{0};
+    std::atomic<uint64_t> delta_nvme_misses{0};
     bool using_uring = false;
     bool using_direct = false;
     bool using_hipfile = false;
@@ -869,12 +944,20 @@ struct CardPager {
     std::vector<uint8_t> h_persisted;    // [kQsaLayers * max_pages] 1 iff actually pwrite'd to NVMe
     uint8_t* write_bounce = nullptr;     // Plain anon-RAM 4 KiB-aligned O_DIRECT write bounce
     uint8_t* nvme_bounce = nullptr;      // Plain anon-RAM 4 KiB-aligned io_uring read bounce
+    uint8_t* async_write_bounce = nullptr; // v0.3.0 P1: dedicated anon-RAM 4 KiB-aligned async watermark write bounce
+    std::thread wb_worker;
+    std::condition_variable wb_cv;
+    std::condition_variable wb_done_cv;
+    gxt3_v03::DramWatermarkPolicy wb_policy;
+    int wb_active_ops = 0;
+    bool fg_io_busy = false;  // True during run_loop doorbells -> wb_worker NEVER touches fd concurrently w/ HipFile!
+    bool wb_enabled = false;
     size_t half_page_bytes = 2048;       // K-only (or V-only) bytes per 8-tok page (1024/2048/4096)
     size_t page_bytes = kAlignBytes;     // 4 KiB-aligned backing/LRU page stride (4096 or 8192)
     int kv_mode = 1;                     // 1=int8, 2=nvfp4
     bool dram_only = false;              // §52.2: --kv-dram-only (0 NVMe files, 0 io_uring, 0 SSD wear)
 
-    // Stage 6 Wave 6.3: Branch B HipFile P2P transient VRAM gather scratchpad (4 MiB/card, 0x DDR5 tax).
+    // Stage 6 Wave 6.3 + v0.3.0 P1: Branch B HipFile P2P transient MTYPE_UC VRAM gather scratchpad.
     int8_t* d_gather_vram = nullptr;
     int gather_vram_pages = 0;
     bool hf_acquired = false;
@@ -884,6 +967,7 @@ struct CardPager {
     ::gx::nvme::hipfile_abi::BatchHandle hf_bh = nullptr;
     unsigned hf_batch_cap = 0u;
     ::gx::nvme::IoUringBulkDirect write_uring;
+    ::gx::nvme::IoUringBulkDirect async_write_uring;
 #endif
     // Stage 6 Wave 6.3: HKV-approved lazy on-demand cold-session .kvdat backing (0 B T3 rewrite on restore).
     int lazy_kvdat_fd = -1;
@@ -1013,13 +1097,46 @@ struct CardPager {
         }
     }
 
+    void drain_async_wb_locked(std::unique_lock<std::mutex>& lk) {
+        if (wb_active_ops > 0) {
+            wb_done_cv.wait(lk, [&]() { return wb_active_ops == 0; });
+        }
+    }
+
+    inline int cur_pg_hint_locked() const {
+        if (!h_ring) return -1;
+        const int cpg = (int)(__atomic_load_n(&h_ring->committed_pos, __ATOMIC_ACQUIRE) >> 3);
+        const int hpg = (int)h_ring->last_cur_pg_hint;
+        return (hpg > cpg) ? hpg : cpg;
+    }
+
+    // Phase 2B (MoE-First RAM Partition Guard): shrink an empty auto-sized DramLru down to
+    // `cap_bytes` immediately after `expert_pool_both()` discovers `nhost_total > 0`.
+    bool apply_auto_dram_cap(uint64_t cap_bytes) {
+        if (dram_only || cap_bytes == 0ULL) return false;
+        std::unique_lock<std::mutex> lk(host_mu);
+        drain_async_wb_locked(lk);
+        if (lru.used_pages != 0 || lru.cap_pages <= 0) return false;
+        const size_t active_bytes = half_page_bytes * 2u;
+        if (active_bytes == 0u) return false;
+        const int new_pages = std::max(64, (int)(cap_bytes / (uint64_t)active_bytes));
+        if (new_pages >= lru.cap_pages) return false;
+        if (!lru.init(new_pages, active_bytes, dev_meta.max_pages, /*no_evict_committed=*/false)) {
+            return false;
+        }
+        wb_policy.configure(new_pages, gxt3_v03::kP1WatermarkHighPct,
+                            gxt3_v03::kP1WatermarkLowPct);
+        return true;
+    }
+
     // Rewind committed_pos (e.g. if a prefix-restore jumps backward): clears persisted bits
     // for pages >= (new_pos >> 3), invalidates dead pages >= ((new_pos + 7) >> 3) from Tier-2
     // DramLru and Tier-1 VRAM slots, and preserves all persisted prefix pages < (new_pos >> 3).
     void rewind_committed_pos(int new_pos) {
         if (!h_ring || !dev_meta.page_persisted) return;
         const uint32_t u = (new_pos > 0) ? (uint32_t)new_pos : 0u;
-        std::lock_guard<std::mutex> lk(host_mu);
+        std::unique_lock<std::mutex> lk(host_mu);
+        drain_async_wb_locked(lk);
         const uint32_t cur = __atomic_load_n(&h_ring->committed_pos, __ATOMIC_ACQUIRE);
         if (cur > (uint32_t)(dev_meta.vram_pages * kPageToks) ||
             session_t2_evicts.load(std::memory_order_relaxed) > 0 ||
@@ -1046,6 +1163,7 @@ struct CardPager {
                     (void)hipStreamSynchronize(0);
                 }
             }
+            wb_policy.update_after_drain(lru.dirty_pages);
         }
         __atomic_store_n(&h_ring->committed_pos, u, __ATOMIC_RELEASE);
     }
@@ -1126,6 +1244,23 @@ struct CardPager {
             std::memset(wb, 0, bounce_bytes);
             write_bounce = (uint8_t*)wb;
 
+            if (gxt3_v03::p1_gather_wb_enabled()) {
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+                (void)write_uring.init(/*try_sqpoll=*/false, 512u * 1024u, 32u);
+#endif
+            }
+            if (gxt3_v03::p1_async_wb_enabled()) {
+                const size_t awb_bytes = (size_t)kMaxWriteRun * page_bytes;
+                void* awb = nullptr;
+                if (::posix_memalign(&awb, kAlignBytes, awb_bytes) == 0 && awb != nullptr) {
+                    std::memset(awb, 0, awb_bytes);
+                    async_write_bounce = (uint8_t*)awb;
+                }
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+                (void)async_write_uring.init(/*try_sqpoll=*/false, 512u * 1024u, 32u);
+#endif
+            }
+
             stats.using_uring = uring.init(128, nvme_bounce, bounce_bytes);
             stats.using_hipfile = false;
 #if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
@@ -1135,22 +1270,33 @@ struct CardPager {
                 std::string herr;
                 if (::gx::nvme::shared_hipfile_driver().acquire(herr)) {
                     hf_acquired = true;
-                    int want_pgs = std::max(512, (int)((size_t)kGatherVramBytes / page_bytes));
+                    const bool p1_g = gxt3_v03::p1_gather_wb_enabled();
+                    int want_pgs = gxt3_v03::compute_gather_vram_pages(
+                        page_bytes, kMaxMissPages, p1_g, gxt3_v03::p1_gather_env_mib());
                     (void)hipSetDevice(dev);
                     // GUARDRAILS §1.17: On RDNA3 gfx1100, hipFile AIS PCIe P2P DMA writes bypass
                     // GPU GL2/MALL coherence; hipDeviceMallocUncached (MTYPE_UC) is mandatory so
                     // back-to-back per-token/per-layer overwrites never hit stale GL2/MALL lines!
-                    if (hipExtMallocWithFlags((void**)&d_gather_vram, (size_t)want_pgs * page_bytes,
-                                              hipDeviceMallocUncached) != hipSuccess || !d_gather_vram) {
-                        want_pgs = 512;
-                        (void)hipExtMallocWithFlags((void**)&d_gather_vram, (size_t)want_pgs * page_bytes,
-                                                    hipDeviceMallocUncached);
+                    while (want_pgs >= 512) {
+                        if (hipExtMallocWithFlags((void**)&d_gather_vram,
+                                                  (size_t)want_pgs * page_bytes,
+                                                  hipDeviceMallocUncached) == hipSuccess &&
+                            d_gather_vram != nullptr) {
+                            break;
+                        }
+                        d_gather_vram = nullptr;
+                        if (want_pgs == 512) break;
+                        want_pgs = std::max(512, want_pgs >> 1);
                     }
                     const size_t gbytes = (size_t)want_pgs * page_bytes;
                     if (d_gather_vram != nullptr) {
                         if (::gx::nvme::shared_hipfile_driver().register_vram(d_gather_vram, gbytes, herr) &&
                             ::gx::nvme::shared_hipfile_driver().register_fd(fd, hf_fh, herr)) {
-                            if (::gx::nvme::shared_hipfile_driver().create_batch(64u, hf_bh)) {
+                            const unsigned want_cap = p1_g ? gxt3_v03::p1_hf_batch_cap() : 64u;
+                            if (::gx::nvme::shared_hipfile_driver().create_batch(want_cap, hf_bh)) {
+                                hf_batch_cap = want_cap;
+                            } else if (want_cap > 64u &&
+                                       ::gx::nvme::shared_hipfile_driver().create_batch(64u, hf_bh)) {
                                 hf_batch_cap = 64u;
                             }
                             gather_vram_pages = want_pgs;
@@ -1246,9 +1392,17 @@ struct CardPager {
         (void)hipMemset(dev_meta.epoch_ctr, 0, sizeof(uint32_t));
         reset_device_tables();
 
+        wb_policy.configure(dram_pages, gxt3_v03::kP1WatermarkHighPct,
+                            gxt3_v03::kP1WatermarkLowPct);
+        wb_enabled = (!dram_only && gxt3_v03::p1_async_wb_enabled() &&
+                      async_write_bounce != nullptr && dram_pages >= 64);
+
         stop_flag.store(false, std::memory_order_release);
         last_seen_ep = 0;
         worker = std::thread([this]() { run_loop(); });
+        if (wb_enabled) {
+            wb_worker = std::thread([this]() { wb_run_loop(); });
+        }
         const double dram_mib_actual =
             ((double)dram_pages * (double)active_bytes) / (1024.0 * 1024.0);
         if (dram_only) {
@@ -1259,18 +1413,20 @@ struct CardPager {
         } else {
             std::printf("  rank %d kv write-back pager: kv=%s page_bytes=%zu active=%zu half=%zu "
                         "vram_pages=%d (%d tok) dram_pages=%d (%.1f MiB) max_pages=%d uring=%d "
-                        "direct=%d hipfile=%d file=%s\n",
+                        "direct=%d hipfile=%d gather_pgs=%d async_wb=%d file=%s\n",
                         rank, (kv_mode == 2) ? "nvfp4" : "int8", page_bytes, active_bytes,
                         half_page_bytes, vram_pages, vram_pages * kPageToks, dram_pages,
                         dram_mib_actual, max_pages, (int)stats.using_uring, (int)stats.using_direct,
-                        (int)stats.using_hipfile, backing_path.c_str());
+                        (int)stats.using_hipfile, gather_vram_pages, (int)wb_enabled,
+                        backing_path.c_str());
         }
         return true;
     }
 
     void reset_device_tables(bool clear_stats = true) {
         if (!dev_meta.page_slot) return;
-        std::lock_guard<std::mutex> lk(host_mu);
+        std::unique_lock<std::mutex> lk(host_mu);
+        drain_async_wb_locked(lk);
         (void)hipSetDevice(dev);
         (void)hipMemset(dev_meta.page_slot, 0xFF,
                         (size_t)kQsaLayers * dev_meta.max_pages * sizeof(int32_t));
@@ -1295,6 +1451,12 @@ struct CardPager {
             __atomic_store_n(&h_ring->committed_pos, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&h_ring->io_error, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&h_ring->spec_dropped_pages, 0u, __ATOMIC_RELEASE);
+            h_ring->pending_cur_cnt = 0u;
+            h_ring->delta_sel_pages = 0u;
+            h_ring->delta_vram_hits = 0u;
+            h_ring->last_cur_pg_hint = 0u;
+            h_ring->zero_db_sel_pages = 0ULL;
+            h_ring->zero_db_vram_hits = 0ULL;
         }
         sticky_io_err.store(0u, std::memory_order_release);
         spilled_after_rewind.store(false, std::memory_order_release);
@@ -1303,6 +1465,7 @@ struct CardPager {
         session_t3_flushes.store(0, std::memory_order_release);
         detach_lazy_kvdat_locked();
         lru.clear();
+        wb_policy.draining = false;
         if (clear_stats) {
             stats.doorbell_calls.store(0, std::memory_order_relaxed);
             stats.pages_requested.store(0, std::memory_order_relaxed);
@@ -1311,6 +1474,11 @@ struct CardPager {
             stats.t3_flushes.store(0, std::memory_order_relaxed);
             stats.t2_dram_flushes.store(0, std::memory_order_relaxed);
             stats.t3_flushes_nvme.store(0, std::memory_order_relaxed);
+            stats.t3_async_wb_flushes.store(0, std::memory_order_relaxed);
+            stats.delta_sel_pages.store(0, std::memory_order_relaxed);
+            stats.delta_vram_hits.store(0, std::memory_order_relaxed);
+            stats.delta_dram_hits.store(0, std::memory_order_relaxed);
+            stats.delta_nvme_misses.store(0, std::memory_order_relaxed);
             stats.pwrite_calls.store(0, std::memory_order_relaxed);
             stats.pwrite_bytes.store(0, std::memory_order_relaxed);
             stats.duplicate_page_writes.store(0, std::memory_order_relaxed);
@@ -1322,10 +1490,10 @@ struct CardPager {
         }
     }
 
-    // §52.2 Write-Back Automatic NVMe Spill: flush oldest dirty DramLru tail nodes (on_nvme == 0)
-    // in sorted contiguous O_DIRECT runs before reusing their DRAM slots. Preserves dup_writes == 0
-    // and 4 KiB write_bounce zero-padding for nvfp4.
-    bool flush_dram_tail_to_nvme_locked(int min_dirty) {
+    // §52.2 + v0.3.0 P1 Write-Back Automatic NVMe Spill: flush oldest dirty DramLru tail nodes
+    // (on_nvme == 0 && wb_inflight == 0) in sorted contiguous O_DIRECT runs before reusing their
+    // DRAM slots. Preserves dup_writes == 0, NV-8 checked persistence, and 4 KiB zero-padding.
+    bool flush_dram_tail_to_nvme_locked(std::unique_lock<std::mutex>& lk, int min_dirty) {
         if (dram_only) {
             latch_io_error(ENOMEM, "dram_only_capacity_full", 0, 0);
             return false;
@@ -1334,100 +1502,381 @@ struct CardPager {
             latch_io_error(EBADF, "nvme_spill_no_fd", 0, 0);
             return false;
         }
-        const int want = std::min(std::max(min_dirty, 64), std::min(lru.cap_pages, kMaxWriteRun));
+        if (lru.tail_is_wb_inflight()) {
+            wb_done_cv.wait(lk, [&]() { return !lru.tail_is_wb_inflight() || wb_active_ops == 0; });
+            if (has_io_error()) return false;
+            if (!lru.tail_needs_nvme_flush()) return true;
+        }
+        const int want = gxt3_v03::p1_gather_wb_enabled()
+                             ? std::min(lru.cap_pages, kMaxWriteRun)
+                             : std::min(std::max(min_dirty, 64), std::min(lru.cap_pages, kMaxWriteRun));
         struct SpillItem {
             uint32_t fid;
             int node_idx;
         };
         SpillItem items[kMaxWriteRun];
         int nvalid = 0;
-        int scanned = 0;
+        const bool skip_hot = gxt3_v03::p1_nvme_kv_enabled();
+        const int hot_hint = skip_hot ? cur_pg_hint_locked() : -1;
         const int max_scan = std::min(lru.cap_pages, want * 4);
-        for (int cur = lru.tail; cur >= 0 && nvalid < want && scanned < max_scan;
-             cur = lru.nodes[(size_t)cur].prev, ++scanned) {
-            auto& nd = lru.nodes[(size_t)cur];
-            if (nd.flat_id < 0 || nd.on_nvme != 0) continue;
-            const uint32_t fid = (uint32_t)nd.flat_id;
-            if ((size_t)fid >= h_persisted.size()) continue;
-            if (h_persisted[(size_t)fid] != 0) {
-                // NV-2 defense-in-depth: never rewrite an already-persisted NVMe page.
-                nd.on_nvme = 1;
-                stats.duplicate_page_writes.fetch_add(1, std::memory_order_relaxed);
-                continue;
+        for (int pass = 0; pass < (skip_hot ? 2 : 1) && nvalid == 0; ++pass) {
+            const bool spare_hot = (skip_hot && pass == 0);
+            int scanned = 0;
+            for (int cur = lru.tail; cur >= 0 && nvalid < want && scanned < max_scan;
+                 cur = lru.nodes[(size_t)cur].prev, ++scanned) {
+                auto& nd = lru.nodes[(size_t)cur];
+                if (nd.flat_id < 0 || nd.on_nvme != 0 || nd.wb_inflight != 0) continue;
+                if (spare_hot && cur != lru.tail && lru.is_hot_node(cur, hot_hint)) continue;
+                const uint32_t fid = (uint32_t)nd.flat_id;
+                if ((size_t)fid >= h_persisted.size()) continue;
+                if (h_persisted[(size_t)fid] != 0) {
+                    // NV-2 defense-in-depth: never rewrite an already-persisted NVMe page.
+                    lru.mark_on_nvme(cur);
+                    stats.duplicate_page_writes.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                items[nvalid++] = SpillItem{fid, cur};
             }
-            items[nvalid++] = SpillItem{fid, cur};
         }
-        if (nvalid == 0) return true;
+        if (nvalid == 0) {
+            wb_policy.update_after_drain(lru.dirty_pages);
+            return true;
+        }
 
         std::sort(items, items + nvalid,
                   [](const SpillItem& a, const SpillItem& b) { return a.fid < b.fid; });
 
         const size_t active_bytes = half_page_bytes * 2u;
+        uint64_t run_offs[kMaxWriteRun];
+        const void* run_bufs[kMaxWriteRun];
+        uint32_t run_lens[kMaxWriteRun];
+        int run_start[kMaxWriteRun];
+        int run_cnt[kMaxWriteRun];
+        uint8_t run_ok[kMaxWriteRun];
+        int nr = 0;
+        int out_pg = 0;
         int i = 0;
         while (i < nvalid) {
             const uint32_t fid0 = items[i].fid;
-            int run = 1;
-            std::memcpy(write_bounce, lru.pool + (size_t)items[i].node_idx * lru.entry_bytes,
-                        active_bytes);
-            if (active_bytes < page_bytes)
-                std::memset(write_bounce + active_bytes, 0, page_bytes - active_bytes);
-            int j = i + 1;
+            const int r_out0 = out_pg;
+            int run = 0;
+            int j = i;
             while (j < nvalid && run < kMaxWriteRun) {
-                if (items[j].fid != fid0 + (uint32_t)run) break;
-                uint8_t* dst_p = write_bounce + (size_t)run * page_bytes;
+                if (run > 0 && items[j].fid != fid0 + (uint32_t)run) break;
+                uint8_t* dst_p = write_bounce + (size_t)out_pg * page_bytes;
                 std::memcpy(dst_p, lru.pool + (size_t)items[j].node_idx * lru.entry_bytes,
                             active_bytes);
                 if (active_bytes < page_bytes)
                     std::memset(dst_p + active_bytes, 0, page_bytes - active_bytes);
                 ++run;
+                ++out_pg;
                 ++j;
             }
-            const size_t bytes = (size_t)run * page_bytes;
-            const uint64_t off = (uint64_t)fid0 * (uint64_t)page_bytes;
-            int io_err = 0;
-            bool w_ok = false;
-#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
-            const char* uw_env = std::getenv("GX_KV_T3_URING_WRITE");
-            const bool use_uw = !(uw_env && uw_env[0] == '0') && stats.using_direct && bytes >= (1024u * 1024u);
-            if (use_uw) {
-                w_ok = write_uring.write_all(fd, write_bounce, bytes, off, stats.using_direct);
-                if (!w_ok) io_err = errno ? errno : EIO;
-            } else {
-                w_ok = pwrite_all_checked(fd, write_bounce, bytes, off, io_err);
-            }
-#else
-            w_ok = pwrite_all_checked(fd, write_bounce, bytes, off, io_err);
-#endif
-            if (!w_ok) {
-                const uint32_t sl0 = fid0 / (uint32_t)dev_meta.max_pages;
-                const uint32_t pg0 = fid0 % (uint32_t)dev_meta.max_pages;
-                latch_io_error(io_err, "pwrite_dram_spill", sl0, pg0);
-                return false;
-            }
-            // Checked I/O ordering: ONLY AFTER full-byte pwrite succeeds do we mark on_nvme & persisted.
-            for (int m = 0; m < run; ++m) {
-                const auto& it = items[i + m];
-                lru.nodes[(size_t)it.node_idx].on_nvme = 1;
-                h_persisted[(size_t)it.fid] = 1;
-            }
-            session_t3_flushes.fetch_add((uint64_t)run, std::memory_order_relaxed);
-            stats.t3_flushes.fetch_add((uint64_t)run, std::memory_order_relaxed);
-            stats.t3_flushes_nvme.fetch_add((uint64_t)run, std::memory_order_relaxed);
-            stats.pwrite_calls.fetch_add(1, std::memory_order_relaxed);
-            stats.pwrite_bytes.fetch_add((uint64_t)bytes, std::memory_order_relaxed);
+            run_offs[nr]  = (uint64_t)fid0 * (uint64_t)page_bytes;
+            run_bufs[nr]  = write_bounce + (size_t)r_out0 * page_bytes;
+            run_lens[nr]  = (uint32_t)((size_t)run * page_bytes);
+            run_start[nr] = i;
+            run_cnt[nr]   = run;
+            run_ok[nr]    = 0u;
+            ++nr;
             i = j;
+        }
+
+        const size_t total_bytes = (size_t)out_pg * page_bytes;
+        int io_err = 0;
+        bool all_ok = true;
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+        const char* uw_env = std::getenv("GX_KV_T3_URING_WRITE");
+        const bool uw_on = !(uw_env && uw_env[0] == '0') && stats.using_direct;
+        if (gxt3_v03::p1_gather_wb_enabled() && uw_on && nr >= 2) {
+            all_ok = write_uring.write_runs(fd, run_offs, run_bufs, run_lens, nr,
+                                            run_ok, io_err, stats.using_direct);
+        } else if (uw_on && nr == 1 && total_bytes >= (1024u * 1024u)) {
+            const bool w_ok = write_uring.write_all(fd, run_bufs[0], run_lens[0], run_offs[0],
+                                                    stats.using_direct);
+            run_ok[0] = w_ok ? 1u : 0u;
+            all_ok = w_ok;
+            if (!w_ok) io_err = errno ? errno : EIO;
+        } else {
+            for (int r = 0; r < nr; ++r) {
+                int rerr = 0;
+                if (pwrite_all_checked(fd, run_bufs[r], run_lens[r], run_offs[r], rerr)) {
+                    run_ok[r] = 1u;
+                } else {
+                    all_ok = false;
+                    io_err = rerr;
+                    break;
+                }
+            }
+        }
+#else
+        (void)total_bytes;
+        for (int r = 0; r < nr; ++r) {
+            int rerr = 0;
+            if (pwrite_all_checked(fd, run_bufs[r], run_lens[r], run_offs[r], rerr)) {
+                run_ok[r] = 1u;
+            } else {
+                all_ok = false;
+                io_err = rerr;
+                break;
+            }
+        }
+#endif
+
+        uint64_t ok_pages = 0;
+        uint64_t ok_calls = 0;
+        uint64_t ok_bytes = 0;
+        bool failed = false;
+        uint32_t fail_fid = 0u;
+        // NV-8 checked I/O ordering: ONLY AFTER full-byte checked write succeeds do we mark
+        // on_nvme & h_persisted for each run.
+        for (int r = 0; r < nr; ++r) {
+            if (run_ok[r] != 0u) {
+                for (int m = 0; m < run_cnt[r]; ++m) {
+                    const auto& it = items[run_start[r] + m];
+                    lru.mark_on_nvme(it.node_idx);
+                    h_persisted[(size_t)it.fid] = 1;
+                }
+                ok_pages += (uint64_t)run_cnt[r];
+                ok_calls += 1u;
+                ok_bytes += (uint64_t)run_lens[r];
+            } else if (!failed) {
+                failed = true;
+                fail_fid = items[run_start[r]].fid;
+            }
+        }
+        if (ok_pages > 0) {
+            session_t3_flushes.fetch_add(ok_pages, std::memory_order_relaxed);
+            stats.t3_flushes.fetch_add(ok_pages, std::memory_order_relaxed);
+            stats.t3_flushes_nvme.fetch_add(ok_pages, std::memory_order_relaxed);
+            stats.pwrite_calls.fetch_add(ok_calls, std::memory_order_relaxed);
+            stats.pwrite_bytes.fetch_add(ok_bytes, std::memory_order_relaxed);
+        }
+        wb_policy.update_after_drain(lru.dirty_pages);
+        if (!all_ok || failed) {
+            const uint32_t sl0 = fail_fid / (uint32_t)dev_meta.max_pages;
+            const uint32_t pg0 = fail_fid % (uint32_t)dev_meta.max_pages;
+            latch_io_error(io_err ? io_err : EIO, "pwrite_dram_spill", sl0, pg0);
+            return false;
         }
         return true;
     }
 
-    bool dram_insert_wb_locked(uint32_t sl, uint32_t pg, const void* src, uint8_t on_nvme_flag,
-                               int spill_hint = 64) {
-        if (!lru.contains(sl, pg) && lru.tail_needs_nvme_flush()) {
-            if (dram_only) {
-                latch_io_error(ENOMEM, "dram_only_capacity_full", sl, pg);
-                return false;
+    // v0.3.0 P1: Asynchronous High/Low-Watermark (`85% -> 70%`) background dirty `DramLru`
+    // writeback thread. Runs strictly between doorbells (yielding when `kv_inflight > 0` unless
+    // `dirty_pages >= 95%` emergency), uses dedicated `async_write_bounce` + `async_write_uring`,
+    // interlocks via `DramLru::Node::wb_inflight`, and strictly enforces NV-8 checked persistence.
+    void wb_run_loop() {
+        struct SpillItem {
+            uint32_t fid;
+            int node_idx;
+        };
+        SpillItem items[kMaxWriteRun];
+        uint64_t run_offs[kMaxWriteRun];
+        const void* run_bufs[kMaxWriteRun];
+        uint32_t run_lens[kMaxWriteRun];
+        int run_start[kMaxWriteRun];
+        int run_cnt[kMaxWriteRun];
+        uint8_t run_ok[kMaxWriteRun];
+
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lk(host_mu);
+            wb_cv.wait_for(lk, std::chrono::milliseconds(5), [&]() {
+                return stop_flag.load(std::memory_order_acquire) ||
+                       (!fg_io_busy && !has_io_error() && wb_policy.should_drain(lru.dirty_pages));
+            });
+            if (stop_flag.load(std::memory_order_acquire)) break;
+            if (fg_io_busy || has_io_error() || dram_only || fd < 0 || !async_write_bounce) continue;
+            if (!wb_policy.should_drain(lru.dirty_pages)) continue;
+
+            // Strict DualPath [N6] & HipFile O_DIRECT fd isolation: ALWAYS yield whenever any
+            // foreground KV or MoE NVMe I/O is active (run_loop sync flush handles full-LRU emergencies).
+            const auto& arb = ::gx::nvme::shared_nvme_arbiter();
+            if (arb.kv_inflight.load(std::memory_order_acquire) > 0u ||
+                arb.moe_inflight.load(std::memory_order_acquire) > 0u) {
+                lk.unlock();
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                continue;
             }
-            if (!flush_dram_tail_to_nvme_locked(spill_hint)) return false;
+
+            const int want = wb_policy.slice_pages(lru.dirty_pages, kMaxWriteRun, 64);
+            if (want <= 0) {
+                wb_policy.update_after_drain(lru.dirty_pages);
+                continue;
+            }
+
+            int nvalid = 0;
+            const int hot_hint = cur_pg_hint_locked();
+            const int max_scan = std::min(lru.cap_pages, want * 4);
+            for (int pass = 0; pass < 2 && nvalid == 0; ++pass) {
+                const bool spare_hot = (pass == 0);
+                int scanned = 0;
+                for (int cur = lru.tail; cur >= 0 && nvalid < want && scanned < max_scan;
+                     cur = lru.nodes[(size_t)cur].prev, ++scanned) {
+                    auto& nd = lru.nodes[(size_t)cur];
+                    if (nd.flat_id < 0 || nd.on_nvme != 0 || nd.wb_inflight != 0) continue;
+                    if (spare_hot && cur != lru.tail && lru.is_hot_node(cur, hot_hint)) continue;
+                    const uint32_t fid = (uint32_t)nd.flat_id;
+                    if ((size_t)fid >= h_persisted.size()) continue;
+                    if (h_persisted[(size_t)fid] != 0) {
+                        lru.mark_on_nvme(cur);
+                        stats.duplicate_page_writes.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    items[nvalid++] = SpillItem{fid, cur};
+                }
+            }
+            if (nvalid == 0) {
+                wb_policy.update_after_drain(lru.dirty_pages);
+                continue;
+            }
+
+            std::sort(items, items + nvalid,
+                      [](const SpillItem& a, const SpillItem& b) { return a.fid < b.fid; });
+
+            const size_t active_bytes = half_page_bytes * 2u;
+            int nr = 0;
+            int out_pg = 0;
+            int i = 0;
+            while (i < nvalid) {
+                const uint32_t fid0 = items[i].fid;
+                const int r_out0 = out_pg;
+                int run = 0;
+                int j = i;
+                while (j < nvalid && run < kMaxWriteRun) {
+                    if (run > 0 && items[j].fid != fid0 + (uint32_t)run) break;
+                    uint8_t* dst_p = async_write_bounce + (size_t)out_pg * page_bytes;
+                    std::memcpy(dst_p, lru.pool + (size_t)items[j].node_idx * lru.entry_bytes,
+                                active_bytes);
+                    if (active_bytes < page_bytes)
+                        std::memset(dst_p + active_bytes, 0, page_bytes - active_bytes);
+                    lru.nodes[(size_t)items[j].node_idx].wb_inflight = 1;
+                    ++run;
+                    ++out_pg;
+                    ++j;
+                }
+                run_offs[nr]  = (uint64_t)fid0 * (uint64_t)page_bytes;
+                run_bufs[nr]  = async_write_bounce + (size_t)r_out0 * page_bytes;
+                run_lens[nr]  = (uint32_t)((size_t)run * page_bytes);
+                run_start[nr] = i;
+                run_cnt[nr]   = run;
+                run_ok[nr]    = 0u;
+                ++nr;
+                i = j;
+            }
+            const int my_fd = fd;
+            const bool my_direct = stats.using_direct;
+            const size_t total_bytes = (size_t)out_pg * page_bytes;
+            ++wb_active_ops;
+            lk.unlock();
+
+            int io_err = 0;
+            bool all_ok = true;
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
+            const char* uw_env = std::getenv("GX_KV_T3_URING_WRITE");
+            const bool uw_on = !(uw_env && uw_env[0] == '0') && my_direct;
+            if (uw_on && nr >= 2) {
+                all_ok = async_write_uring.write_runs(my_fd, run_offs, run_bufs, run_lens, nr,
+                                                      run_ok, io_err, my_direct);
+            } else if (uw_on && nr == 1 && total_bytes >= (1024u * 1024u)) {
+                const bool w_ok = async_write_uring.write_all(my_fd, run_bufs[0], run_lens[0],
+                                                              run_offs[0], my_direct);
+                run_ok[0] = w_ok ? 1u : 0u;
+                all_ok = w_ok;
+                if (!w_ok) io_err = errno ? errno : EIO;
+            } else {
+                for (int r = 0; r < nr; ++r) {
+                    int rerr = 0;
+                    if (pwrite_all_checked(my_fd, run_bufs[r], run_lens[r], run_offs[r], rerr)) {
+                        run_ok[r] = 1u;
+                    } else {
+                        all_ok = false;
+                        io_err = rerr;
+                        break;
+                    }
+                }
+            }
+#else
+            (void)my_direct;
+            (void)total_bytes;
+            for (int r = 0; r < nr; ++r) {
+                int rerr = 0;
+                if (pwrite_all_checked(my_fd, run_bufs[r], run_lens[r], run_offs[r], rerr)) {
+                    run_ok[r] = 1u;
+                } else {
+                    all_ok = false;
+                    io_err = rerr;
+                    break;
+                }
+            }
+#endif
+
+            lk.lock();
+            uint64_t ok_pages = 0;
+            uint64_t ok_calls = 0;
+            uint64_t ok_bytes = 0;
+            bool failed = false;
+            uint32_t fail_fid = 0u;
+            for (int r = 0; r < nr; ++r) {
+                const bool rok = (run_ok[r] != 0u);
+                for (int m = 0; m < run_cnt[r]; ++m) {
+                    const auto& it = items[run_start[r] + m];
+                    auto& nd = lru.nodes[(size_t)it.node_idx];
+                    if (nd.flat_id == (int64_t)it.fid) {
+                        nd.wb_inflight = 0;
+                        // NV-8: mark persisted ONLY after full-byte checked write succeeded!
+                        if (rok) {
+                            lru.mark_on_nvme(it.node_idx);
+                            if ((size_t)it.fid < h_persisted.size()) h_persisted[(size_t)it.fid] = 1;
+                        }
+                    }
+                }
+                if (rok) {
+                    ok_pages += (uint64_t)run_cnt[r];
+                    ok_calls += 1u;
+                    ok_bytes += (uint64_t)run_lens[r];
+                } else if (!failed) {
+                    failed = true;
+                    fail_fid = items[run_start[r]].fid;
+                }
+            }
+            if (ok_pages > 0) {
+                session_t3_flushes.fetch_add(ok_pages, std::memory_order_relaxed);
+                stats.t3_flushes.fetch_add(ok_pages, std::memory_order_relaxed);
+                stats.t3_flushes_nvme.fetch_add(ok_pages, std::memory_order_relaxed);
+                stats.t3_async_wb_flushes.fetch_add(ok_pages, std::memory_order_relaxed);
+                stats.pwrite_calls.fetch_add(ok_calls, std::memory_order_relaxed);
+                stats.pwrite_bytes.fetch_add(ok_bytes, std::memory_order_relaxed);
+            }
+            if (!all_ok || failed) {
+                const uint32_t sl0 = fail_fid / (uint32_t)dev_meta.max_pages;
+                const uint32_t pg0 = fail_fid % (uint32_t)dev_meta.max_pages;
+                latch_io_error(io_err ? io_err : EIO, "async_wb_pwrite_dram_spill", sl0, pg0);
+            }
+            wb_policy.update_after_drain(lru.dirty_pages);
+            --wb_active_ops;
+            lk.unlock();
+            wb_done_cv.notify_all();
+        }
+    }
+
+    bool dram_insert_wb_locked(std::unique_lock<std::mutex>& lk, uint32_t sl, uint32_t pg,
+                               const void* src, uint8_t on_nvme_flag, int spill_hint = 64) {
+        if (!lru.contains(sl, pg)) {
+            if (gxt3_v03::p1_nvme_kv_enabled()) {
+                lru.protect_hot_tail(cur_pg_hint_locked());
+            }
+            if (lru.tail_is_wb_inflight()) {
+                wb_done_cv.wait(lk, [&]() { return !lru.tail_is_wb_inflight() || wb_active_ops == 0; });
+                if (has_io_error()) return false;
+            }
+            if (lru.tail_needs_nvme_flush()) {
+                if (dram_only) {
+                    latch_io_error(ENOMEM, "dram_only_capacity_full", sl, pg);
+                    return false;
+                }
+                if (!flush_dram_tail_to_nvme_locked(lk, spill_hint)) return false;
+            }
         }
         if (!lru.insert(sl, pg, src, on_nvme_flag)) {
             latch_io_error(dram_only ? ENOMEM : EIO,
@@ -1440,24 +1889,29 @@ struct CardPager {
     // Bulk write a completed page from host (used by synthetic jump fill / SessionStore restore).
     bool host_put_page(uint32_t sl, uint32_t pg, const void* page_4k, bool also_lru = true) {
         (void)also_lru;
-        std::lock_guard<std::mutex> lk(host_mu);
-        if (has_io_error()) return false;
-        if (!dram_only && (fd < 0 || !write_bounce)) return false;
-        if (sl >= (uint32_t)kQsaLayers || pg >= (uint32_t)dev_meta.max_pages) return false;
-        const size_t pidx = (size_t)sl * (size_t)dev_meta.max_pages + (size_t)pg;
-        if (h_host_backed[pidx] != 0) {
-            stats.duplicate_page_writes.fetch_add(1, std::memory_order_relaxed);
-            return true;
+        bool kick_wb = false;
+        {
+            std::unique_lock<std::mutex> lk(host_mu);
+            if (has_io_error()) return false;
+            if (!dram_only && (fd < 0 || !write_bounce)) return false;
+            if (sl >= (uint32_t)kQsaLayers || pg >= (uint32_t)dev_meta.max_pages) return false;
+            const size_t pidx = (size_t)sl * (size_t)dev_meta.max_pages + (size_t)pg;
+            if (h_host_backed[pidx] != 0) {
+                stats.duplicate_page_writes.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            if (!dram_insert_wb_locked(lk, sl, pg, page_4k, /*on_nvme=*/0, 64)) return false;
+            h_host_backed[pidx] = 1;
+            if (dev_meta.page_persisted) {
+                const uint8_t one = 1;
+                (void)hipSetDevice(dev);
+                (void)hipMemcpy(dev_meta.page_persisted + pidx, &one, 1, hipMemcpyHostToDevice);
+            }
+            session_t2_evicts.fetch_add(1, std::memory_order_relaxed);
+            stats.t2_dram_flushes.fetch_add(1, std::memory_order_relaxed);
+            kick_wb = wb_enabled && wb_policy.should_drain(lru.dirty_pages);
         }
-        if (!dram_insert_wb_locked(sl, pg, page_4k, /*on_nvme=*/0, 64)) return false;
-        h_host_backed[pidx] = 1;
-        if (dev_meta.page_persisted) {
-            const uint8_t one = 1;
-            (void)hipSetDevice(dev);
-            (void)hipMemcpy(dev_meta.page_persisted + pidx, &one, 1, hipMemcpyHostToDevice);
-        }
-        session_t2_evicts.fetch_add(1, std::memory_order_relaxed);
-        stats.t2_dram_flushes.fetch_add(1, std::memory_order_relaxed);
+        if (kick_wb) wb_cv.notify_one();
         return true;
     }
 
@@ -1465,26 +1919,31 @@ struct CardPager {
     bool host_put_pages_batch(uint32_t sl, uint32_t pg0, const void* pages_buf, int npg,
                               bool also_lru = true) {
         (void)also_lru;
-        std::lock_guard<std::mutex> lk(host_mu);
-        if (has_io_error() || npg <= 0) return false;
-        if (!dram_only && (fd < 0 || !write_bounce)) return false;
-        if (sl >= (uint32_t)kQsaLayers || (uint64_t)pg0 + (uint64_t)npg > (uint64_t)dev_meta.max_pages)
-            return false;
-        const uint8_t* src = (const uint8_t*)pages_buf;
-        for (int k = 0; k < npg; ++k) {
-            const uint32_t pg = pg0 + (uint32_t)k;
-            if (!dram_insert_wb_locked(sl, pg, src + (size_t)k * page_bytes, /*on_nvme=*/0,
-                                       std::max(64, npg - k)))
+        bool kick_wb = false;
+        {
+            std::unique_lock<std::mutex> lk(host_mu);
+            if (has_io_error() || npg <= 0) return false;
+            if (!dram_only && (fd < 0 || !write_bounce)) return false;
+            if (sl >= (uint32_t)kQsaLayers || (uint64_t)pg0 + (uint64_t)npg > (uint64_t)dev_meta.max_pages)
                 return false;
+            const uint8_t* src = (const uint8_t*)pages_buf;
+            for (int k = 0; k < npg; ++k) {
+                const uint32_t pg = pg0 + (uint32_t)k;
+                if (!dram_insert_wb_locked(lk, sl, pg, src + (size_t)k * page_bytes, /*on_nvme=*/0,
+                                           std::max(64, npg - k)))
+                    return false;
+            }
+            const size_t base = (size_t)sl * (size_t)dev_meta.max_pages + (size_t)pg0;
+            std::memset(h_host_backed.data() + base, 1, (size_t)npg);
+            if (dev_meta.page_persisted) {
+                (void)hipSetDevice(dev);
+                (void)hipMemset(dev_meta.page_persisted + base, 1, (size_t)npg);
+            }
+            session_t2_evicts.fetch_add((uint64_t)npg, std::memory_order_relaxed);
+            stats.t2_dram_flushes.fetch_add((uint64_t)npg, std::memory_order_relaxed);
+            kick_wb = wb_enabled && wb_policy.should_drain(lru.dirty_pages);
         }
-        const size_t base = (size_t)sl * (size_t)dev_meta.max_pages + (size_t)pg0;
-        std::memset(h_host_backed.data() + base, 1, (size_t)npg);
-        if (dev_meta.page_persisted) {
-            (void)hipSetDevice(dev);
-            (void)hipMemset(dev_meta.page_persisted + base, 1, (size_t)npg);
-        }
-        session_t2_evicts.fetch_add((uint64_t)npg, std::memory_order_relaxed);
-        stats.t2_dram_flushes.fetch_add((uint64_t)npg, std::memory_order_relaxed);
+        if (kick_wb) wb_cv.notify_one();
         return true;
     }
 
@@ -1618,6 +2077,7 @@ struct CardPager {
         const uint64_t fl = stats.t3_flushes.load(std::memory_order_relaxed);
         const uint64_t dfl = stats.t2_dram_flushes.load(std::memory_order_relaxed);
         const uint64_t nfl = stats.t3_flushes_nvme.load(std::memory_order_relaxed);
+        const uint64_t awb = stats.t3_async_wb_flushes.load(std::memory_order_relaxed);
         const uint64_t wc = stats.pwrite_calls.load(std::memory_order_relaxed);
         const uint64_t wb = stats.pwrite_bytes.load(std::memory_order_relaxed);
         const uint64_t dw = stats.duplicate_page_writes.load(std::memory_order_relaxed);
@@ -1632,15 +2092,15 @@ struct CardPager {
         const double avg_us = t3 ? ((double)ns / 1000.0) / (double)t3 : 0.0;
         std::printf("  [kv-t3 %s] rank %d: dram_only=%d doorbells=%llu req_pages=%llu t2_dram_hits=%llu "
                     "t3_nvme_reads=%llu (p2p=%llu runs=%llu gap=%llu lazy=%llu) flushes=%llu t3_flushes=%llu "
-                    "t2_dram_flushes=%llu pwrite_calls=%llu pwrite_bytes=%llu dup_writes=%llu spec_dropped=%u "
-                    "io_err=%u avg_nvme=%.1f us/pg (uring=%d direct=%d hipfile=%d)\n",
+                    "(async_wb=%llu) t2_dram_flushes=%llu pwrite_calls=%llu pwrite_bytes=%llu dup_writes=%llu "
+                    "spec_dropped=%u io_err=%u avg_nvme=%.1f us/pg (uring=%d direct=%d hipfile=%d)\n",
                     tag ? tag : "", rank, (int)dram_only, (unsigned long long)dc,
                     (unsigned long long)pr, (unsigned long long)t2, (unsigned long long)t3,
                     (unsigned long long)p2p_rd, (unsigned long long)cruns, (unsigned long long)gbrid,
                     (unsigned long long)lrd, (unsigned long long)fl, (unsigned long long)nfl,
-                    (unsigned long long)dfl, (unsigned long long)wc, (unsigned long long)wb,
-                    (unsigned long long)dw, sb, ie, avg_us, (int)stats.using_uring,
-                    (int)stats.using_direct, (int)stats.using_hipfile);
+                    (unsigned long long)awb, (unsigned long long)dfl, (unsigned long long)wc,
+                    (unsigned long long)wb, (unsigned long long)dw, sb, ie, avg_us,
+                    (int)stats.using_uring, (int)stats.using_direct, (int)stats.using_hipfile);
 #if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
         if (rank == 0 && stats.using_hipfile && p2p_rd > 0u) {
             uint64_t l3_nvfs = 0u, l3_posix = 0u;
@@ -1650,13 +2110,28 @@ struct CardPager {
             }
         }
 #endif
+        const uint64_t d_sel = stats.delta_sel_pages.load(std::memory_order_relaxed) +
+                               (h_ring ? h_ring->zero_db_sel_pages : 0ULL);
+        const uint64_t d_vram = stats.delta_vram_hits.load(std::memory_order_relaxed) +
+                                (h_ring ? h_ring->zero_db_vram_hits : 0ULL);
+        const uint64_t d_dram = stats.delta_dram_hits.load(std::memory_order_relaxed);
+        const uint64_t d_nvme = stats.delta_nvme_misses.load(std::memory_order_relaxed);
+        if (d_sel > 0ULL || d_dram > 0ULL || d_nvme > 0ULL) {
+            const double vhit_pct  = gxt3_v03::compute_delta_vram_hit_pct(d_sel, d_vram);
+            const double reuse_pct = gxt3_v03::compute_delta_reuse_pct(d_sel, d_vram, d_dram);
+            std::printf("  [kv-p2 %s] rank %d delta: sel=%llu vram_hits=%llu (%.1f%%) "
+                        "dram_hits=%llu nvme_misses=%llu reuse=%.1f%%\n",
+                        tag ? tag : "", rank, (unsigned long long)d_sel,
+                        (unsigned long long)d_vram, vhit_pct, (unsigned long long)d_dram,
+                        (unsigned long long)d_nvme, reuse_pct);
+        }
     }
 
     // §52.2 Write-Back Tier-1 -> Tier-2 DRAM eviction handler:
     // Inserts dirty VRAM victims directly into DramLru with on_nvme = 0 and acks immediately
     // (0 live SSD writes while DRAM has room). Automatically batch-flushes sorted dirty tail runs
     // via O_DIRECT to NVMe ONLY when DramLru overflows (or latches ENOMEM in --kv-dram-only).
-    bool flush_dirty_batch_locked(uint32_t sl, uint32_t n_evict) {
+    bool flush_dirty_batch_locked(std::unique_lock<std::mutex>& lk, uint32_t sl, uint32_t n_evict) {
         if (n_evict == 0) return true;
         if (sl >= (uint32_t)kQsaLayers) {
             latch_io_error(EINVAL, "flush_dirty_batch_sl", sl, 0);
@@ -1673,7 +2148,7 @@ struct CardPager {
                 stats.duplicate_page_writes.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            if (!dram_insert_wb_locked(sl, pg, h_ring->evict_kv[i], /*on_nvme=*/0,
+            if (!dram_insert_wb_locked(lk, sl, pg, h_ring->evict_kv[i], /*on_nvme=*/0,
                                        std::max<int>(64, (int)(cnt - i)))) {
                 return false;
             }
@@ -1694,6 +2169,12 @@ struct CardPager {
         uint64_t idle_spins = 0;
         uint64_t nvme_offs[kMaxMissPages];
         void* nvme_dsts[kMaxMissPages];
+        std::vector<::gx::nvme::SparsePageReq> t3_reqs;
+        std::vector<::gx::nvme::CoalescedRun> runs;
+        std::vector<int64_t> dev_offs;
+        t3_reqs.reserve((size_t)kMaxMissPages);
+        runs.reserve((size_t)kMaxMissPages);
+        dev_offs.reserve((size_t)kMaxMissPages);
 
         while (!stop_flag.load(std::memory_order_acquire)) {
             const uint32_t ep = __atomic_load_n(&h_ring->req_epoch, __ATOMIC_ACQUIRE);
@@ -1720,246 +2201,280 @@ struct CardPager {
                 continue;
             }
 
-            std::lock_guard<std::mutex> lk(host_mu);
-            if (has_io_error()) {
-                // Sticky I/O error: fail fast immediately so GPU sets errflag cleanly.
-                __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
-                continue;
-            }
-
-            if (op == kOpKvFetch || op == kOpKvEvictFlush || op == kOpKvEvictAndFetch) {
-                stats.doorbell_calls.fetch_add(1, std::memory_order_relaxed);
-                const uint32_t sl = h_ring->req_layer;
-                const uint32_t ev_cnt =
-                    (op == kOpKvEvictFlush || op == kOpKvEvictAndFetch)
-                        ? std::min<uint32_t>(h_ring->evict_count, (uint32_t)kMaxMissPages)
-                        : 0u;
-                const uint32_t rd_cnt =
-                    (op == kOpKvFetch || op == kOpKvEvictAndFetch)
-                        ? std::min<uint32_t>(h_ring->req_count, (uint32_t)kMaxMissPages)
-                        : 0u;
-
-                // Phase 1: Checked dirty-victim writeback BEFORE any fetch or GPU ack.
-                if (ev_cnt > 0 && !flush_dirty_batch_locked(sl, ev_cnt)) {
+            bool kick_wb = false;
+            {
+                std::unique_lock<std::mutex> lk(host_mu);
+                // Strictly serialize wb_worker away from HipFile / O_DIRECT fd during doorbells.
+                struct FgIoGuard {
+                    bool& flag;
+                    explicit FgIoGuard(bool& f) : flag(f) { flag = true; }
+                    ~FgIoGuard() { flag = false; }
+                } fg_guard(fg_io_busy);
+                if (wb_active_ops > 0) drain_async_wb_locked(lk);
+                if (has_io_error()) {
+                    // Sticky I/O error: fail fast immediately so GPU sets errflag cleanly.
                     __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
                     continue;
                 }
 
-                // Phase 2: Checked cold-page fetch (Tier-2 DRAM LRU -> Lazy .kvdat / Coalesced HipFile P2P / io_uring).
-                if (rd_cnt > 0) {
-                    stats.pages_requested.fetch_add(rd_cnt, std::memory_order_relaxed);
-                    int n_t3 = 0;
-                    int n_lazy = 0;
-                    uint64_t t2_hits = 0;
-                    bool dram_miss = false;
-                    std::vector<::gx::nvme::SparsePageReq> t3_reqs;
-                    uint32_t lazy_pgs[kMaxMissPages];
-                    uint32_t lazy_slots[kMaxMissPages];
-
-                    for (uint32_t i = 0; i < rd_cnt; ++i) {
-                        h_ring->stage_vram_idx[i] = -1;
-                        if (i + 1u < rd_cnt) lru.prefetch(sl, h_ring->miss_page_ids[i + 1u]);
-                        const uint32_t pg = h_ring->miss_page_ids[i];
-                        if (lru.lookup_copy(sl, pg, h_ring->stage_kv[i])) {
-                            ++t2_hits;
-                        } else if (dram_only) {
-                            // §52.2 Hard Capacity Safety: never return zeroed/corrupt KV on DRAM miss!
-                            latch_io_error(ENOMEM, "dram_only_lookup_miss", sl, pg);
-                            dram_miss = true;
-                            break;
-                        } else {
-                            const size_t fid = (size_t)sl * (size_t)dev_meta.max_pages + (size_t)pg;
-                            if (lazy_kvdat_fd >= 0 && (int)pg < lazy_n_spill &&
-                                (fid >= h_persisted.size() || h_persisted[fid] == 0)) {
-                                lazy_pgs[n_lazy] = pg;
-                                lazy_slots[n_lazy] = i;
-                                ++n_lazy;
-                            } else {
-                                t3_reqs.push_back(::gx::nvme::SparsePageReq{pg, i});
-                                ++n_t3;
-                            }
-                        }
+                if (op == kOpKvFetch || op == kOpKvEvictFlush || op == kOpKvEvictAndFetch) {
+                    stats.doorbell_calls.fetch_add(1, std::memory_order_relaxed);
+                    const uint32_t sl = h_ring->req_layer;
+                    const uint32_t ev_cnt =
+                        (op == kOpKvEvictFlush || op == kOpKvEvictAndFetch)
+                            ? std::min<uint32_t>(h_ring->evict_count, (uint32_t)kMaxMissPages)
+                            : 0u;
+                    const uint32_t rd_cnt =
+                        (op == kOpKvFetch || op == kOpKvEvictAndFetch)
+                            ? std::min<uint32_t>(h_ring->req_count, (uint32_t)kMaxMissPages)
+                            : 0u;
+                    const uint32_t d_sel = h_ring->delta_sel_pages;
+                    const uint32_t d_vhit = h_ring->delta_vram_hits;
+                    h_ring->delta_sel_pages = 0u;
+                    h_ring->delta_vram_hits = 0u;
+                    if (d_sel > 0u || d_vhit > 0u) {
+                        stats.delta_sel_pages.fetch_add((uint64_t)d_sel, std::memory_order_relaxed);
+                        stats.delta_vram_hits.fetch_add((uint64_t)d_vhit, std::memory_order_relaxed);
                     }
-                    if (t2_hits > 0) stats.t2_dram_hits.fetch_add(t2_hits, std::memory_order_relaxed);
-                    if (dram_miss) {
+
+                    // Phase 1: Checked dirty-victim writeback BEFORE any fetch or GPU ack.
+                    if (ev_cnt > 0 && !flush_dirty_batch_locked(lk, sl, ev_cnt)) {
                         __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
                         continue;
                     }
 
-                    const size_t active_bytes = half_page_bytes * 2u;
+                    // Phase 2: Checked cold-page fetch (Tier-2 DRAM LRU -> Lazy .kvdat / Coalesced HipFile P2P / io_uring).
+                    if (rd_cnt > 0) {
+                        stats.pages_requested.fetch_add(rd_cnt, std::memory_order_relaxed);
+                        int n_t3 = 0;
+                        int n_lazy = 0;
+                        uint64_t t2_hits = 0;
+                        bool dram_miss = false;
+                        t3_reqs.clear();
+                        uint32_t lazy_pgs[kMaxMissPages];
+                        uint32_t lazy_slots[kMaxMissPages];
 
-                    // 2a. Serve any lazy-mounted cold .kvdat prefix pages directly (0 B T3 rewrites).
-                    if (n_lazy > 0) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        ::gx::nvme::shared_nvme_arbiter().begin_kv((uint32_t)n_lazy);
-                        bool ok = true;
-                        int io_err = 0;
-                        for (int k = 0; k < n_lazy; ++k) {
-                            if (!read_lazy_page_locked(sl, lazy_pgs[k], h_ring->stage_kv[lazy_slots[k]], io_err)) {
-                                latch_io_error(io_err, "pread_lazy_kvdat", sl, lazy_pgs[k]);
-                                ok = false;
+                        for (uint32_t i = 0; i < rd_cnt; ++i) {
+                            h_ring->stage_vram_idx[i] = -1;
+                            if (i + 1u < rd_cnt) lru.prefetch(sl, h_ring->miss_page_ids[i + 1u]);
+                            const uint32_t pg = h_ring->miss_page_ids[i];
+                            if (lru.lookup_copy(sl, pg, h_ring->stage_kv[i])) {
+                                ++t2_hits;
+                            } else if (dram_only) {
+                                // §52.2 Hard Capacity Safety: never return zeroed/corrupt KV on DRAM miss!
+                                latch_io_error(ENOMEM, "dram_only_lookup_miss", sl, pg);
+                                dram_miss = true;
                                 break;
-                            }
-                            if (!dram_insert_wb_locked(sl, lazy_pgs[k], h_ring->stage_kv[lazy_slots[k]],
-                                                       /*on_nvme=*/1, std::max(64, n_lazy - k))) {
-                                ok = false;
-                                break;
+                            } else {
+                                const size_t fid = (size_t)sl * (size_t)dev_meta.max_pages + (size_t)pg;
+                                if (lazy_kvdat_fd >= 0 && (int)pg < lazy_n_spill &&
+                                    (fid >= h_persisted.size() || h_persisted[fid] == 0)) {
+                                    lazy_pgs[n_lazy] = pg;
+                                    lazy_slots[n_lazy] = i;
+                                    ++n_lazy;
+                                } else {
+                                    t3_reqs.push_back(::gx::nvme::SparsePageReq{pg, i});
+                                    ++n_t3;
+                                }
                             }
                         }
-                        ::gx::nvme::shared_nvme_arbiter().end_kv((uint32_t)n_lazy, (uint64_t)n_lazy * page_bytes);
-                        const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now() - t0).count();
-                        if (!ok) {
+                        if (t2_hits > 0) {
+                            stats.t2_dram_hits.fetch_add(t2_hits, std::memory_order_relaxed);
+                            if (d_sel > 0u)
+                                stats.delta_dram_hits.fetch_add(t2_hits, std::memory_order_relaxed);
+                        }
+                        if (dram_miss) {
                             __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
                             continue;
                         }
-                        stats.t3_nvme_reads.fetch_add((uint64_t)n_lazy, std::memory_order_relaxed);
-                        stats.t3_lazy_kvdat_reads.fetch_add((uint64_t)n_lazy, std::memory_order_relaxed);
-                        stats.nvme_total_ns.fetch_add(ns, std::memory_order_relaxed);
-                    }
 
-                    // 2b. Serve persisted Tier-3 NVMe misses via HKV coalesced runs -> Branch B HipFile P2P or Branch A io_uring.
-                    if (n_t3 > 0) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        const uint8_t* pers_layer = h_persisted.data() + (size_t)sl * (size_t)dev_meta.max_pages;
-                        auto runs = ::gx::nvme::coalesce_page_runs(
-                            t3_reqs, page_bytes, /*max_gap_pages=*/1u, /*max_run_bytes=*/512u * 1024u,
-                            pers_layer, (size_t)dev_meta.max_pages);
-                        uint32_t total_run_pages = 0u;
-                        uint32_t total_gaps = 0u;
-                        for (const auto& r : runs) {
-                            total_run_pages += r.num_pages;
-                            total_gaps += r.gap_pages;
+                        const size_t active_bytes = half_page_bytes * 2u;
+
+                        // 2a. Serve any lazy-mounted cold .kvdat prefix pages directly (0 B T3 rewrites).
+                        if (n_lazy > 0) {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            ::gx::nvme::shared_nvme_arbiter().begin_kv((uint32_t)n_lazy);
+                            bool ok = true;
+                            int io_err = 0;
+                            for (int k = 0; k < n_lazy; ++k) {
+                                if (!read_lazy_page_locked(sl, lazy_pgs[k], h_ring->stage_kv[lazy_slots[k]], io_err)) {
+                                    latch_io_error(io_err, "pread_lazy_kvdat", sl, lazy_pgs[k]);
+                                    ok = false;
+                                    break;
+                                }
+                                if (!dram_insert_wb_locked(lk, sl, lazy_pgs[k], h_ring->stage_kv[lazy_slots[k]],
+                                                           /*on_nvme=*/1, std::max(64, n_lazy - k))) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ::gx::nvme::shared_nvme_arbiter().end_kv((uint32_t)n_lazy, (uint64_t)n_lazy * page_bytes);
+                            const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now() - t0).count();
+                            if (!ok) {
+                                __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
+                                continue;
+                            }
+                            stats.t3_nvme_reads.fetch_add((uint64_t)n_lazy, std::memory_order_relaxed);
+                            stats.t3_lazy_kvdat_reads.fetch_add((uint64_t)n_lazy, std::memory_order_relaxed);
+                            if (d_sel > 0u)
+                                stats.delta_nvme_misses.fetch_add((uint64_t)n_lazy, std::memory_order_relaxed);
+                            stats.nvme_total_ns.fetch_add(ns, std::memory_order_relaxed);
                         }
-                        const bool drop_gaps_for_p2p =
-                            (stats.using_hipfile && d_gather_vram != nullptr && gather_vram_pages > 0 &&
-                             total_gaps > 0u && total_run_pages > (uint32_t)gather_vram_pages &&
-                             (uint32_t)n_t3 <= (uint32_t)gather_vram_pages);
-                        if (total_run_pages > (uint32_t)kMaxMissPages || drop_gaps_for_p2p) {
-                            // Drop gap bridging to fit VRAM gather scratchpad (keeping strict P2P) or bounce cap.
-                            runs = ::gx::nvme::coalesce_page_runs(
-                                t3_reqs, page_bytes, /*max_gap_pages=*/0u, /*max_run_bytes=*/512u * 1024u,
+
+                        // 2b. Serve persisted Tier-3 NVMe misses via HKV coalesced runs -> Branch B HipFile P2P or Branch A io_uring.
+                        if (n_t3 > 0) {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            const uint8_t* pers_layer = h_persisted.data() + (size_t)sl * (size_t)dev_meta.max_pages;
+                            ::gx::nvme::coalesce_page_runs_into(
+                                t3_reqs, runs, page_bytes, /*max_gap_pages=*/1u, /*max_run_bytes=*/512u * 1024u,
                                 pers_layer, (size_t)dev_meta.max_pages);
-                            total_run_pages = 0u;
-                            total_gaps = 0u;
-                            for (const auto& r : runs) total_run_pages += r.num_pages;
-                        }
+                            uint32_t total_run_pages = 0u;
+                            uint32_t total_gaps = 0u;
+                            for (const auto& r : runs) {
+                                total_run_pages += r.num_pages;
+                                total_gaps += r.gap_pages;
+                            }
+                            const bool drop_gaps_for_p2p =
+                                (stats.using_hipfile && d_gather_vram != nullptr && gather_vram_pages > 0 &&
+                                 total_gaps > 0u && total_run_pages > (uint32_t)gather_vram_pages &&
+                                 (uint32_t)n_t3 <= (uint32_t)gather_vram_pages);
+                            if (total_run_pages > (uint32_t)kMaxMissPages || drop_gaps_for_p2p) {
+                                // Drop gap bridging to fit VRAM gather scratchpad (keeping strict P2P) or bounce cap.
+                                ::gx::nvme::coalesce_page_runs_into(
+                                    t3_reqs, runs, page_bytes, /*max_gap_pages=*/0u, /*max_run_bytes=*/512u * 1024u,
+                                    pers_layer, (size_t)dev_meta.max_pages);
+                                total_run_pages = 0u;
+                                total_gaps = 0u;
+                                for (const auto& r : runs) total_run_pages += r.num_pages;
+                            }
 
-                        ::gx::nvme::shared_nvme_arbiter().begin_kv((uint32_t)runs.size());
-                        bool p2p_done = false;
-                        bool ok = true;
-                        int io_err = 0;
+                            ::gx::nvme::shared_nvme_arbiter().begin_kv((uint32_t)runs.size());
+                            bool p2p_done = false;
+                            bool ok = true;
+                            int io_err = 0;
 
 #if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
-                        if (stats.using_hipfile && d_gather_vram != nullptr && hf_fh != nullptr &&
-                            gather_vram_pages > 0 && total_run_pages <= (uint32_t)gather_vram_pages) {
-                            std::vector<int64_t> dev_offs(runs.size());
-                            uint32_t vcur = 0u;
-                            for (size_t ri = 0; ri < runs.size(); ++ri) {
-                                dev_offs[ri] = (int64_t)((size_t)vcur * page_bytes);
-                                vcur += runs[ri].num_pages;
-                            }
-                            const uint64_t layer_base = page_file_off(sl, 0u);
-                            int herr = 0;
-                            if (::gx::nvme::shared_hipfile_driver().batch_read_runs(
-                                    hf_bh, hf_batch_cap, hf_fh, layer_base, runs.data(), runs.size(),
-                                    page_bytes, d_gather_vram, dev_offs.data(), herr)) {
-                                // Map each requested miss directly to its VRAM page slot in d_gather_vram (0x DDR5 bounce!).
-                                vcur = 0u;
+                            if (stats.using_hipfile && d_gather_vram != nullptr && hf_fh != nullptr &&
+                                gather_vram_pages > 0 && total_run_pages <= (uint32_t)gather_vram_pages) {
+                                dev_offs.resize(runs.size());
+                                uint32_t vcur = 0u;
                                 for (size_t ri = 0; ri < runs.size(); ++ri) {
-                                    const auto& r = runs[ri];
-                                    for (uint32_t q = 0; q < r.req_count; ++q) {
-                                        const auto& rq = t3_reqs[r.req_begin + q];
-                                        h_ring->stage_vram_idx[rq.dst_slot] = (int32_t)(vcur + (rq.page_id - r.start_page));
-                                    }
-                                    vcur += r.num_pages;
+                                    dev_offs[ri] = (int64_t)((size_t)vcur * page_bytes);
+                                    vcur += runs[ri].num_pages;
                                 }
-                                p2p_done = true;
-                                stats.t3_p2p_reads.fetch_add((uint64_t)n_t3, std::memory_order_relaxed);
-                            } else if (!hf_p2p_err_logged) {
-                                hf_p2p_err_logged = true;
-                                std::printf("  [kv-t3] rank %d hipFile batch fallback to io_uring (err=%d)\n",
-                                            rank, herr);
-                                std::fflush(stdout);
+                                const uint64_t layer_base = page_file_off(sl, 0u);
+                                int herr = 0;
+                                if (::gx::nvme::shared_hipfile_driver().batch_read_runs(
+                                        hf_bh, hf_batch_cap, hf_fh, layer_base, runs.data(), runs.size(),
+                                        page_bytes, d_gather_vram, dev_offs.data(), herr)) {
+                                    // Map each requested miss directly to its VRAM page slot in d_gather_vram (0x DDR5 bounce!).
+                                    vcur = 0u;
+                                    for (size_t ri = 0; ri < runs.size(); ++ri) {
+                                        const auto& r = runs[ri];
+                                        for (uint32_t q = 0; q < r.req_count; ++q) {
+                                            const auto& rq = t3_reqs[r.req_begin + q];
+                                            h_ring->stage_vram_idx[rq.dst_slot] = (int32_t)(vcur + (rq.page_id - r.start_page));
+                                        }
+                                        vcur += r.num_pages;
+                                    }
+                                    p2p_done = true;
+                                    stats.t3_p2p_reads.fetch_add((uint64_t)n_t3, std::memory_order_relaxed);
+                                } else if (!hf_p2p_err_logged) {
+                                    hf_p2p_err_logged = true;
+                                    std::printf("  [kv-t3] rank %d hipFile batch fallback to io_uring (err=%d)\n",
+                                                rank, herr);
+                                    std::fflush(stdout);
+                                }
                             }
-                        }
 #endif
 
-                        if (!p2p_done) {
-                            // Branch A: Coalesced io_uring O_DIRECT run reads into nvme_bounce + DramLru warm.
-                            const int n_runs = (int)runs.size();
-                            uint32_t run_lens[kMaxMissPages];
-                            uint32_t bcur = 0u;
-                            for (int ri = 0; ri < n_runs; ++ri) {
-                                nvme_offs[ri] = page_file_off(sl, runs[ri].start_page);
-                                nvme_dsts[ri] = nvme_bounce + (size_t)bcur * page_bytes;
-                                run_lens[ri]  = runs[ri].num_pages * (uint32_t)page_bytes;
-                                bcur += runs[ri].num_pages;
-                            }
-                            ok = uring.read_runs(fd, nvme_offs, nvme_dsts, run_lens, n_runs, io_err);
-                            if (!ok) {
-                                ok = true;
+                            if (!p2p_done) {
+                                // Branch A: Coalesced io_uring O_DIRECT run reads into nvme_bounce + DramLru warm.
+                                const int n_runs = (int)runs.size();
+                                uint32_t run_lens[kMaxMissPages];
+                                uint32_t bcur = 0u;
                                 for (int ri = 0; ri < n_runs; ++ri) {
-                                    if (!pread_all_checked(fd, nvme_dsts[ri], (size_t)run_lens[ri],
-                                                           nvme_offs[ri], io_err)) {
-                                        latch_io_error(io_err, "pread_cold_run", sl, runs[ri].start_page);
-                                        ok = false;
-                                        break;
-                                    }
+                                    nvme_offs[ri] = page_file_off(sl, runs[ri].start_page);
+                                    nvme_dsts[ri] = nvme_bounce + (size_t)bcur * page_bytes;
+                                    run_lens[ri]  = runs[ri].num_pages * (uint32_t)page_bytes;
+                                    bcur += runs[ri].num_pages;
                                 }
-                            }
-                            if (ok) {
-                                for (int ri = 0; ri < n_runs; ++ri) {
-                                    const auto& r = runs[ri];
-                                    const uint8_t* rbase = (const uint8_t*)nvme_dsts[ri];
-                                    uint32_t last_pg = UINT32_MAX;
-                                    for (uint32_t q = 0; q < r.req_count; ++q) {
-                                        const auto& rq = t3_reqs[r.req_begin + q];
-                                        const uint8_t* src = rbase + (size_t)(rq.page_id - r.start_page) * page_bytes;
-                                        std::memcpy(h_ring->stage_kv[rq.dst_slot], src, active_bytes);
-                                        h_ring->stage_vram_idx[rq.dst_slot] = -1;
-                                        if (rq.page_id != last_pg) {
-                                            last_pg = rq.page_id;
-                                            if (!dram_insert_wb_locked(sl, rq.page_id, src, /*on_nvme=*/1,
-                                                                       std::max(64, n_t3))) {
-                                                ok = false;
-                                                break;
-                                            }
+                                ok = uring.read_runs(fd, nvme_offs, nvme_dsts, run_lens, n_runs, io_err);
+                                if (!ok) {
+                                    ok = true;
+                                    for (int ri = 0; ri < n_runs; ++ri) {
+                                        if (!pread_all_checked(fd, nvme_dsts[ri], (size_t)run_lens[ri],
+                                                               nvme_offs[ri], io_err)) {
+                                            latch_io_error(io_err, "pread_cold_run", sl, runs[ri].start_page);
+                                            ok = false;
+                                            break;
                                         }
                                     }
-                                    if (!ok) break;
+                                }
+                                if (ok) {
+                                    for (int ri = 0; ri < n_runs; ++ri) {
+                                        const auto& r = runs[ri];
+                                        const uint8_t* rbase = (const uint8_t*)nvme_dsts[ri];
+                                        uint32_t last_pg = UINT32_MAX;
+                                        for (uint32_t q = 0; q < r.req_count; ++q) {
+                                            const auto& rq = t3_reqs[r.req_begin + q];
+                                            const uint8_t* src = rbase + (size_t)(rq.page_id - r.start_page) * page_bytes;
+                                            std::memcpy(h_ring->stage_kv[rq.dst_slot], src, active_bytes);
+                                            h_ring->stage_vram_idx[rq.dst_slot] = -1;
+                                            if (rq.page_id != last_pg) {
+                                                last_pg = rq.page_id;
+                                                if (!dram_insert_wb_locked(lk, sl, rq.page_id, src, /*on_nvme=*/1,
+                                                                           std::max(64, n_t3))) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (!ok) break;
+                                    }
                                 }
                             }
-                        }
 
-                        ::gx::nvme::shared_nvme_arbiter().end_kv((uint32_t)runs.size(),
-                                                                 (uint64_t)total_run_pages * page_bytes);
-                        if (!ok) {
-                            __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
-                            continue;
+                            ::gx::nvme::shared_nvme_arbiter().end_kv((uint32_t)runs.size(),
+                                                                     (uint64_t)total_run_pages * page_bytes);
+                            if (!ok) {
+                                __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
+                                continue;
+                            }
+                            const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now() - t0).count();
+                            stats.t3_nvme_reads.fetch_add((uint64_t)n_t3, std::memory_order_relaxed);
+                            if (d_sel > 0u)
+                                stats.delta_nvme_misses.fetch_add((uint64_t)n_t3, std::memory_order_relaxed);
+                            stats.t3_coalesced_runs.fetch_add((uint64_t)runs.size(), std::memory_order_relaxed);
+                            stats.t3_gap_pages_bridged.fetch_add((uint64_t)total_gaps, std::memory_order_relaxed);
+                            stats.nvme_total_ns.fetch_add(ns, std::memory_order_relaxed);
                         }
-                        const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now() - t0).count();
-                        stats.t3_nvme_reads.fetch_add((uint64_t)n_t3, std::memory_order_relaxed);
-                        stats.t3_coalesced_runs.fetch_add((uint64_t)runs.size(), std::memory_order_relaxed);
-                        stats.t3_gap_pages_bridged.fetch_add((uint64_t)total_gaps, std::memory_order_relaxed);
-                        stats.nvme_total_ns.fetch_add(ns, std::memory_order_relaxed);
                     }
+                    // Phase 3: Ack GPU ONLY after all pwrite + pread ops completed cleanly.
+                    __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
+                    kick_wb = wb_enabled && wb_policy.should_drain(lru.dirty_pages);
+                } else {
+                    __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
                 }
-                // Phase 3: Ack GPU ONLY after all pwrite + pread ops completed cleanly.
-                __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
-            } else {
-                __atomic_store_n(&h_ring->ack_epoch, ep, __ATOMIC_RELEASE);
             }
+            if (kick_wb) wb_cv.notify_one();
         }
     }
 
     void shutdown() {
         stop_flag.store(true, std::memory_order_release);
+        wb_cv.notify_all();
         if (worker.joinable()) worker.join();
+        wb_cv.notify_all();
+        if (wb_worker.joinable()) wb_worker.join();
+        wb_enabled = false;
+        wb_active_ops = 0;
         detach_lazy_kvdat_locked();
 #if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
         write_uring.shutdown();
+        async_write_uring.shutdown();
         if (hf_acquired) {
             if (hf_bh) { ::gx::nvme::shared_hipfile_driver().destroy_batch(hf_bh); hf_bh = nullptr; hf_batch_cap = 0u; }
             if (hf_fh) { ::gx::nvme::shared_hipfile_driver().deregister_fd(hf_fh); hf_fh = nullptr; }
@@ -1982,6 +2497,7 @@ struct CardPager {
         h_persisted.clear();
         if (nvme_bounce) { std::free(nvme_bounce); nvme_bounce = nullptr; }
         if (write_bounce) { std::free(write_bounce); write_bounce = nullptr; }
+        if (async_write_bounce) { std::free(async_write_bounce); async_write_bounce = nullptr; }
         if (fd >= 0) { ::close(fd); fd = -1; }
         if (!backing_path.empty()) { ::unlink(backing_path.c_str()); backing_path.clear(); }
         if (dev_meta.page_slot) {
@@ -2169,7 +2685,8 @@ __device__ static inline bool d_alloc_probe_slot(
 __device__ static inline void d_kv_pager_probe_impl(
     KvPagerDev M, int pos, const int* __restrict__ idx_sel, const int* __restrict__ idx_nsel,
     const int8_t* __restrict__ k8_layer, const int8_t* __restrict__ v8_layer,
-    int* __restrict__ errflag, int sl, int is_spec, int pf_protect_lo, int pf_protect_hi) {
+    int* __restrict__ errflag, int sl, int is_spec, int pf_protect_lo, int pf_protect_hi,
+    int dc_box_on = 0) {
     if (!M.ring) return;
     __shared__ uint32_t sh_nmiss;
     __shared__ uint32_t sh_ndirty;
@@ -2181,6 +2698,7 @@ __device__ static inline void d_kv_pager_probe_impl(
     __shared__ uint32_t sh_ev_slot[kMaxTokPages];
     __shared__ uint8_t sh_ev_drop[kMaxTokPages];
     const int tid = (int)threadIdx.x;
+    GX_KACQ();
 
     int32_t* pslot = M.page_slot + (size_t)sl * M.max_pages;
     int32_t* owner = M.slot_owner + (size_t)sl * M.vram_pages;
@@ -2217,7 +2735,9 @@ __device__ static inline void d_kv_pager_probe_impl(
     const int n = sparse ? nsel : (pos + 1);
 
     // Dense non-indexer attention beyond vram_pages cannot fit in Tier-1 simultaneously.
-    if (!sparse && cur_pg >= M.vram_pages) {
+    // Pillar 3 (--kv-dc-box): lift this hard abort ONLY when DC-Box is enabled and supplying idx_sel/idx_nsel.
+    const bool dc_box_supplying = (dc_box_on != 0 && idx_sel != nullptr && idx_nsel != nullptr);
+    if (!sparse && cur_pg >= M.vram_pages && !dc_box_supplying) {
         if (tid == 0 && errflag) *errflag = 1;
         return;
     }
@@ -2383,10 +2903,11 @@ __global__ void k_kv_pager_probe(KvPagerDev M, const int* __restrict__ cur_pos,
                                  const int* __restrict__ idx_sel, const int* __restrict__ idx_nsel,
                                  const int8_t* __restrict__ k8_layer,
                                  const int8_t* __restrict__ v8_layer,
-                                 int* __restrict__ errflag, int sl, int is_spec) {
+                                 int* __restrict__ errflag, int sl, int is_spec,
+                                 int dc_box_on = 0) {
     if (!M.ring) return;
     d_kv_pager_probe_impl(M, *cur_pos, idx_sel, idx_nsel, k8_layer, v8_layer, errflag, sl, is_spec,
-                          -1, -1);
+                          -1, -1, dc_box_on);
 }
 
 // Prefill per-token cold-page probe (used in pfc_qsa_sub_attn only once pos0 + nt > kv_res).
@@ -2395,10 +2916,10 @@ __global__ void k_kv_pager_probe_pf_tok(KvPagerDev M, int pos, const int* __rest
                                         const int8_t* __restrict__ k8_layer,
                                         const int8_t* __restrict__ v8_layer,
                                         int* __restrict__ errflag, int sl, int chunk_pg0,
-                                        int chunk_pg1) {
+                                        int chunk_pg1, int dc_box_on = 0) {
     if (!M.ring) return;
     d_kv_pager_probe_impl(M, pos, idx_sel, idx_nsel, k8_layer, v8_layer, errflag, sl, 0,
-                          chunk_pg0, chunk_pg1);
+                          chunk_pg0, chunk_pg1, dc_box_on);
 }
 
 // Step 2 (runs AFTER k_qsa_qkv_fused, BEFORE k_qsa_prep_fused / k_qsa_attn_*):
@@ -2407,6 +2928,7 @@ __global__ void k_kv_pager_probe_pf_tok(KvPagerDev M, int pos, const int* __rest
 __global__ void k_kv_pager_wait_install(KvPagerDev M, int8_t* __restrict__ k8_layer,
                                         int8_t* __restrict__ v8_layer, int* __restrict__ errflag,
                                         int sl) {
+    GX_KACQ();
     if (!M.ring) return;
     const int nmiss = M.last_miss_cnt[sl];
     const int ndirty = M.last_evict_cnt[sl];
@@ -2443,6 +2965,7 @@ __global__ void k_kv_pager_wait_install(KvPagerDev M, int8_t* __restrict__ k8_la
         sh_ok = ok;
     }
     __syncthreads();
+    d_sys_acq_fence();
 
     int32_t* pslot = M.page_slot + (size_t)sl * M.max_pages;
     int32_t* owner = M.slot_owner + (size_t)sl * M.vram_pages;
@@ -2464,12 +2987,13 @@ __global__ void k_kv_pager_wait_install(KvPagerDev M, int8_t* __restrict__ k8_la
             M.last_miss_cnt[sl] = 0;
             M.last_evict_cnt[sl] = 0;
             M.last_cur_slot[sl] = -1;
+            M.ring->pending_cur_cnt = 0u;
         }
         return;
     }
     __threadfence_system();
 
-    // Commit persisted marks, release evicted victim slots, and bind pending cur_pg slot.
+    // Commit persisted marks, release evicted victim slots, and bind pending cur_pg slot(s).
     if (tid == 0) {
         for (int e = 0; e < ndirty; ++e) {
             const uint32_t pg = M.ring->evict_page_ids[e];
@@ -2482,7 +3006,24 @@ __global__ void k_kv_pager_wait_install(KvPagerDev M, int8_t* __restrict__ k8_la
         }
         const int32_t cur_slot = M.last_cur_slot[sl];
         const int32_t cur_pg = M.last_cur_pg[sl];
-        if (cur_slot >= 0 && cur_slot < M.vram_pages && cur_pg >= 0 && cur_pg < M.max_pages) {
+        if (cur_slot == -2) {
+            const uint32_t pcnt = M.ring->pending_cur_cnt;
+            const uint32_t lim = (pcnt <= (uint32_t)gxt3_v03::kP1MaxPendingCur)
+                                     ? pcnt
+                                     : (uint32_t)gxt3_v03::kP1MaxPendingCur;
+            const uint32_t cur_st = M.step_ctr[sl];
+            for (uint32_t i = 0u; i < lim; ++i) {
+                const int32_t cpg = M.ring->pending_cur_pgs[i];
+                const int32_t csl = M.ring->pending_cur_slots[i];
+                if (csl >= 0 && csl < M.vram_pages && cpg >= 0 && cpg < M.max_pages) {
+                    pslot[cpg] = csl;
+                    owner[csl] = cpg;
+                    pers[cpg] = 0;
+                    stamp[csl] = cur_st;
+                }
+            }
+            M.ring->pending_cur_cnt = 0u;
+        } else if (cur_slot >= 0 && cur_slot < M.vram_pages && cur_pg >= 0 && cur_pg < M.max_pages) {
             pslot[cur_pg] = cur_slot;
             owner[cur_slot] = cur_pg;
             pers[cur_pg] = 0;
@@ -2494,6 +3035,7 @@ __global__ void k_kv_pager_wait_install(KvPagerDev M, int8_t* __restrict__ k8_la
 
     // Install fetched cold pages into Tier-1 VRAM via 256-thread 128-bit uint4 vectorized copies.
     const uint32_t hu4 = M.half_page_bytes >> 4;
+    const uint32_t active_u4 = 2u * hu4;
     for (int k = 0; k < nmiss; ++k) {
         const uint32_t pg = M.ring->miss_page_ids[k];
         const uint32_t slot = M.ring->target_slots[k];
@@ -2504,9 +3046,9 @@ __global__ void k_kv_pager_wait_install(KvPagerDev M, int8_t* __restrict__ k8_la
                                 : (const uint4*)M.ring->stage_kv[k];
         uint4* dstk = (uint4*)(k8_layer + (size_t)slot * (size_t)M.half_page_bytes);
         uint4* dstv = (uint4*)(v8_layer + (size_t)slot * (size_t)M.half_page_bytes);
-        for (uint32_t u = (uint32_t)tid; u < hu4; u += 256u) {
-            dstk[u] = src4[u];
-            dstv[u] = src4[hu4 + u];
+        for (uint32_t u = (uint32_t)tid; u < active_u4; u += 256u) {
+            if (u < hu4) dstk[u] = src4[u];
+            else dstv[u - hu4] = src4[u];
         }
         if (tid == 0) {
             pslot[pg] = (int32_t)slot;
@@ -2538,6 +3080,7 @@ __global__ void k_kv_pager_prefill_prep(KvPagerDev M, int pg0, int pg1,
     __shared__ uint8_t sh_ev_drop[kMaxTokPages];
     __shared__ int32_t sh_new_pg[kMaxTokPages];
     const int tid = (int)threadIdx.x;
+    GX_KACQ();
 
     int32_t* pslot = M.page_slot + (size_t)sl * M.max_pages;
     int32_t* owner = M.slot_owner + (size_t)sl * M.vram_pages;
@@ -2746,6 +3289,7 @@ __global__ void k_kv_pager_prefill_prep(KvPagerDev M, int pg0, int pg1,
 // Rewind helper: unmaps dead VRAM slots whose owning logical page >= pg_dead so a branch rewind
 // immediately reclaims those slots cleanly without touching live prefix pages < pg_dead.
 __global__ void k_kv_pager_rewind_unmap(KvPagerDev M, int pg_dead) {
+    GX_KACQ();
     const int sl = (int)blockIdx.x;
     if (sl < 0 || sl >= kQsaLayers || !M.page_slot || !M.slot_owner) return;
     int32_t* pslot = M.page_slot + (size_t)sl * M.max_pages;
@@ -2767,6 +3311,7 @@ __global__ void k_kv_pager_rewind_unmap(KvPagerDev M, int pg_dead) {
 // and victim_cur[sl] synchronized across all kQsaLayers in a single ~1 us launch so any subsequent
 // unspilled -> spilled transition mid-generation sees a 100% consistent Tier-1 page table.
 __global__ void k_kv_pager_bind_identity(KvPagerDev M, const int* __restrict__ pos_ptr, int T) {
+    GX_KACQ();
     const int sl = (int)threadIdx.x;
     if (!M.ring || sl >= kQsaLayers || !pos_ptr || T <= 0) return;
     int32_t* pslot = M.page_slot + (size_t)sl * M.max_pages;
@@ -2803,13 +3348,16 @@ __global__ void k_kv_pager_pf_batch_plan(KvPagerDev M, int pos0, int rem, int ma
                                          const int* __restrict__ isel,
                                          const int* __restrict__ insel, int kIdxW,
                                          int* __restrict__ errflag, int sl,
-                                         int* __restrict__ out_nb) {
+                                         int* __restrict__ out_nb,
+                                         int dc_box_on = 0) {
+    GX_KACQ();
     if (!M.ring || rem <= 0 || max_batch <= 0) {
         if (threadIdx.x == 0) {
             if (M.last_miss_cnt) M.last_miss_cnt[sl] = 0;
             if (M.last_evict_cnt) M.last_evict_cnt[sl] = 0;
             if (out_nb) {
-                *out_nb = 0;
+                d_sys_rel_fence();
+                __hip_atomic_store(out_nb, 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 d_sys_rel_fence();
             }
         }
@@ -2858,7 +3406,8 @@ __global__ void k_kv_pager_pf_batch_plan(KvPagerDev M, int pos0, int rem, int ma
     __syncthreads();
     if (!sh_ok) {
         if (tid == 0 && out_nb) {
-            *out_nb = -1;
+            d_sys_rel_fence();
+            __hip_atomic_store(out_nb, -1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             d_sys_rel_fence();
         }
         return;
@@ -2877,7 +3426,8 @@ __global__ void k_kv_pager_pf_batch_plan(KvPagerDev M, int pos0, int rem, int ma
         }
         const int nsel = (insel != nullptr) ? insel[t] : -1;
         const int sparse = (isel != nullptr && nsel > 0) ? 1 : 0;
-        if (!sparse && ((pos0 + t) >> 3) >= M.vram_pages) {
+        const bool dc_box_supplying = (dc_box_on != 0 && isel != nullptr && insel != nullptr);
+        if (!sparse && ((pos0 + t) >> 3) >= M.vram_pages && !dc_box_supplying) {
             if (tid == 0) {
                 if (errflag) *errflag = 1;
                 sh_ok = 0;
@@ -2931,7 +3481,8 @@ __global__ void k_kv_pager_pf_batch_plan(KvPagerDev M, int pos0, int rem, int ma
         if (tid == 0) {
             if (errflag) *errflag = 1;
             if (out_nb) {
-                *out_nb = -1;
+                d_sys_rel_fence();
+                __hip_atomic_store(out_nb, -1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 d_sys_rel_fence();
             }
         }
@@ -2942,7 +3493,8 @@ __global__ void k_kv_pager_pf_batch_plan(KvPagerDev M, int pos0, int rem, int ma
         (sh_nmiss <= (uint32_t)kMaxMissPages) ? sh_nmiss : (uint32_t)kMaxMissPages;
     if (nmiss == 0u) {
         if (tid == 0 && out_nb) {
-            *out_nb = t;
+            d_sys_rel_fence();
+            __hip_atomic_store(out_nb, t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             d_sys_rel_fence();
         }
         return;
@@ -3045,7 +3597,8 @@ __global__ void k_kv_pager_pf_batch_plan(KvPagerDev M, int pos0, int rem, int ma
         if (tid == 0) {
             if (errflag) *errflag = 1;
             if (out_nb) {
-                *out_nb = -1;
+                d_sys_rel_fence();
+                __hip_atomic_store(out_nb, -1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 d_sys_rel_fence();
             }
         }
@@ -3115,8 +3668,11 @@ __global__ void k_kv_pager_pf_batch_plan(KvPagerDev M, int pos0, int rem, int ma
         M.ring->req_layer = (uint32_t)sl;
         M.ring->req_count = nmiss;
         M.ring->evict_count = ndirty;
-        if (out_nb) *out_nb = t;
         d_sys_rel_fence();
+        if (out_nb) {
+            __hip_atomic_store(out_nb, t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            d_sys_rel_fence();
+        }
     }
 }
 
@@ -3265,3 +3821,6 @@ __global__ void k_kv_pager_pf_install_vram(KvPagerDev M, int8_t* __restrict__ k8
 }
 
 }  // namespace gxt3
+
+#define GXT3_PAGER_DEV_DEFINED 1
+#include "serve/kv_tier3_v03_batch.hpp"

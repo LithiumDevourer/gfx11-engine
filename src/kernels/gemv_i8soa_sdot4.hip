@@ -142,6 +142,7 @@ __device__ __forceinline__ void ibq_make_block(const float* __restrict__ x,
 
 // x[K] -> ceil(K/32) Q8_1 blocks (global memory).
 __global__ void k_quant_q8_1(const float* __restrict__ x, BlockQ8_1* __restrict__ o, int nb) {
+    GX_KACQ();
     const int b = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (b >= nb) return;
     ibq_make(x + 32 * b, o + b);

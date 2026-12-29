@@ -267,15 +267,16 @@ struct CoalescedRun {
 // run <= `max_run_bytes` (default 512 KiB matching Crucial T710 max_sectors_kb). When
 // `persisted_layer_mask` is non-null (length `persisted_len`), only gap pages with mask[p] != 0
 // are bridged (preventing ext4 sparse-hole reads under strict HipFile P2P). 100% lossless.
-static inline std::vector<CoalescedRun> coalesce_page_runs(
+static inline void coalesce_page_runs_into(
     std::vector<SparsePageReq>& sorted_reqs,
+    std::vector<CoalescedRun>& runs,
     size_t page_bytes,
     uint32_t max_gap_pages = 1u,
     size_t max_run_bytes = 512u * 1024u,
     const uint8_t* persisted_layer_mask = nullptr,
     size_t persisted_len = 0u) {
-    std::vector<CoalescedRun> runs;
-    if (sorted_reqs.empty() || page_bytes == 0u) return runs;
+    runs.clear();
+    if (sorted_reqs.empty() || page_bytes == 0u) return;
 
     std::sort(sorted_reqs.begin(), sorted_reqs.end(), [](const SparsePageReq& a, const SparsePageReq& b) {
         if (a.page_id != b.page_id) return a.page_id < b.page_id;
@@ -325,7 +326,114 @@ static inline std::vector<CoalescedRun> coalesce_page_runs(
         runs.push_back(run);
         i = j;
     }
+}
+
+static inline std::vector<CoalescedRun> coalesce_page_runs(
+    std::vector<SparsePageReq>& sorted_reqs,
+    size_t page_bytes,
+    uint32_t max_gap_pages = 1u,
+    size_t max_run_bytes = 512u * 1024u,
+    const uint8_t* persisted_layer_mask = nullptr,
+    size_t persisted_len = 0u) {
+    std::vector<CoalescedRun> runs;
+    coalesce_page_runs_into(sorted_reqs, runs, page_bytes, max_gap_pages, max_run_bytes,
+                            persisted_layer_mask, persisted_len);
     return runs;
+}
+
+// ============================================================================================
+// v0.3.0 NV-W1 ([N3] SSD-LLaMA + [N6] DualPath): Ascending LBA Sort & <= 2 MiB Run Merging
+// ============================================================================================
+static constexpr uint64_t kT4MaxMergeBytes = 2ULL << 20;  // 2 MiB max contiguous expert DMA merge
+
+struct T4DmaItem {
+    uint32_t orig_k        = 0u;  // Index into T4Ring::slot[orig_k] (preserved across LBA sort)
+    int32_t  nvme_slot     = -1;
+    uint64_t file_off      = 0u;  // 4 KiB-aligned offset in .gxnvme store
+    uint32_t aligned_bytes = 0u;  // 4 KiB-aligned byte span of this expert
+    uint64_t vram_off      = 0u;  // Target byte offset in MTYPE_UC VRAM buffer
+};
+
+struct T4LbaPlanStats {
+    uint32_t n_runs          = 0u;
+    uint32_t n_merged        = 0u;  // Number of expert-to-expert merges performed
+    uint64_t total_bytes     = 0u;
+};
+
+// Zero-heap LBA-sorted DMA planner for Tier-4 experts:
+//   1. Sorts `items[0..n_items-1]` ascending by `(file_off, orig_k)`.
+//   2. If `pack_vram_contiguous` is true, assigns tightly packed 4 KiB-aligned `vram_off` starting
+//      at 0 in sorted order (so disk-adjacent experts are also VRAM-adjacent). Otherwise uses each
+//      item's pre-bound `vram_off` (e.g. NV-W2 retained cache / ephemeral scratch slots).
+//   3. Writes `out_slot_vram_offs[item.orig_k] = item.vram_off` (when `out_slot_vram_offs != nullptr`
+//      and `item.orig_k < slot_vram_cap`) so `T4Ring::slot[orig_k]` mapping is strictly preserved.
+//   4. Merges consecutive items into a single contiguous `CoalescedRun` iff disk offsets are
+//      contiguous (`file_off == run_foff + run_bytes`), VRAM offsets are contiguous
+//      (`vram_off == run_voff + run_bytes`), and `run_bytes + aligned_bytes <= max_merge_bytes`.
+static inline T4LbaPlanStats plan_t4_lba_runs(
+    T4DmaItem* items, uint32_t n_items,
+    bool pack_vram_contiguous, uint64_t max_merge_bytes,
+    CoalescedRun* out_runs, int64_t* out_dev_offs, uint32_t max_runs,
+    uint64_t* out_slot_vram_offs = nullptr, uint32_t slot_vram_cap = 0u) noexcept {
+    T4LbaPlanStats st{};
+    if (!items || n_items == 0u || !out_runs || !out_dev_offs || max_runs == 0u) return st;
+
+    std::sort(items, items + n_items, [](const T4DmaItem& a, const T4DmaItem& b) {
+        if (a.file_off != b.file_off) return a.file_off < b.file_off;
+        return a.orig_k < b.orig_k;
+    });
+
+    if (pack_vram_contiguous) {
+        uint64_t cur_voff = 0u;
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            items[i].vram_off = cur_voff;
+            cur_voff += static_cast<uint64_t>(items[i].aligned_bytes);
+        }
+    }
+
+    if (out_slot_vram_offs) {
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            if (items[i].orig_k < slot_vram_cap) {
+                out_slot_vram_offs[items[i].orig_k] = items[i].vram_off;
+            }
+        }
+    }
+
+    uint32_t i = 0u;
+    while (i < n_items && st.n_runs < max_runs) {
+        const uint64_t run_foff = items[i].file_off;
+        const uint64_t run_voff = items[i].vram_off;
+        uint64_t run_bytes = static_cast<uint64_t>(items[i].aligned_bytes);
+        const uint32_t req_begin = i;
+        uint32_t req_count = 1u;
+        while (i + 1u < n_items) {
+            const T4DmaItem& nxt = items[i + 1u];
+            const uint64_t nxt_bytes = static_cast<uint64_t>(nxt.aligned_bytes);
+            if (nxt.file_off == run_foff + run_bytes &&
+                nxt.vram_off == run_voff + run_bytes &&
+                run_bytes + nxt_bytes <= max_merge_bytes) {
+                run_bytes += nxt_bytes;
+                ++req_count;
+                ++st.n_merged;
+                ++i;
+            } else {
+                break;
+            }
+        }
+        CoalescedRun r{};
+        r.start_page  = static_cast<uint32_t>(run_foff / kAlignBytes);
+        r.num_pages   = static_cast<uint32_t>(run_bytes / kAlignBytes);
+        r.valid_pages = r.num_pages;
+        r.gap_pages   = 0u;
+        r.req_begin   = req_begin;
+        r.req_count   = req_count;
+        out_runs[st.n_runs]     = r;
+        out_dev_offs[st.n_runs] = static_cast<int64_t>(run_voff);
+        st.total_bytes += run_bytes;
+        ++st.n_runs;
+        ++i;
+    }
+    return st;
 }
 
 // Thread-safe shared Crucial T710 queue-credit arbiter coordinating Tier-3 NVMe KV & Tier-4 MoE.
@@ -1724,6 +1832,106 @@ public:
         return xfer_all(fd, const_cast<void*>(buf), bytes, file_off, /*is_write=*/true, is_direct);
     }
 
+    // Pillar 1: Checked multi-run parallel O_DIRECT io_uring write batch (NV-8 full-byte verified).
+    // Marks `run_ok[i] = 1` ONLY for runs whose full byte count completed with zero error.
+    bool write_runs(int fd, const uint64_t* offsets, const void* const* srcs, const uint32_t* lens,
+                    int count, uint8_t* run_ok, int& err_out, bool is_direct = true) {
+        err_out = 0;
+        if (count <= 0) return true;
+        if (run_ok) std::memset(run_ok, 0, (size_t)count);
+        if (!initialized_) (void)init();
+        bool can_uring = uring_ok_ && is_direct && count >= 2;
+        if (can_uring) {
+            for (int i = 0; i < count; ++i) {
+                if (lens[i] == 0u || (reinterpret_cast<uintptr_t>(srcs[i]) % kAlignBytes) != 0u ||
+                    (offsets[i] % kAlignBytes) != 0u || (lens[i] % kAlignBytes) != 0u) {
+                    can_uring = false;
+                    break;
+                }
+            }
+        }
+        if (!can_uring) {
+            for (int i = 0; i < count; ++i) {
+                if (!pwrite_all(fd, srcs[i], (size_t)lens[i], offsets[i], err_out)) return false;
+                if (run_ok) run_ok[i] = 1;
+            }
+            return true;
+        }
+        int next_idx = 0;
+        uint32_t inflight = 0u;
+        bool had_err = false;
+        const uint32_t smask = *sq_mask_;
+        const uint32_t cmask = *cq_mask_;
+        while ((!had_err && next_idx < count) || inflight > 0u) {
+            uint32_t queued = 0u;
+            uint32_t tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
+            while (!had_err && next_idx < count && inflight < max_qd_) {
+                const uint32_t sq_idx = tail & smask;
+                struct io_uring_sqe& sqe = sqes_[sq_idx];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode    = IORING_OP_WRITE;
+                sqe.fd        = fd;
+                sqe.off       = offsets[next_idx];
+                sqe.addr      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srcs[next_idx]));
+                sqe.len       = lens[next_idx];
+                sqe.user_data = static_cast<uint64_t>(static_cast<uint32_t>(next_idx));
+                sq_array_[sq_idx] = sq_idx;
+                ++tail;
+                ++queued;
+                ++inflight;
+                ++next_idx;
+            }
+            if (queued > 0u) {
+                __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
+                if (sqpoll_) std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+
+            uint32_t chead = __atomic_load_n(cq_head_, __ATOMIC_RELAXED);
+            const uint32_t ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+            uint32_t reaped = 0u;
+            while (chead != ctail) {
+                const struct io_uring_cqe& cqe = cqes_[chead & cmask];
+                const int ridx = static_cast<int>(cqe.user_data);
+                if (ridx >= 0 && ridx < count && cqe.res == static_cast<int32_t>(lens[ridx])) {
+                    if (run_ok) run_ok[ridx] = 1;
+                } else {
+                    had_err = true;
+                    if (err_out == 0) err_out = (cqe.res < 0) ? -cqe.res : EIO;
+                }
+                ++chead;
+                ++reaped;
+                if (inflight > 0u) --inflight;
+            }
+            if (reaped > 0u) __atomic_store_n(cq_head_, chead, __ATOMIC_RELEASE);
+
+            const bool need_wait = (inflight >= max_qd_) ||
+                                   ((had_err || next_idx >= count) && inflight > 0u);
+            if (queued > 0u || need_wait) {
+                unsigned flags = need_wait ? IORING_ENTER_GETEVENTS : 0u;
+                unsigned to_submit = sqpoll_ ? 0u : queued;
+                if (sqpoll_ &&
+                    (__atomic_load_n(sq_flags_, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP)) {
+                    flags |= IORING_ENTER_SQ_WAKEUP;
+                }
+                if (to_submit > 0u || flags != 0u) {
+                    long rc = 0;
+                    do {
+                        rc = ::syscall(__NR_io_uring_enter, ring_fd_, to_submit,
+                                       need_wait ? 1u : 0u, flags, nullptr, 0);
+                    } while (rc < 0 && errno == EINTR);
+                    if (rc < 0) {
+                        had_err = true;
+                        if (err_out == 0) err_out = errno ? errno : EIO;
+                        // Avoid leaking unreaped CQEs into subsequent calls on broken ring.
+                        shutdown();
+                        break;
+                    }
+                }
+            }
+        }
+        return !had_err;
+    }
+
     void shutdown() {
         if (sqes_) { ::munmap(sqes_, sqes_sz_); sqes_ = nullptr; }
         if (cq_ring_ptr_ && cq_ring_ptr_ != sq_ring_ptr_) {
@@ -1772,7 +1980,7 @@ private:
         const uint32_t smask = *sq_mask_;
         const uint32_t cmask = *cq_mask_;
 
-        while (next_off < bytes || inflight > 0u) {
+        while ((!had_err && next_off < bytes) || inflight > 0u) {
             uint32_t queued = 0u;
             uint32_t tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
             while (!had_err && next_off < bytes && inflight < max_qd_) {
@@ -1795,6 +2003,7 @@ private:
             }
             if (queued > 0u) {
                 __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
+                if (sqpoll_) std::atomic_thread_fence(std::memory_order_seq_cst);
             }
 
             // Reap any already-completed CQEs before entering kernel.
@@ -1810,11 +2019,11 @@ private:
             }
             if (reaped > 0u) __atomic_store_n(cq_head_, chead, __ATOMIC_RELEASE);
 
-            const bool need_wait = (inflight >= max_qd_) || (next_off >= bytes && inflight > 0u) || (had_err && inflight > 0u);
+            const bool need_wait = (inflight >= max_qd_) || ((had_err || next_off >= bytes) && inflight > 0u);
             if (queued > 0u || need_wait) {
                 unsigned flags = need_wait ? IORING_ENTER_GETEVENTS : 0u;
                 unsigned to_submit = sqpoll_ ? 0u : queued;
-                if (sqpoll_ && queued > 0u &&
+                if (sqpoll_ &&
                     (__atomic_load_n(sq_flags_, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP)) {
                     flags |= IORING_ENTER_SQ_WAKEUP;
                 }
@@ -2591,13 +2800,13 @@ private:
 // ============================================================================================
 // Backend C Stub: SpdkRebarTransportStub (Dedicated Raw NVMe VFIO -> ReBAR BAR0 Only)
 // ============================================================================================
-// Not viable on a shared mounted NVMe drive (requires unbinding a dedicated NVMe function to vfio-pci).
-// nvme0n1p1 NTFS; binding 04:00.0 to vfio-pci unmounts the whole controller). Provided as a clean
-// drop-in placeholder if a dedicated secondary raw Gen5 NVMe drive is added later.
+// Not viable on a shared OS/data NVMe controller (binding the controller to vfio-pci unmounts all
+// partitions on that device). Provided as a clean drop-in placeholder if a dedicated raw NVMe
+// drive is bound to vfio-pci.
 class SpdkRebarTransportStub final : public INvmeExpertTransport {
 public:
     bool open_store(int, size_t, std::string& err_out) override {
-        err_out = "SpdkRebarTransportStub: unimplemented; requires dedicated raw NVMe PCIe function bound to vfio-pci";
+        err_out = "SpdkRebarTransportStub: unimplemented; requires a dedicated raw NVMe PCIe function bound to vfio-pci";
         return false;
     }
     int  submit_batch(const NvmeReadReq*, int, int& err_out) override { err_out = ENOTSUP; return -1; }
@@ -2816,6 +3025,102 @@ public:
             }
         }
         return true;
+    }
+
+    // NV-W1 ([N6] DualPath): Non-blocking async HipFile batch submit + wait split so CPU worker
+    // threads reclaim AVX-512 compute cores during NVMe P2P DMA and strictly complete DMA before
+    // TP=2 peer BAR all-reduce windows.
+    struct AsyncBatchState {
+        hipfile_abi::BatchHandle bh        = nullptr;
+        unsigned                 submitted = 0u;
+        bool                     active    = false;
+        bool                     sync_done = false;
+        int                      sync_err  = 0;
+    };
+
+    bool batch_submit_runs_async(hipfile_abi::BatchHandle bh, unsigned batch_cap,
+                                 hipfile_abi::Handle fh, uint64_t layer_file_base,
+                                 const CoalescedRun* runs, size_t n_runs,
+                                 size_t page_bytes, void* dev_base,
+                                 const int64_t* dev_offs, AsyncBatchState& state_out,
+                                 int& err_out) {
+        err_out = 0;
+        state_out = AsyncBatchState{};
+        if (!fh || !dev_base || !runs || !dev_offs || n_runs == 0u) return true;
+        const size_t max_sub = std::min<size_t>(static_cast<size_t>(batch_cap),
+                                                static_cast<size_t>(hipfile_abi::kMaxBatchNr));
+        if (bh && fn_bsubmit_ && fn_bstatus_ && max_sub > 0u && n_runs <= max_sub) {
+            hipfile_abi::IOParams params[hipfile_abi::kMaxBatchNr];
+            for (size_t k = 0u; k < n_runs; ++k) {
+                const CoalescedRun& r = runs[k];
+                const size_t sz = static_cast<size_t>(r.num_pages) * page_bytes;
+                hipfile_abi::IOParams& p = params[k];
+                p = hipfile_abi::IOParams{};
+                p.mode                  = hipfile_abi::kBatch;
+                p.u.batch.devPtr_base   = dev_base;
+                p.u.batch.file_offset   = static_cast<int64_t>(
+                    layer_file_base + static_cast<uint64_t>(r.start_page) * page_bytes);
+                p.u.batch.devPtr_offset = dev_offs[k];
+                p.u.batch.size          = sz;
+                p.fh                    = fh;
+                p.opcode                = hipfile_abi::kBatchRead;
+                p.cookie                = reinterpret_cast<void*>(static_cast<uintptr_t>(sz));
+            }
+            const unsigned nsub = static_cast<unsigned>(n_runs);
+            auto se = fn_bsubmit_(bh, nsub, params, 0u);
+            if (se.err != hipfile_abi::kSuccess) {
+                err_out = se.err;
+                return false;
+            }
+            state_out.bh        = bh;
+            state_out.submitted = nsub;
+            state_out.active    = true;
+            state_out.sync_done = false;
+            state_out.sync_err  = 0;
+            return true;
+        }
+        // Fallback when n_runs > batch_cap or batch API unavailable: execute synchronously now.
+        const bool ok = batch_read_runs(bh, batch_cap, fh, layer_file_base, runs, n_runs,
+                                        page_bytes, dev_base, dev_offs, err_out);
+        state_out.active    = true;
+        state_out.sync_done = true;
+        state_out.sync_err  = ok ? 0 : (err_out ? err_out : EIO);
+        return ok;
+    }
+
+    bool batch_wait_async(AsyncBatchState& st, int& err_out) {
+        err_out = 0;
+        if (!st.active) return true;
+        if (st.sync_done) {
+            err_out = st.sync_err;
+            st = AsyncBatchState{};
+            return (err_out == 0);
+        }
+        if (!st.bh || !fn_bstatus_ || st.submitted == 0u) {
+            st = AsyncBatchState{};
+            return true;
+        }
+        hipfile_abi::IOEvents evs[hipfile_abi::kMaxBatchNr];
+        unsigned done = 0u;
+        int first_err = 0;
+        while (done < st.submitted) {
+            unsigned nr = st.submitted - done;
+            auto ge = fn_bstatus_(st.bh, 1u, &nr, evs, nullptr);
+            if (ge.err != hipfile_abi::kSuccess) {
+                first_err = ge.err;
+                break;
+            }
+            for (unsigned i = 0u; i < nr; ++i) {
+                const size_t expect = static_cast<size_t>(reinterpret_cast<uintptr_t>(evs[i].cookie));
+                if (evs[i].status != hipfile_abi::kComplete || evs[i].ret != expect) {
+                    if (first_err == 0) first_err = EIO;
+                }
+            }
+            done += nr;
+        }
+        st = AsyncBatchState{};
+        err_out = first_err;
+        return (first_err == 0);
     }
 
     bool get_l3_read_stats(uint64_t& out_nvfs_rd, uint64_t& out_posix_rd) {

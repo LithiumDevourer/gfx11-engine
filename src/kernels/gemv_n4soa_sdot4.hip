@@ -13,6 +13,8 @@
 // contiguous int8 lanes that feed one sdot4 each against the matching Q8_1 activation dword.
 #pragma once
 
+#include "kernels/kacq_s50.cuh"
+
 namespace gxi {
 
 // ---------------------------------------------------------------- geometry
@@ -33,6 +35,7 @@ template <int ROWS, int WPB>
 __global__ void k_gemv_n4soa_sdot4(const uint8_t* __restrict__ Wq, const float2* __restrict__ Wdm,
                                    const float* __restrict__ x, float* __restrict__ y, int64_t M,
                                    int64_t K, int accum, int coop = 1) {
+    GX_KACQ();
     extern __shared__ __align__(16) char bq_raw[];
     BlockQ8_1* bq = (BlockQ8_1*)bq_raw;
     const int64_t nb = K >> 5;
@@ -88,6 +91,7 @@ __global__ void k_gemv_n4soa_sdot4_qx(const uint8_t* __restrict__ Wq,
                                       const float2* __restrict__ Wdm,
                                       const BlockQ8_1* __restrict__ xq, float* __restrict__ y,
                                       int64_t M, int64_t K, int accum) {
+    GX_KACQ();
     extern __shared__ __align__(16) char bq_raw[];
     BlockQ8_1* bq = (BlockQ8_1*)bq_raw;
     const int64_t nb = K >> 5;

@@ -23,6 +23,7 @@
 #include "prefill/prefill_gdn_flashqla.hip"   // Wave 3B (s46.6): FlashQLA hybrid head-split GDN
 #include "prefill/prefill_s503_fast.hip"      // Stage 8 §50.3: 35B prefill overhaul (QFN untouched)
 #include "prefill/ple_iouring.hpp"
+#include "prefill/prefill_t4_stream_v03.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -2447,6 +2448,11 @@ static inline void pf_pack_mmap_slice(const Engine& E, int c, int L, void* dst, 
     const int max_c = gx::ActiveSpec::kLocExp - hs0;
     const int n = (count <= max_c) ? count : max_c;
     if (n <= 0) return;
+    if (gx::nvw4_pf::nvw4_gate_may_activate() &&
+        gx::nvw4_pf::try_pack_hybrid_slice(E, c, L, dst, hs0, n, g_pf_nhost_l, g_nlayers,
+                                           ML, sge, pf_mmap_pack_threads())) {
+        return;
+    }
     for (int i = 0; i < n; ++i) ord[i] = {sge[hs0 + i], (uint16_t)i};
     std::sort(ord, ord + n, [](const GeHs& a, const GeHs& b) { return a.ge < b.ge; });
     uint8_t* out = (uint8_t*)dst;
@@ -2965,6 +2971,7 @@ static Args pf_slice_args(const Args& P0, int L) {
         P.ssm_q8 = P0.ssm_q8 + (int64_t)L * (int64_t)gx::tp2::sq_gdn::SqLayout<gx::ActiveSpec>::kQ8LayerU32;
         P.ssm_sc = P0.ssm_sc + (int64_t)L * (int64_t)gx::tp2::sq_gdn::SqLayout<gx::ActiveSpec>::kScLayerU16;
     }
+    P.qsa_layer = (int)(L / gx::ActiveSpec::kQsaInterval);
     P.kc = P0.kc + (int64_t)(L >> 2) * kKvSlotElems;
     P.vc = P0.vc + (int64_t)(L >> 2) * kKvSlotElems;
     if (P0.kv_i8) {
@@ -4513,6 +4520,8 @@ static inline bool idx_sel_old() {
 
 static void idx_select_v2(PfQsa& Q, const float* score, int nbmax, int pos, int ns,
                           int* sel, int* nsel, hipStream_t s) {
+    if (gx::pf_idx::pf_idx_select_gvr_v03(score, nbmax, kIdxW, pos, ns, Q.sel2_ck, Q.sel2_cb, sel, nsel, s))
+        return;
     const int nsplits = gx::pf_idx::pf_idx_sel2_splits(ns, nbmax);
     // nsplits == 1: the hist kernel overwrites its bins, so the memset would be dead work.
     if (nsplits > 1)
@@ -4575,6 +4584,9 @@ static bool pfc_qsa_pre(PfRun& R, int r, const Args& A, int nt, int pos0, hipStr
                                                         A.errflag, A.qsa_layer, fetch_pg0);
     }
     k_pfc_kv_append32<<<dim3(nt, gx::tp2::kLocKvHeads), 256, 0, s>>>(A, C.kv32, C.vv32, pos0);
+    if (gx::tp2::dc_box::active_for_prefill(A, r)) {
+        gx::tp2::dc_box::launch_update_range<gx::ActiveSpec>(A, r, A.qsa_layer, pos0, nt, s);
+    }
     PFSTEP("qsa.kv");
     return true;
 }
@@ -4591,6 +4603,18 @@ static bool pfc_qsa_sub_idx(PfRun& R, int r, const Args& A, int nt, int sb, int 
     // (`if (!A.idx_on || !P.idx_pool) return;`), which leaves nsel == 0 and the dense path.
     const bool use_idx = A.idx_on != 0 && A.idx_pool != nullptr && A.idx_dead != nullptr &&
                          A.idx_tail != nullptr;
+    if (!use_idx && gx::tp2::dc_box::active_for_prefill(A, r)) {
+        if (ns <= 0) return true;
+        if (tok_off < 0 || tok_n < 0 || tok_off + tok_n > ns) return false;
+        if (tok_n > 0) {
+            gx::tp2::dc_box::launch_select_prefill<gx::ActiveSpec>(
+                A, r, A.qsa_layer, Q.qf + (int64_t)(sb + tok_off) * kQW,
+                pos + tok_off, tok_n,
+                C.isel + (int64_t)(sb + tok_off) * kIdxW,
+                C.insel + (sb + tok_off), kIdxW, s);
+        }
+        return true;
+    }
     if (!use_idx || ns <= 0) return true;
     // Bounds check BEFORE any launch (gcvm delta must stay 0): the owned token slice must sit
     // inside the sub-block and its score rows must fit the allocation.
@@ -4661,11 +4685,18 @@ static bool pfc_qsa_sub_idx(PfRun& R, int r, const Args& A, int nt, int sb, int 
     return true;
 }
 
-// §52.1: Coherent 2-slot pinned int buffer for GPU -> host adaptive spilled-prefill batch counts.
+// §52.1 + v0.3.0 P1: Coherent pinned int buffer (legacy 2-slot + lazy 32-slot ring for
+// zero-hipStreamSynchronize spilled-prefill early plan_nb handoff).
 struct PfPagerNbPin {
+    static constexpr int kRingSlots = 32;
     int* h = nullptr;
     int* d[2] = {nullptr, nullptr};
     int devs[2] = {-1, -1};
+    int* h_ring = nullptr;
+    int* d_ring[2] = {nullptr, nullptr};
+    int ring_devs[2] = {-1, -1};
+    uint32_t ring_seq = 0u;
+
     bool ensure(int r, int dev) {
         if (!h) {
             constexpr unsigned flg =
@@ -4681,6 +4712,35 @@ struct PfPagerNbPin {
             devs[r] = dev;
         }
         return true;
+    }
+
+    bool ensure_ring(int r, int dev) {
+        if (!h_ring) {
+            constexpr unsigned flg =
+                hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent;
+            constexpr size_t nints = (size_t)2u * (size_t)kRingSlots * 16u;
+            if (hipHostMalloc((void**)&h_ring, nints * sizeof(int), flg) != hipSuccess || !h_ring)
+                return false;
+            std::memset(h_ring, 0, nints * sizeof(int));
+        }
+        if (d_ring[r] == nullptr || ring_devs[r] != dev) {
+            GXH(hipSetDevice(dev));
+            void* dp = nullptr;
+            if (hipHostGetDevicePointer(&dp, h_ring + (size_t)r * (size_t)kRingSlots * 16u, 0) !=
+                    hipSuccess ||
+                !dp)
+                return false;
+            d_ring[r] = (int*)dp;
+            ring_devs[r] = dev;
+        }
+        return true;
+    }
+
+    inline int* slot_h(int r, uint32_t seq) const noexcept {
+        return h_ring + ((size_t)r * (size_t)kRingSlots + (size_t)(seq & (uint32_t)(kRingSlots - 1))) * 16u;
+    }
+    inline int* slot_d(int r, uint32_t seq) const noexcept {
+        return d_ring[r] + (size_t)(seq & (uint32_t)(kRingSlots - 1)) * 16u;
     }
 };
 static PfPagerNbPin& pf_pager_nb_pin() {
@@ -4703,8 +4763,9 @@ static bool pfc_qsa_sub_attn_exec(PfRun& R, int r, const Args& A_in, int sb, int
     PfQsa& Q = R.Q[r];
     if (used_nosplit) *used_nosplit = false;
     if (ns <= 0) return true;
-    const bool use_idx = A_in.idx_on != 0 && A_in.idx_pool != nullptr && A_in.idx_dead != nullptr &&
-                         A_in.idx_tail != nullptr;
+    const bool use_idx = (A_in.idx_on != 0 && A_in.idx_pool != nullptr && A_in.idx_dead != nullptr &&
+                          A_in.idx_tail != nullptr) ||
+                         gx::tp2::dc_box::active_for_prefill(A_in, r);
     // §52.1 Fix 1: while unspilled & 1:1 identity-mapped, drop kv_page_slot indirection in attention.
     Args A = A_in;
     if (A.kv_page_slot != nullptr && pf_kv_pager_unspilled(A_in, r, pos + ns)) {
@@ -4871,6 +4932,137 @@ static bool pfc_qsa_sub_attn_paged_ranks(PfRun& R, int r0, int nr, const Args A[
     const int max_b_cap = tok1_mode ? 1 : 256;
     PfPagerNbPin& nbp = pf_pager_nb_pin();
 
+    int min_vp = A[r0].kv_pager.vram_pages;
+    for (int i = 1; i < nr; ++i) {
+        const int vp = A[r0 + i].kv_pager.vram_pages;
+        if (vp < min_vp) min_vp = vp;
+    }
+    const int chunk_pgs = (cpg1 >= cpg0) ? (cpg1 - cpg0 + 1) : 0;
+    const int b_safe = gxt3_v03::compute_pf_b_safe(max_b_cap, min_vp, chunk_pgs, gxt3::kMaxMissPages);
+    const bool use_p1_nosync =
+        gxt3_v03::p1_prefill_nosync_enabled() && !tok1_mode && b_safe >= 2;
+
+    if (use_p1_nosync) {
+        for (int i = 0; i < nr; ++i) {
+            const int r = r0 + i;
+            if (!nbp.ensure_ring(r, R.dev[r])) return false;
+        }
+        const bool strict_bsafe = gxt3_v03::p1_pf_strict_bsafe_enabled();
+        const int64_t timeout_us =
+            std::max<int64_t>(10000000LL, (int64_t)A[r0].kv_pager.timeout_us);
+
+        int ti = 0;
+        while (ti < ns) {
+            const int rem = ns - ti;
+            if (rem <= b_safe || strict_bsafe) {
+                // Guaranteed-safe deterministic sub-batch: 0 hipStreamSynchronize, 0 host polls!
+                int nb = (rem < b_safe) ? rem : b_safe;
+                nb = gxt3_v03::align_even_interior_split(nb, ti, ns);
+                for (int i = 0; i < nr; ++i) {
+                    const int r = r0 + i;
+                    pf_dev_use(R, r);
+                    const bool use_dc = gx::tp2::dc_box::active_for_prefill(A[r], r);
+                    const bool use_idx = (A[r].idx_on != 0 && A[r].idx_pool != nullptr &&
+                                          A[r].idx_dead != nullptr && A[r].idx_tail != nullptr) ||
+                                         use_dc;
+                    gxt3::k_kv_pager_pf_batch_plan<<<1, 256, 0, st[r]>>>(
+                        A[r].kv_pager, pos + ti, nb, nb, cpg0, cpg1,
+                        use_idx ? (R.C[r].isel + (int64_t)(sb + ti) * kIdxW) : nullptr,
+                        use_idx ? (R.C[r].insel + (sb + ti)) : nullptr, kIdxW,
+                        A[r].errflag, A[r].qsa_layer, nullptr, use_dc ? 1 : 0);
+                    gxt3::k_kv_pager_pf_evict_copy<<<64, 256, 0, st[r]>>>(
+                        A[r].kv_pager, A[r].k8, A[r].v8, A[r].qsa_layer);
+                    gxt3::k_kv_pager_pf_ring_wait<<<1, 256, 0, st[r]>>>(
+                        A[r].kv_pager, A[r].errflag, A[r].qsa_layer, nullptr);
+                    gxt3::k_kv_pager_pf_install_vram<<<64, 256, 0, st[r]>>>(
+                        A[r].kv_pager, A[r].k8, A[r].v8, A[r].qsa_layer);
+                    bool b_ns = false;
+                    if (!pfc_qsa_sub_attn_exec(R, r, A[r], sb + ti, nb, pos + ti, st[r],
+                                               xh_out ? xh_out[i] : nullptr, &b_ns, true))
+                        return false;
+                    if (!b_ns) used_nosplit[i] = false;
+                }
+                if (kv_pager_has_io_error()) {
+                    for (int i = 0; i < nr; ++i) used_nosplit[i] = false;
+                    break;
+                }
+                ti += nb;
+            } else {
+                // Zero-hipStreamSynchronize early plan_nb handoff: queue pager stages asynchronously
+                // and read only `k_kv_pager_pf_batch_plan`'s coherent ring output (~20 us, BEFORE
+                // ring_wait HipFile P2P DMA completes) so pair-WMMA retains full 128..256 occupancy!
+                const int max_b = (rem < max_b_cap) ? rem : max_b_cap;
+                const uint32_t seq = nbp.ring_seq++;
+                for (int i = 0; i < nr; ++i) {
+                    const int r = r0 + i;
+                    pf_dev_use(R, r);
+                    __atomic_store_n(nbp.slot_h(r, seq), 0, __ATOMIC_RELEASE);
+                    const bool use_dc = gx::tp2::dc_box::active_for_prefill(A[r], r);
+                    const bool use_idx = (A[r].idx_on != 0 && A[r].idx_pool != nullptr &&
+                                          A[r].idx_dead != nullptr && A[r].idx_tail != nullptr) ||
+                                         use_dc;
+                    gxt3::k_kv_pager_pf_batch_plan<<<1, 256, 0, st[r]>>>(
+                        A[r].kv_pager, pos + ti, rem, max_b, cpg0, cpg1,
+                        use_idx ? (R.C[r].isel + (int64_t)(sb + ti) * kIdxW) : nullptr,
+                        use_idx ? (R.C[r].insel + (sb + ti)) : nullptr, kIdxW,
+                        A[r].errflag, A[r].qsa_layer, nbp.slot_d(r, seq), use_dc ? 1 : 0);
+                    gxt3::k_kv_pager_pf_evict_copy<<<64, 256, 0, st[r]>>>(
+                        A[r].kv_pager, A[r].k8, A[r].v8, A[r].qsa_layer);
+                    gxt3::k_kv_pager_pf_ring_wait<<<1, 256, 0, st[r]>>>(
+                        A[r].kv_pager, A[r].errflag, A[r].qsa_layer, nullptr);
+                    gxt3::k_kv_pager_pf_install_vram<<<64, 256, 0, st[r]>>>(
+                        A[r].kv_pager, A[r].k8, A[r].v8, A[r].qsa_layer);
+                    (void)hipStreamQuery(st[r]);
+                }
+                int nb = rem;
+                bool bad = false;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < nr; ++i) {
+                    const int r = r0 + i;
+                    const int* sh = nbp.slot_h(r, seq);
+                    uint64_t spins = 0;
+                    int got = 0;
+                    while ((got = __atomic_load_n(sh, __ATOMIC_ACQUIRE)) == 0) {
+                        if ((++spins & 63u) == 0u) {
+                            if (kv_pager_has_io_error()) { bad = true; break; }
+                            const int64_t el_us =
+                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                            if (el_us > timeout_us) { bad = true; break; }
+                        }
+                        if (spins < 40000u) {
+#if defined(__x86_64__)
+                            __builtin_ia32_pause();
+#endif
+                        } else {
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        }
+                    }
+                    if (got <= 0) bad = true;
+                    else if (got < nb) nb = got;
+                }
+                if (bad || kv_pager_has_io_error()) {
+                    for (int i = 0; i < nr; ++i) used_nosplit[i] = false;
+                    break;
+                }
+                nb = gxt3_v03::align_even_interior_split(nb, ti, ns);
+                for (int i = 0; i < nr; ++i) {
+                    const int r = r0 + i;
+                    bool b_ns = false;
+                    if (!pfc_qsa_sub_attn_exec(R, r, A[r], sb + ti, nb, pos + ti, st[r],
+                                               xh_out ? xh_out[i] : nullptr, &b_ns, true))
+                        return false;
+                    if (!b_ns) used_nosplit[i] = false;
+                }
+                ti += nb;
+            }
+        }
+        pf_dev_use(R, r0);
+        hipStream_t s = st[r0];
+        PFSTEP("qsa.paged");
+        return true;
+    }
+
     int ti = 0;
     while (ti < ns) {
         const int rem = ns - ti;
@@ -4879,13 +5071,15 @@ static bool pfc_qsa_sub_attn_paged_ranks(PfRun& R, int r0, int nr, const Args A[
             const int r = r0 + i;
             pf_dev_use(R, r);
             nbp.h[r * 16] = 0;
-            const bool use_idx = A[r].idx_on != 0 && A[r].idx_pool != nullptr &&
-                                 A[r].idx_dead != nullptr && A[r].idx_tail != nullptr;
+            const bool use_dc = gx::tp2::dc_box::active_for_prefill(A[r], r);
+            const bool use_idx = (A[r].idx_on != 0 && A[r].idx_pool != nullptr &&
+                                  A[r].idx_dead != nullptr && A[r].idx_tail != nullptr) ||
+                                 use_dc;
             gxt3::k_kv_pager_pf_batch_plan<<<1, 256, 0, st[r]>>>(
                 A[r].kv_pager, pos + ti, rem, max_b, cpg0, cpg1,
                 use_idx ? (R.C[r].isel + (int64_t)(sb + ti) * kIdxW) : nullptr,
                 use_idx ? (R.C[r].insel + (sb + ti)) : nullptr, kIdxW,
-                A[r].errflag, A[r].qsa_layer, nbp.d[r]);
+                A[r].errflag, A[r].qsa_layer, nbp.d[r], use_dc ? 1 : 0);
             gxt3::k_kv_pager_pf_evict_copy<<<64, 256, 0, st[r]>>>(
                 A[r].kv_pager, A[r].k8, A[r].v8, A[r].qsa_layer);
             gxt3::k_kv_pager_pf_ring_wait<<<1, 256, 0, st[r]>>>(
@@ -5778,8 +5972,9 @@ static inline void pf_df2_tap_mixed_at_entry(const float* d_mixed0, int pos0, in
         d_mixed0, g_pf_df2_tap.dst, t_off, n_rows, out_row0, g_pf_df2_tap.n_taps, ti);
 }
 
-static bool pfc_moe_stage(PfRun& R, int r, const Args& A, int nt, hipStream_t s, bool use_dma = false,
-                          int L_idx = -1) {
+static bool pfc_moe_stage_pre(PfRun& R, int r, const Args& A, int nt, hipStream_t s,
+                              int L_idx = -1, int* ecnt_pin_out = nullptr,
+                              hipEvent_t ecnt_ev_out = nullptr) {
     PFDBG("  card %d moe\n", r);
     PfC& C = R.C[r];
     PfMoe& Mo = R.Mo[r];
@@ -5812,6 +6007,11 @@ static bool pfc_moe_stage(PfRun& R, int r, const Args& A, int nt, hipStream_t s,
     }
     GXH(hipMemsetAsync(Mo.ecnt, 0, (size_t)kLocE * 4, s));
     k_pfc_bucket_count<<<gx::tp2::grd(nt * kTK, 256), 256, 0, s>>>(Mo.ids, nt, A.rank, Mo.ecnt, L.ex_map);
+    if (ecnt_pin_out && ecnt_ev_out) {
+        GXH(hipMemcpyAsync(ecnt_pin_out, Mo.ecnt, (size_t)kLocE * sizeof(int),
+                           hipMemcpyDeviceToHost, s));
+        GXH(hipEventRecord(ecnt_ev_out, s));
+    }
     if (R.pf_ecnt_dev[r] && L_idx >= 0 && L_idx < gx::ActiveSpec::kLayers)
         k_pfc_ecnt_acc<<<1, 256, 0, s>>>(R.pf_ecnt_dev[r] + (size_t)L_idx * kLocE, Mo.ecnt, kLocE);
     k_pfc_bucket_prefix<<<1, 32, 0, s>>>(Mo.ecnt, Mo.eoff, Mo.efill, kLocE);
@@ -5828,6 +6028,15 @@ static bool pfc_moe_stage(PfRun& R, int r, const Args& A, int nt, hipStream_t s,
     if (!pfc_gemm32(R, r, L.shd8, C.shh, kE, kFF, nt, C.shd32, s)) return false;
     PFSTEP("moe.shd");
     GXH(hipMemsetAsync(C.routed, 0, (size_t)nt * kE * 4, s));
+    return true;
+}
+
+static bool pfc_moe_stage_post(PfRun& R, int r, const Args& A, int nt, hipStream_t s,
+                               bool use_dma = false, int L_idx = -1) {
+    (void)L_idx;
+    PfC& C = R.C[r];
+    PfMoe& Mo = R.Mo[r];
+    const LayerAddr& L = *g_pf_lay;
     // 44.48: wait for this layer's expert staging copy, then point the MoE kernels at it.
     if (use_dma && R.dma_buf[r] && g_pf_nhost[r] > 0) {
         GXH(hipStreamWaitEvent(s, R.dma_ready[r], 0));
@@ -5899,6 +6108,12 @@ static bool pfc_moe_stage(PfRun& R, int r, const Args& A, int nt, hipStream_t s,
     }
     PFDONE("moe");
     return true;
+}
+
+static bool pfc_moe_stage(PfRun& R, int r, const Args& A, int nt, hipStream_t s, bool use_dma = false,
+                          int L_idx = -1) {
+    if (!pfc_moe_stage_pre(R, r, A, nt, s, L_idx)) return false;
+    return pfc_moe_stage_post(R, r, A, nt, s, use_dma, L_idx);
 }
 
 // ---------------------------------------------------------------- PLE (layer 1 only, f32)
@@ -6732,6 +6947,7 @@ struct PfPinDmaPipe {
     Engine& E;
     PfRun& R;
     int NL = 0;
+    gx::nvw4_pf::PfT4StreamSession* t4_sess = nullptr;
     bool active[2] = {false, false};
     bool pin_busy[2][2] = {{false, false}, {false, false}};
     uint32_t next_sl[2] = {0u, 0u};
@@ -6742,7 +6958,9 @@ struct PfPinDmaPipe {
     int pend_sl[2] = {0, 0};
     CardWorker w[2];
 
-    PfPinDmaPipe(Engine& e, PfRun& r, int nl) : E(e), R(r), NL(nl) {
+    PfPinDmaPipe(Engine& e, PfRun& r, int nl,
+                 gx::nvw4_pf::PfT4StreamSession* t4s = nullptr)
+        : E(e), R(r), NL(nl), t4_sess(t4s) {
         for (int c = 0; c < gx::ActiveSpec::kTP; ++c) {
             active[c] = (R.dma_buf[c] != nullptr && R.dma_pin[c][0] != nullptr &&
                          R.dma_pin[c][1] != nullptr && R.dma_pin_bytes[c] > 0u &&
@@ -6768,7 +6986,18 @@ struct PfPinDmaPipe {
                         hs0_j = cw.hs0;
                         cnt_j = cw.cnt;
                     }
-                    if (g_pf_mmap_on[c]) {
+                    if (t4_sess && t4_sess->layer_defers_t4(c, lay_j)) {
+                        if (d && lay_j >= 0 && cnt_j > 0) {
+                            const uint16_t* sge = g_pf_mmap_slot_ge[c]
+                                                      ? (g_pf_mmap_slot_ge[c] +
+                                                         (size_t)lay_j * gx::ActiveSpec::kLocExp)
+                                                      : nullptr;
+                            t4_sess->pack_t3_compact_slice(E, c, lay_j, d, hs0_j, cnt_j,
+                                                           g_pf_mmap_on[c], g_pf_mmap_lay[lay_j],
+                                                           sge, g_pf_cpu_host[c], g_pf_host_off[c],
+                                                           pf_mmap_pack_threads());
+                        }
+                    } else if (g_pf_mmap_on[c]) {
                         if (d && lay_j >= 0 && cnt_j > 0)
                             pf_pack_mmap_slice(E, c, lay_j, d, hs0_j, cnt_j);
                     } else if (d && s && n > 0) {
@@ -6797,11 +7026,36 @@ struct PfPinDmaPipe {
         }
     }
 
+    void drain_worker_for_borrow(int c) {
+        if (!active[c]) return;
+        std::unique_lock<std::mutex> lk(w[c].mu);
+        w[c].cv.wait(lk, [&]() { return !w[c].has_job; });
+        pend_valid[c] = false;
+    }
+
+    int acquire_pin_slot(int c) {
+        const int sl = (int)(next_sl[c] & 1u);
+        ++next_sl[c];
+        if (pin_busy[c][sl]) {
+            (void)hipSetDevice(E.c[c].dev);
+            (void)hipEventSynchronize(R.dma_pin_done[c][sl]);
+            pin_busy[c][sl] = false;
+        }
+        return sl;
+    }
+
+    void release_pin_slot_on_stream(int c, int sl) {
+        GXH(hipEventRecord(R.dma_pin_done[c][sl], R.dma_st[c]));
+        pin_busy[c][sl] = true;
+    }
+
     int tile_exps(int c, int L) const {
         if (L < 0 || L >= NL || L >= 64) return 0;
         const gx::tp2::LayerAddr& LH = E.c[c].lay_h[(size_t)L];
         const int64_t st = LH.ex_gb + LH.ex_ub + LH.ex_db;
-        const int nhl = g_pf_nhost_l[c][L];
+        const int nhl = (t4_sess && t4_sess->layer_defers_t4(c, L))
+                            ? t4_sess->t3_count(c, L)
+                            : g_pf_nhost_l[c][L];
         if (nhl <= 0 || st <= 0) return 0;
         const int max_e = (int)(R.dma_pin_bytes[c] / (size_t)st);
         return std::min(nhl, std::max(1, max_e));
@@ -6811,11 +7065,13 @@ struct PfPinDmaPipe {
         if (!active[c] || L < 0 || L >= NL || L >= 64) return;
         const gx::tp2::LayerAddr& LH = E.c[c].lay_h[(size_t)L];
         const int64_t st = LH.ex_gb + LH.ex_ub + LH.ex_db;
-        const int nhl = g_pf_nhost_l[c][L];
+        const bool defer_t4 = (t4_sess && t4_sess->layer_defers_t4(c, L));
+        const int nhl = defer_t4 ? t4_sess->t3_count(c, L) : g_pf_nhost_l[c][L];
         if (nhl <= 0 || st <= 0 || hs0 < 0 || hs0 >= nhl) return;
         const int cnt = std::min(nhl - hs0, tile_exps(c, L));
         const size_t nb = (size_t)cnt * (size_t)st;
-        if ((size_t)(hs0 + cnt) * (size_t)st > R.dma_bytes[c] || nb > R.dma_pin_bytes[c]) return;
+        if ((!defer_t4 && (size_t)(hs0 + cnt) * (size_t)st > R.dma_bytes[c]) ||
+            nb > R.dma_pin_bytes[c]) return;
         const int sl = (int)(next_sl[c] & 1u);
         ++next_sl[c];
         if (pin_busy[c][sl]) {
@@ -6823,7 +7079,7 @@ struct PfPinDmaPipe {
             (void)hipEventSynchronize(R.dma_pin_done[c][sl]);
             pin_busy[c][sl] = false;
         }
-        const uint8_t* esrc = g_pf_mmap_on[c]
+        const uint8_t* esrc = (g_pf_mmap_on[c] || defer_t4)
                                   ? nullptr
                                   : ((const uint8_t*)g_pf_cpu_host[c] +
                                      (g_pf_host_off[c] ? g_pf_host_off[c][L] : 0) +
@@ -6876,6 +7132,41 @@ struct PfPinDmaPipe {
     bool emit_next_tile(int c, int L, int& hs_done, int nhl, int64_t st, size_t dchk,
                         bool wait_dma_free, bool wait_l3_ar, int ar_l3_slot) {
         if (!active[c] || hs_done >= nhl || nhl <= 0 || st <= 0) return false;
+        if (t4_sess && t4_sess->layer_defers_t4(c, L)) {
+            const int total_t3 = t4_sess->t3_count(c, L);
+            if (total_t3 <= 0) {
+                hs_done = nhl;
+                if (t4_sess->use_p2p(c) && L + 1 < NL) kick_layer(c, L + 1);
+                return false;
+            }
+            int cnt = 0, sl = 0;
+            if (!wait_slice(c, L, hs_done, cnt, sl)) return false;
+            GXH(hipSetDevice(E.c[c].dev));
+            if (wait_dma_free && R.dma_free[c]) {
+                GXH(hipStreamWaitEvent(R.dma_st[c], R.dma_free[c], 0));
+                t4_sess->set_dma_free_waited(c, L);
+            }
+            if constexpr (gx::ActiveSpec::kTP > 1) {
+                if (wait_l3_ar) {
+                    GXH(hipStreamWaitEvent(R.dma_st[c], R.ar_done[ar_l3_slot][c], 0));
+                    GXH(hipStreamWaitEvent(R.dma_st[c], R.ar_done[ar_l3_slot][1 - c], 0));
+                }
+            }
+            if (!t4_sess->emit_t3_runs_h2d(c, L, hs_done, cnt, st, dchk,
+                                           R.dma_pin[c][sl], R.dma_buf[c], R.dma_st[c])) {
+                return false;
+            }
+            GXH(hipEventRecord(R.dma_pin_done[c][sl], R.dma_st[c]));
+            pin_busy[c][sl] = true;
+            hs_done += cnt;
+            if (hs_done < total_t3) {
+                kick_slice(c, L, hs_done);
+            } else {
+                hs_done = nhl;
+                if (t4_sess->use_p2p(c) && L + 1 < NL) kick_layer(c, L + 1);
+            }
+            return true;
+        }
         int cnt = 0, sl = 0;
         if (!wait_slice(c, L, hs_done, cnt, sl)) return false;
         const size_t dst_off = (size_t)hs_done * (size_t)st;
@@ -6915,7 +7206,10 @@ struct PfPinDmaPipe {
 static bool pf_chunk_one(Engine& E, PfRun& R, const int64_t* toks, int nt, int pos0, int slot) {
     (void)toks;
     const int NL = g_nlayers;
-    PfPinDmaPipe pin_pipe(E, R, NL);
+    gx::nvw4_pf::PfT4StreamSession t4_sess;
+    t4_sess.init(E, R, NL, g_pf_nhost_l, g_pf_mmap_on, g_pf_cpu_host,
+                 pf_env_on("GX_PF_DMA_CHECK"), pos0, nt);
+    PfPinDmaPipe pin_pipe(E, R, NL, t4_sess.active() ? &t4_sess : nullptr);
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         GXH(hipSetDevice(E.c[r].dev));
         GXH(hipMemcpyAsync(R.C[r].mixed, R.hs[slot], (size_t)nt * kE * 4, hipMemcpyHostToDevice,
@@ -7115,6 +7409,10 @@ static bool pf_chunk_one(Engine& E, PfRun& R, const int64_t* toks, int nt, int p
                 }
             }
         }
+        if (t4_sess.layer_defers_t4_any(L) && !t4_sess.filter_active()) {
+            if (!t4_sess.stream_t4_both(E, R, pin_pipe, L, /*use_ecnt_filter=*/false, 0u))
+                return false;
+        }
         if (pf_env_on("GX_PF_DMA_CHECK") && L < 3) {
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
                 if (!R.dma_buf[r] || chunk_nhl[r] <= 0 || chunk_st[r] <= 0) continue;
@@ -7146,20 +7444,52 @@ static bool pf_chunk_one(Engine& E, PfRun& R, const int64_t* toks, int nt, int p
             }
         }
         // ---- FFN half
-        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
-            GXH(hipSetDevice(E.c[r].dev));
-            const Args A = pf_slice_args(E.c[r].P, L);
-            g_pf_lay = &E.c[r].lay_h[(size_t)L];
-            hipStream_t s = E.st[r];
-            pf_t_begin(r, s);
-            if (!pfc_hc_read(R, r, A, 1, nt, s,
-                             fuse_c1 ? R.C[r].bo : nullptr, nullptr,
-                             fuse_c1 ? R.C[r].inj : nullptr, nullptr)) return false;
-            if (!((gx_w6d::w6d_mask() & 2) != 0 && R.C[r].xh_src == R.C[r].mixed && R.C[r].xh_n == (int64_t)nt * kE)) { if (!pfc_cast(R.C[r].mixed, R.C[r].xh, (int64_t)nt * kE, s)) return false; }
-            pf_t_end(1, r, s);
-            pf_t_begin(r, s);
-            if (!pfc_moe_stage(R, r, A, nt, s, R.dma_buf[r] != nullptr, L)) return false;
-            pf_t_end(5, r, s);
+        if (t4_sess.layer_defers_t4_any(L) && t4_sess.filter_active()) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                const Args A = pf_slice_args(E.c[r].P, L);
+                g_pf_lay = &E.c[r].lay_h[(size_t)L];
+                hipStream_t s = E.st[r];
+                pf_t_begin(r, s);
+                if (!pfc_hc_read(R, r, A, 1, nt, s,
+                                 fuse_c1 ? R.C[r].bo : nullptr, nullptr,
+                                 fuse_c1 ? R.C[r].inj : nullptr, nullptr)) return false;
+                if (!((gx_w6d::w6d_mask() & 2) != 0 && R.C[r].xh_src == R.C[r].mixed && R.C[r].xh_n == (int64_t)nt * kE)) { if (!pfc_cast(R.C[r].mixed, R.C[r].xh, (int64_t)nt * kE, s)) return false; }
+                pf_t_end(1, r, s);
+                pf_t_begin(r, s);
+                const bool df = t4_sess.layer_defers_t4(r, L);
+                if (!pfc_moe_stage_pre(R, r, A, nt, s, L,
+                                       df ? t4_sess.ecnt_pin_ptr(r) : nullptr,
+                                       df ? t4_sess.ecnt_ev(r) : nullptr)) return false;
+                pf_t_end(5, r, s);
+            }
+            if (!t4_sess.stream_t4_both(E, R, pin_pipe, L, /*use_ecnt_filter=*/true, 0u))
+                return false;
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                const Args A = pf_slice_args(E.c[r].P, L);
+                g_pf_lay = &E.c[r].lay_h[(size_t)L];
+                hipStream_t s = E.st[r];
+                pf_t_begin(r, s);
+                if (!pfc_moe_stage_post(R, r, A, nt, s, R.dma_buf[r] != nullptr, L)) return false;
+                pf_t_end(5, r, s);
+            }
+        } else {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                const Args A = pf_slice_args(E.c[r].P, L);
+                g_pf_lay = &E.c[r].lay_h[(size_t)L];
+                hipStream_t s = E.st[r];
+                pf_t_begin(r, s);
+                if (!pfc_hc_read(R, r, A, 1, nt, s,
+                                 fuse_c1 ? R.C[r].bo : nullptr, nullptr,
+                                 fuse_c1 ? R.C[r].inj : nullptr, nullptr)) return false;
+                if (!((gx_w6d::w6d_mask() & 2) != 0 && R.C[r].xh_src == R.C[r].mixed && R.C[r].xh_n == (int64_t)nt * kE)) { if (!pfc_cast(R.C[r].mixed, R.C[r].xh, (int64_t)nt * kE, s)) return false; }
+                pf_t_end(1, r, s);
+                pf_t_begin(r, s);
+                if (!pfc_moe_stage(R, r, A, nt, s, R.dma_buf[r] != nullptr, L)) return false;
+                pf_t_end(5, r, s);
+            }
         }
         pf_dbg_sync(E);
         pf_t_ar_begin();
@@ -7385,7 +7715,10 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
     const bool fuse_l3_l1 = ovl_ar && ((gx_w6d4::w6d4_mask() & 16) != 0) &&
                             R.Lm.bo2[0] != nullptr && R.Lm.bo3[0] != nullptr;
     const bool fuse_tp1_l3_l1 = (gx::ActiveSpec::kTP == 1) && s503_hc_ok;
-    PfPinDmaPipe pin_pipe(E, R, NL);
+    gx::nvw4_pf::PfT4StreamSession t4_sess;
+    t4_sess.init(E, R, NL, g_pf_nhost_l, g_pf_mmap_on, g_pf_cpu_host,
+                 pf_env_on("GX_PF_DMA_CHECK"), pos0, n);
+    PfPinDmaPipe pin_pipe(E, R, NL, t4_sess.active() ? &t4_sess : nullptr);
     auto pf_dma_chunk_bytes = []() -> size_t {
         static const size_t cb = []() -> size_t {
             const char* e = std::getenv("GX_PF_DMA_CHUNK_MB");
@@ -7464,7 +7797,7 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
             dma_nb[r] = nb;
             dma_pin_l[r] = pin_pipe.active[r] && (nb <= R.dma_bytes[r]);
             if (dma_pin_l[r]) {
-                if (nb > R.dma_pin_bytes[r]) any_tiled_lm = true;
+                if (nb > R.dma_pin_bytes[r] || t4_sess.layer_defers_t4(r, L)) any_tiled_lm = true;
             } else if (g_pf_mmap_on[r]) {
                 GXH(hipSetDevice(E.c[r].dev));
                 GXH(hipStreamSynchronize(R.dma_st[r]));
@@ -7882,7 +8215,40 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
                 }
             }
         }
+        if (t4_sess.layer_defers_t4_any(L) && !t4_sess.filter_active()) {
+            if (!t4_sess.stream_t4_both(E, R, pin_pipe, L, /*use_ecnt_filter=*/false, dchk))
+                return false;
+        }
         // L2: the routed MoE for the whole window, once per layer
+        const bool lm_t4_filter = t4_sess.layer_defers_t4_any(L) && t4_sess.filter_active();
+        if (lm_t4_filter) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                const Args A = Aa[r];
+                g_pf_lay = &E.c[r].lay_h[(size_t)L];
+                hipStream_t s2 = E.st[r];
+                PfMoe& Mw = R.Lm.Mo[r];
+                pf_t_begin(r, s2);
+                GXH(hipMemsetAsync(Mw.ecnt, 0, (size_t)kLocE * 4, s2));
+                k_pfc_bucket_count<<<gx::tp2::grd(n * kTK, 256), 256, 0, s2>>>(Mw.ids, n, A.rank, Mw.ecnt,
+                                                                              g_pf_lay->ex_map);
+                if (t4_sess.layer_defers_t4(r, L)) {
+                    GXH(hipMemcpyAsync(t4_sess.ecnt_pin_ptr(r), Mw.ecnt, (size_t)kLocE * sizeof(int),
+                                       hipMemcpyDeviceToHost, s2));
+                    GXH(hipEventRecord(t4_sess.ecnt_ev(r), s2));
+                }
+                if (R.pf_ecnt_dev[r] && L >= 0 && L < gx::ActiveSpec::kLayers)
+                    k_pfc_ecnt_acc<<<1, 256, 0, s2>>>(R.pf_ecnt_dev[r] + (size_t)L * kLocE, Mw.ecnt, kLocE);
+                k_pfc_bucket_prefix<<<1, 32, 0, s2>>>(Mw.ecnt, Mw.eoff, Mw.efill, kLocE);
+                k_pfc_bucket_fill<<<gx::tp2::grd(n * kTK, 256), 256, 0, s2>>>(Mw.ids, Mw.rw, n, A.rank,
+                                                                             Mw.eoff, Mw.efill, Mw.etok,
+                                                                             Mw.ew, g_pf_lay->ex_map);
+                GXH(hipMemsetAsync(R.Lm.routed[r], 0, (size_t)n * kE * 4, s2));
+                pf_t_end(5, r, s2);
+            }
+            if (!t4_sess.stream_t4_both(E, R, pin_pipe, L, /*use_ecnt_filter=*/true, dchk))
+                return false;
+        }
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
             GXH(hipSetDevice(E.c[r].dev));
             const Args A = Aa[r];
@@ -7890,16 +8256,18 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
             hipStream_t s2 = E.st[r];
             PfMoe& Mw = R.Lm.Mo[r];
             pf_t_begin(r, s2);
-            GXH(hipMemsetAsync(Mw.ecnt, 0, (size_t)kLocE * 4, s2));
-            k_pfc_bucket_count<<<gx::tp2::grd(n * kTK, 256), 256, 0, s2>>>(Mw.ids, n, A.rank, Mw.ecnt,
-                                                                          g_pf_lay->ex_map);
-            if (R.pf_ecnt_dev[r] && L >= 0 && L < gx::ActiveSpec::kLayers)
-                k_pfc_ecnt_acc<<<1, 256, 0, s2>>>(R.pf_ecnt_dev[r] + (size_t)L * kLocE, Mw.ecnt, kLocE);
-            k_pfc_bucket_prefix<<<1, 32, 0, s2>>>(Mw.ecnt, Mw.eoff, Mw.efill, kLocE);
-            k_pfc_bucket_fill<<<gx::tp2::grd(n * kTK, 256), 256, 0, s2>>>(Mw.ids, Mw.rw, n, A.rank,
-                                                                         Mw.eoff, Mw.efill, Mw.etok,
-                                                                         Mw.ew, g_pf_lay->ex_map);
-            GXH(hipMemsetAsync(R.Lm.routed[r], 0, (size_t)n * kE * 4, s2));
+            if (!lm_t4_filter) {
+                GXH(hipMemsetAsync(Mw.ecnt, 0, (size_t)kLocE * 4, s2));
+                k_pfc_bucket_count<<<gx::tp2::grd(n * kTK, 256), 256, 0, s2>>>(Mw.ids, n, A.rank, Mw.ecnt,
+                                                                              g_pf_lay->ex_map);
+                if (R.pf_ecnt_dev[r] && L >= 0 && L < gx::ActiveSpec::kLayers)
+                    k_pfc_ecnt_acc<<<1, 256, 0, s2>>>(R.pf_ecnt_dev[r] + (size_t)L * kLocE, Mw.ecnt, kLocE);
+                k_pfc_bucket_prefix<<<1, 32, 0, s2>>>(Mw.ecnt, Mw.eoff, Mw.efill, kLocE);
+                k_pfc_bucket_fill<<<gx::tp2::grd(n * kTK, 256), 256, 0, s2>>>(Mw.ids, Mw.rw, n, A.rank,
+                                                                             Mw.eoff, Mw.efill, Mw.etok,
+                                                                             Mw.ew, g_pf_lay->ex_map);
+                GXH(hipMemsetAsync(R.Lm.routed[r], 0, (size_t)n * kE * 4, s2));
+            }
             if (R.dma_buf[r] && g_pf_nhost[r] > 0) {
                 GXH(hipStreamWaitEvent(s2, R.dma_ready[r], 0));
                 Mw.ex_host_vram = R.dma_buf[r];

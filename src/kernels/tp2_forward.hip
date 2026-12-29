@@ -20,7 +20,10 @@
 #include "kernels/gemv_n4soa_sdot4.hip"
 #include "kernels/gemv_compact_sdot4.hip"   // §44.32: lossless IQ4SoA/Q5KSoA/Q6KSoA sdot4
 #include "kernels/tp2_fast_decode.hip"
-#include "kernels/tp2_tier2_t1.hip"   // §44.30 Tier 2 fusions (gated by GX_T2_MASK)
+#include "kernels/tp2_tier2_t1.hip"
+#include "kernels/kv_v03_dc_box.hip"          // v0.3.0 Pillar 3: opt-in DC-Box NVMe KV indexer
+#define GX_V03_MOE_LOOKAHEAD_GPU_T1
+#include "kernels/moe_v03_lookahead_ar.hip"   // §44.30 Tier 2 fusions (gated by GX_T2_MASK)
 
 namespace gx {
 namespace tp2 {
@@ -741,10 +744,11 @@ inline bool tp2_qsa(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
     // §44.33 hygiene: attn_o_q8 is produced by the QSA comb epilogue whenever S2 bit 2 is on, so
     // its consumer must key off that buffer rather than use_xq8 (which also gates the x_q8 producer).
     const bool use_ao_q8 = (gx::s2_mask() & 2) && P.attn_o_q8 != nullptr && (t2_mask() & 8);
+    const bool dc_on = dc_box::active_for_qsa(P, A);
     // 44.57 Phase 4B-2: the pager needs the page list before the KV append, and idx_step is
     // independent of it, so in paged mode idx+probe move ahead of attn_qkv (the NVMe read then
     // overlaps the QKV GEMV). wait_install stays *after* qkv and *before* prep_fused.
-    if (P.kv_page_slot != nullptr) {
+    if (P.kv_page_slot != nullptr && !dc_on) {
         tp2_idx_step(P, A, s, use_xq8 ? (const void*)P.x_q8 : nullptr);
         gxt3::k_kv_pager_probe<<<1, 256, 0, s>>>(P.kv_pager, P.cur_pos, P.idx_sel, P.idx_nsel,
                                                  P.k8, P.v8, P.errflag, P.qsa_layer, 0);
@@ -778,12 +782,38 @@ inline bool tp2_qsa(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
     }
     // 44.14 Step 2.3: one launch does q RMSNorm+RoPE (blocks 0..11) and k RMSNorm+RoPE+cache
     // append (block 12) instead of three launches.
-    if (P.kv_page_slot != nullptr)
-        gxt3::k_kv_pager_wait_install<<<1, 256, 0, s>>>(P.kv_pager, P.k8, P.v8, P.errflag,
-                                                        P.qsa_layer);
-    k_qsa_prep_fused<<<kLocQHeads + kLocKvHeads, 256, 0, s>>>(P);
-    GXH(hipGetLastError());  // CKLAUNCH
-    if (P.kv_page_slot == nullptr) tp2_idx_step(P, A, s, use_xq8 ? (const void*)P.x_q8 : nullptr);
+    // Pillar 3 (--kv-dc-box): when opt-in DC-Box is active (!A.idx_on), score roped Q against
+    // causal DC-Boxes and feed idx_sel/idx_nsel into KvPagerDev & k_qsa_attn_gqa8_s50.
+    if (dc_on) {
+        int* dc_sel  = dc_box::sel_ptr(P.rank);
+        int* dc_nsel = dc_box::nsel_ptr(P.rank);
+        if (P.kv_page_slot != nullptr) {
+            dc_box::launch_q_norm_rope_t1<gx::ActiveSpec>(P, s);
+            dc_box::launch_select_t1<gx::ActiveSpec>(P, P.qsa_layer, P.qg, P.cur_pos,
+                                                     dc_sel, dc_nsel, s);
+            gxt3::k_kv_pager_probe<<<1, 256, 0, s>>>(P.kv_pager, P.cur_pos, dc_sel, dc_nsel,
+                                                     P.k8, P.v8, P.errflag, P.qsa_layer, 0, 1);
+            gxt3::k_kv_pager_wait_install<<<1, 256, 0, s>>>(P.kv_pager, P.k8, P.v8, P.errflag,
+                                                            P.qsa_layer);
+            dc_box::launch_k_norm_rope_store_t1<gx::ActiveSpec>(P, s);
+            dc_box::launch_update_t1<gx::ActiveSpec>(P, P.qsa_layer, P.cur_pos, s);
+        } else {
+            k_qsa_prep_fused<<<kLocQHeads + kLocKvHeads, 256, 0, s>>>(P);
+            dc_box::launch_update_t1<gx::ActiveSpec>(P, P.qsa_layer, P.cur_pos, s);
+            dc_box::launch_select_t1<gx::ActiveSpec>(P, P.qsa_layer, P.qg, P.cur_pos,
+                                                     dc_sel, dc_nsel, s);
+        }
+        P.idx_sel  = dc_sel;
+        P.idx_nsel = dc_nsel;
+        GXH(hipGetLastError());  // CKLAUNCH
+    } else {
+        if (P.kv_page_slot != nullptr)
+            gxt3::k_kv_pager_wait_install<<<1, 256, 0, s>>>(P.kv_pager, P.k8, P.v8, P.errflag,
+                                                            P.qsa_layer);
+        k_qsa_prep_fused<<<kLocQHeads + kLocKvHeads, 256, 0, s>>>(P);
+        GXH(hipGetLastError());  // CKLAUNCH
+        if (P.kv_page_slot == nullptr) tp2_idx_step(P, A, s, use_xq8 ? (const void*)P.x_q8 : nullptr);
+    }
     {   // 44.13 Step 1: split-KV flash decoding (12 heads x 16 splits = 192 blocks) + merge
         dim3 sq(kLocQHeads, kQsaSplits);
         // §44.30 bit 3: the combine-into-merge atomic finish fuses the second launch.
@@ -891,6 +921,7 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         const bool lean_off =
             !(moe_lean_k3_chk && moe_lean_k3_chk[0] >= '1' && moe_lean_k3_chk[0] <= '3');
         if (use_xq8 && lean_off && (t2_mask() & 16) && A.router8.q &&
+            !gx::v03_moe::early_ar_eligible_t1<gx::ActiveSpec>(P, A, fuse_ar, L_idx) &&
             A.shg8.q && A.shu8.q && A.shd8.q &&
             A.shg8.dm16 != 12 && A.shu8.dm16 != 12 && A.shd8.dm16 != 12 &&
             !std::getenv("GX_NOFUSESHEXP")) {
@@ -939,6 +970,7 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
     // §45.2: cold routed experts (ex_loc[li] < 0) are peeled out of P.local_e/P.lw here and
     // handed to the 7800X3D pool, which then runs fully overlapped with the kernels below.
     const bool cpu_moe_on = cpu_moe_layer_on(P, A, L_idx);
+    const bool v03_ear = gx::v03_moe::early_ar_eligible_t1<gx::ActiveSpec>(P, A, fuse_ar, L_idx);
     if (cpu_moe_on) {
         gx::cpumoe::k_cpu_moe_dispatch_t1<<<1, 256, 0, s>>>(
             P.cpu_moe, P.mixed, P.local_e, P.lw, P.n_local, A.ex_loc, A.ex_hits, A.ex_miss, L_idx,
@@ -947,7 +979,7 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
     }
     // §45.2: the producer-folded AR must be disabled for this call so k_ar runs AFTER the cold
     // partial has been added (otherwise the peer would reduce a partial missing its cold experts).
-    const bool do_fuse_ar = fuse_ar && !cpu_moe_on;
+    const bool do_fuse_ar = fuse_ar && !cpu_moe_on && !v03_ear;
     // §45.9/45.10: the lean decode MoE is OPT-IN. GX_MOE_LEAN selects a temporary bisect mode
     // used to localise the 0.9887 numerics bug: 1 = both lean, 2 = gu lean + down old,
     // 3 = gu old + down lean. Unset = verbatim old path (the shipped default).
@@ -963,7 +995,7 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         !std::getenv("GX_NOFUSESHEXP")) {
         bool s50_did_hcw = false;
         if (A.ex_gb) {
-            const bool s50_fuse_ar = do_fuse_ar || (gx::ActiveSpec::kTP == 1 && fuse_ar);
+            const bool s50_fuse_ar = do_fuse_ar || (gx::ActiveSpec::kTP == 1 && fuse_ar && !v03_ear);
             if (!lean_gu && !lean_down &&
                 s50_fast::launch_moe_t1_s50<gx::ActiveSpec>(A, P, use_xq8, s50_fuse_ar, router_did_sh_outer, s)) {
                 s50_did_hcw = s50_fuse_ar;
@@ -1016,7 +1048,15 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         }
         GXH(hipGetLastError());  // CKLAUNCH
         // §45.2 + Stage 6.5: fold Tier-2/3/4 cold partial into routed/block_out, then run k_ar.
+        if (v03_ear) {
+            return gx::v03_moe::run_early_ar_and_lookahead_t1<gx::ActiveSpec>(
+                P, A, L_idx, cpu_moe_on, use_xq8, s);
+        }
         if (cpu_moe_on) {
+            if (gx::v03_moe::moe_look_enabled()) {
+                gx::v03_moe::launch_lookahead_horizon<gx::ActiveSpec>(
+                    P, P.mixed, use_xq8 ? static_cast<const gxi::BlockQ8_1*>(P.x_q8) : nullptr, 1, L_idx, s);
+            }
             if (nvme_moe_layer_on(P, L_idx)) {
                 gx::cpumoe::k_cpu_moe_wait_only<<<1, 32, 0, s>>>(P.cpu_moe, P.errflag);
                 GXH(hipGetLastError());  // CKLAUNCH
@@ -1154,6 +1194,7 @@ inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* 
     }
     // Each QSA layer needs its OWN KV cache: sharing one buffer made layer L+4 clobber
     // layer L's cached K/V at the same position (broke every QSA layer from pos 1 on).
+    P.qsa_layer = (int)(L / gx::ActiveSpec::kQsaInterval);
     P.kc = P0.kc + (int64_t)(L >> 2) * kKvSlotElems;
     P.vc = P0.vc + (int64_t)(L >> 2) * kKvSlotElems;
     // §44.22 Phase 4B-1: per-layer int8 KV tiers (one local kv head, two tiers). Only touched when

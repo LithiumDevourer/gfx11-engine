@@ -1,6 +1,6 @@
 # Architecture
 
-`gfx11-engine` is a from-scratch HIP inference engine for RDNA3 discrete GPUs. `v0.2.0` targets two Qwen4-family architectures — `Qwen3.8-Flash-Next` (QFN, 125B) and `Qwen4-35B-A3B` — through a single compile-time `ModelSpec` contract (`src/common/model_spec.hpp`) that parameterizes kernels, allocators, drafters, and buffers. The repository has one HIP translation unit (`tests/test_tp2_fast.hip`); model and topology (`TP=1` / `TP=2`) are selected at build time, with an optional `dlopen`-loaded CUDA static expert sidecar (`build/libgx_cuda_moe.so`).
+`gfx11-engine` is a from-scratch HIP inference engine for RDNA3 discrete GPUs. `v0.3.0` targets two Qwen4-family architectures — `Qwen3.8-Flash-Next` (QFN, 125B) and `Qwen4-35B-A3B` (including Unsloth Dynamic 3.5) — through a single compile-time `ModelSpec` contract (`src/common/model_spec.hpp`) that parameterizes kernels, allocators, drafters, and buffers. The repository has one HIP translation unit (`tests/test_tp2_fast.hip`); model and topology (`TP=1` / `TP=2`) are selected at build time, with optional `dlopen`-loaded static expert sidecars (`build/libgx_hip_moe.so` for non-P2P AMD GPUs and `build/libgx_cuda_moe.so` for NVIDIA GPUs).
 
 ## Execution model
 
@@ -17,9 +17,12 @@
 - **Zero-copy stock GGUF virtual row-slice loader.** Stock GGUF shards (llama.cpp/GGML layout) are mapped read-only and sliced virtually: merged layouts (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) are exposed as row-slices of the original tensor, without a repack or duplicate copy.
 - **Zero-dependency NVMe PLE streaming.** The per-layer embedding table is filled asynchronously through Linux `io_uring` (`ple_iouring.hpp`, batched `IORING_OP_READ`) rather than blocking prefill.
 
-### Unified NVMe P2P transport & Long-Context KV v2 (`src/serve/nvme_transport.hpp`, `kv_tier3_pager.hpp`, `kv_nvme_store.hpp`)
-
-`v0.2.0` upgrades long-context KV to a unified transport and auto-sized residency model:
+- **Unified NVMe P2P transport, `NV-KV+` & `DC-Box` (`src/serve/nvme_transport.hpp`, `kv_tier3_pager.hpp`, `kv_tier3_v03_batch.hpp`, `kv_nvme_store.hpp`, `src/kernels/kv_v03_dc_box.hip`):**
+  - `v0.3.0` adds **`NV-KV+`** (batched window-union decode paging replacing per-token doorbells, zero-sync spilled prefill over zero-copy `HipFile` P2P, Tideway hot-tail delta-page protection, and a MoE-first `3.0 GiB` auto KV-RAM cap when cold MoE experts live in DDR5) and opt-in **`--kv-dc-box`** (`--qsa-indexer 0 --kv-dc-box`, calibration-free exact bounding-box sparse KV indexing).
+  - Tier-4 `--nvme-moe` upgrades to `RssAnon`-anchored DDR5 budgeting (`src/loader/nv1_spill_planner.hpp`), shadow-under-DDR5 eviction, retained/ephemeral `MTYPE_UC` VRAM victim cache + bounded anonymous-RAM `T35HotRing`, and auto-gated scan-resistant layer-wise streaming prefill (`src/prefill/prefill_t4_stream_v03.hpp`, activates at `t4_frac >= 0.30`).
+- **Self-Sampling `GVR`, Early FP32 P2P AR & `DFlash-2` Graph Pre-Warm (`src/kernels/decode_v03_gvr_qsa.hip`, `moe_v03_lookahead_ar.hip`, `src/mtp/dflash2_forward.hip`):**
+  - Single-pass stateless Self-Sampling `GVR` replaces 4-kernel long-context QSA top-k selection in both decode and prefill; Early FP32 P2P MoE all-reduce overlaps Tier-1 XTX exchange behind cold-tier execution (with automatic cross-rank-symmetric per-layer Tier-4 NVMe bypass); `DFlash-2` drafter graph pre-warming eliminates lazy capture spikes.
+  - `v0.3.0` also adds `kTP == 1` Ostinato calibration/placement, backwards-compatible 32-byte `"FP01"` `.cal` GGUF fingerprinting, 0-ULP streaming `Q8_0` `lm_head` (`k_head_q8_f32_s50`) + `(Q6_K, Q8_0)` persistent MoE pair, and Zen 4 AVX-512 `Q8_0` `2row` CPU MoE.
 
 - **Auto-sized pure-VRAM `--kv-resident` + unpaged Tier-2 DRAM fast path.** `--kv-resident` auto-sizes to free VRAM first (respecting `--max-batch` and a `384 MiB/card` expert-floor guard on cold-MoE packs). When KV spills to host DDR5 without NVMe paging, `--kv-dram-only` uses a KFD-safe unpaged Tier-2 DRAM fast path off the synchronous doorbell loop.
 - **Dual-branch `INvmeTransport` (`src/serve/nvme_transport.hpp`).** Branch B (`HipFileP2pTransport`) performs strict NVMe-to-GPU P2P DMA (`n_posix_rd=0 / n_posix_wr=0`) into a `hipDeviceMallocUncached` (`MTYPE_UC`) 4 MiB/card gather scratchpad (required because `hipFile` AIS P2P bypasses RDNA3 GL2/MALL coherence); Branch A (`IoUringBounceTransport` / `IoUringBulkDirect`) provides an automatic zero-dependency fallback on systems without `hipFile` AIS. Sparse 8-token miss reads are sorted and coalesced via `coalesce_page_runs()`, while dirty evictions drain in 2 MiB sequential `write_uring` batches.

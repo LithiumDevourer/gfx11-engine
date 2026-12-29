@@ -77,6 +77,7 @@ static inline double cpu_quant_compute_multiplier(uint32_t ggml_type) noexcept {
 // ============================================================================================
 struct HardwareProfile {
     double bw_xtx_gbs        = 1720.0;  // Dual RX 7900 XTX aggregate GDDR6 BW
+    double bw_uc_gpu_gbs     = 280.0;   // Dual RX 7900 XTX MTYPE_UC uncached post-DMA GEMV BW (NV-W3)
     double bw_cuda_gbs       = 504.0;   // RTX 4070 Ti GDDR6X BW (Tier 2 CuMoePool)
     double bw_ddr5_gbs       = 64.0;    // 7800X3D sustained DDR5-6000 BW
     double bw_nvme_gbs       = 14.0;    // Crucial T710 Gen5x4 O_DIRECT sustained BW
@@ -84,7 +85,7 @@ struct HardwareProfile {
     double bw_pcie_cuda_gbs  = 6.2;     // RTX 4070 Ti chipset Gen4 x4 activation/output link
 
     // Fixed per-layer dense trunk + GDN/QSA attention + TP2 all-reduce baseline (microseconds).
-    // Calibrated to dual-RX 7900 XTX QFN TP=2 T=1 floor (~7.4 ms / 48L ~= 150 us/layer).
+    // Calibrated to reference dual-RX 7900 XTX QFN TP=2 T=1 floor (~7.4 ms / 48L ~= 150 us/layer).
     double lat_xtx_base_us   = 150.0;   // Dense/attn/AR baseline per layer
     double lat_cuda_base_us  = 42.0;    // CuMoePool pinned hop + launch + D2H sync
     double lat_nvme_us       = 25.0;    // NVMe submission + first 512 KiB chunk arrival
@@ -184,6 +185,8 @@ struct LayerDemand {
     double                avg_tok_t3   = 1.0;   // Mean active tokens per Tier-3 expert (1..T)
     // Optional per-Tier-4-miss active token counts (length == n_t4; defaults to 1 each if empty).
     std::vector<uint8_t>  t4_act_counts;
+    // Optional per-Tier-4-miss nvme_slot IDs for deterministic tie-breaking when act counts match.
+    std::vector<int32_t>  t4_nvme_slots;
     // Optional: 1 if all Tier-4 misses target a single card (caps Path-1 PCIe to 12.5 GB/s).
     bool                  single_gpu_target = false;
 };
@@ -226,6 +229,12 @@ struct SpecWidthQuery {
     // Optional empirically measured union multiplier U(T)/top_k for T=1..16 (index T).
     // When empty or entry <= 0, analytic Zipfian coupon-collector curve is used.
     std::vector<double> measured_union_mult;
+    // NV-W3 ([N5] DraftExpert): Optional live observed unique Tier-4 misses U_T4(T) per layer
+    // indexed by T=1..16 (when > 0, overrides analytic tail growth estimate for n_t4).
+    std::vector<double> measured_t4_union;
+    // NV-W3 ([N5] DraftExpert): Optional live DFlash-2 draft survival curve S(d) = P(accept >= d)
+    // for d = 1..max_K (index d-1, in [0, 1]). When non-empty, E[acc(K)] = 1 + sum_{d=1..K} S(d).
+    std::vector<double> survival_curve;
 };
 
 struct SpecWidthDecision {
@@ -364,9 +373,18 @@ public:
             }
             return 1;
         };
-        if (!d.t4_act_counts.empty() && n4 > 1) {
-            std::stable_sort(order.begin(), order.end(),
-                             [&](int a, int b) { return act_of(a) > act_of(b); });
+        if ((!d.t4_act_counts.empty() || !d.t4_nvme_slots.empty()) && n4 > 1) {
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                const int pa = act_of(a);
+                const int pb = act_of(b);
+                if (pa != pb) return pa > pb;
+                if (static_cast<size_t>(a) < d.t4_nvme_slots.size() &&
+                    static_cast<size_t>(b) < d.t4_nvme_slots.size()) {
+                    return d.t4_nvme_slots[static_cast<size_t>(a)] <
+                           d.t4_nvme_slots[static_cast<size_t>(b)];
+                }
+                return a < b;
+            });
         }
 
         // Prefix sums of per-expert CPU compute work factor so every split evaluates in O(1).
@@ -438,11 +456,15 @@ public:
             const double t_nvme_p2_done =
                 (n_p2 > 0) ? (prof_.lat_nvme_us + (static_cast<double>(n_p2) * b_exp) / (bw_nvme * 1000.0)) : 0.0;
 
-            // Path 1 (NVMe -> GPU VRAM staging + XTX GEMV):
+            // Path 1 (NVMe -> GPU VRAM staging + post-DMA MTYPE_UC XTX GEMV):
             double t_nvme_gpu = 0.0;
             if (n_p1 > 0) {
-                const double t_p1_gemv_tail =
-                    (b_exp / (bw_xtx * 1000.0)) * (p1_work / static_cast<double>(n_p1));
+                // NV-W3 ([N4] HybriMoE): launch_t4_moe executes sequentially over all n_p1 experts
+                // in uncached MTYPE_UC VRAM AFTER wait_p2p() completes, whereas Path-2 io_uring ->
+                // CPU submitted FIRST overlaps with Path-1 DMA!
+                const double bw_uc = std::max(40.0, d.single_gpu_target ? (0.5 * prof_.bw_uc_gpu_gbs)
+                                                                        : prof_.bw_uc_gpu_gbs);
+                const double t_p1_gemv_tail = (p1_work * b_exp) / (bw_uc * 1000.0);
                 const double t_p1_first_avail =
                     (n_p2 > 0)
                         ? (t_nvme_p2_done + b_exp / (bw_nvme * 1000.0))
@@ -555,9 +577,23 @@ public:
 
         auto eval_k = [&](int K) -> SpecWidthDecision {
             const int T = K + 1;
-            const double exp_acc = (K == 0) ? 1.0
-                                            : ((alpha > 0.9999) ? static_cast<double>(T)
-                                                                : (1.0 - std::pow(alpha, static_cast<double>(T))) / (1.0 - alpha));
+            double exp_acc = 1.0;
+            if (K > 0) {
+                if (!q.survival_curve.empty()) {
+                    double surv = 1.0;
+                    for (int step = 1; step <= K; ++step) {
+                        const double p = (static_cast<size_t>(step - 1) < q.survival_curve.size())
+                                             ? std::clamp(q.survival_curve[static_cast<size_t>(step - 1)], 0.0, 1.0)
+                                             : alpha;
+                        surv = std::min(surv, p);
+                        exp_acc += surv;
+                    }
+                } else {
+                    exp_acc = (alpha > 0.9999)
+                                  ? static_cast<double>(T)
+                                  : (1.0 - std::pow(alpha, static_cast<double>(T))) / (1.0 - alpha);
+                }
+            }
             const double u_tot = expected_union(T);
             // Hotter tiers saturate faster under union growth; cold Tier-4 misses grow nearly linearly with tail!
             const double u1_ref = static_cast<double>(q.top_k);
@@ -567,7 +603,11 @@ public:
             const double n1_f = u1_ref * q.p_t1 + extra_u * (0.4 * q.p_t1 / tail_denom);
             const double n2_f = u1_ref * q.p_t2 + extra_u * (0.7 * q.p_t2 / tail_denom);
             const double n3_f = u1_ref * q.p_t3 + extra_u * (1.2 * q.p_t3 / tail_denom);
-            const double n4_f = u1_ref * q.p_t4 + extra_u * (1.8 * q.p_t4 / tail_denom);
+            double n4_f = u1_ref * q.p_t4 + extra_u * (1.8 * q.p_t4 / tail_denom);
+            if (static_cast<size_t>(T) < q.measured_t4_union.size() &&
+                q.measured_t4_union[static_cast<size_t>(T)] > 0.0) {
+                n4_f = q.measured_t4_union[static_cast<size_t>(T)];
+            }
 
             LayerDemand ld{};
             ld.T            = T;
@@ -609,7 +649,7 @@ public:
             best = cur_d;
         }
         best.baseline_k0_tps = d0.expected_tps;
-        best.throttled_by_nvme = (q.p_t4 > 0.01 && best.recommended_K < max_k);
+        best.throttled_by_nvme = ((q.p_t4 > 0.01 || !q.measured_t4_union.empty()) && best.recommended_K < max_k);
         return best;
     }
 

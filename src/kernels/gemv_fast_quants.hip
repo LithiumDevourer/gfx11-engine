@@ -303,6 +303,7 @@ __global__ void gemv_fast_kernel(const uint8_t* __restrict__ W, const float* __r
 template <uint32_t T, int R, bool NT = false>
 __global__ void gemv_fast_n_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
                                    float* __restrict__ y, int64_t M, int64_t K, int accum) {
+    GX_KACQ_IF(R <= 4);
     constexpr int BB = gx::QT<T>::kBB;
     const int lane = (int)(threadIdx.x & 31u);
     const int64_t warp = (int64_t)((blockIdx.x * (int64_t)blockDim.x + threadIdx.x) >> 5);
@@ -370,6 +371,7 @@ inline void launch_fast_n(const uint8_t* W, const float* x, float* y, int64_t M,
 // Same stripe as the reference: lane l owns j = l and j = l+32 of every 64-value block.
 __global__ void q2_0_gemv_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
                                  float* __restrict__ y, int64_t M, int64_t K, int accum) {
+    GX_KACQ();
     const int lane = (int)(threadIdx.x & 31u);
     const int64_t warp = (int64_t)((blockIdx.x * (int64_t)blockDim.x + threadIdx.x) >> 5);
     if (warp >= M) return;
@@ -399,6 +401,7 @@ __global__ void q2_0_gemv_kernel(const uint8_t* __restrict__ W, const float* __r
 // 8 blocks = 512 values per iteration and reads 8 x 16 B = two full 64 B sectors of codes.
 __global__ void q2soa_gemv_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
                                   float* __restrict__ y, int64_t M, int64_t K, int accum) {
+    GX_KACQ();
     const int lane = (int)(threadIdx.x & 31u);
     const int64_t warp = (int64_t)((blockIdx.x * (int64_t)blockDim.x + threadIdx.x) >> 5);
     if (warp >= M) return;
@@ -437,6 +440,7 @@ __global__ void q2soa_gemv_kernel(const uint8_t* __restrict__ W, const float* __
 // byte (j & 15) of the block: low nibble for j < 16, high nibble for j >= 16.
 __global__ void q4soa_gemv_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
                                   float* __restrict__ y, int64_t M, int64_t K, int accum) {
+    GX_KACQ();
     const int lane = (int)(threadIdx.x & 31u);
     const int64_t warp = (int64_t)((blockIdx.x * (int64_t)blockDim.x + threadIdx.x) >> 5);
     if (warp >= M) return;
@@ -478,6 +482,7 @@ __global__ void q4soa_gemv_kernel(const uint8_t* __restrict__ W, const float* __
 // the dense GDN/QSA projections at 150-250 GB/s.  Staging once per block cuts the x traffic 8x.
 __global__ void q4soa_gemv_lds_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
                                       float* __restrict__ y, int64_t M, int64_t K, int accum) {
+    GX_KACQ();
     extern __shared__ float xs[];
     for (int64_t i = (int64_t)threadIdx.x; i < K; i += (int64_t)blockDim.x) xs[i] = x[i];
     __syncthreads();
@@ -533,6 +538,7 @@ inline int fast_warps_per_block(int64_t M) {
 template <uint32_t T>
 __global__ void gemv_fast_lds_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
                                      float* __restrict__ y, int64_t M, int64_t K, int accum) {
+    GX_KACQ();
     constexpr int BB = gx::QT<T>::kBB;
     extern __shared__ float xs[];
     for (int64_t i = (int64_t)threadIdx.x; i < K; i += (int64_t)blockDim.x) xs[i] = x[i];
@@ -600,6 +606,7 @@ inline bool gemv_lds(uint32_t type, const void* d_W, const float* d_x, float* d_
 template <uint32_t T, int NW>
 __global__ void gemv_fast_splitk_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
                                         float* __restrict__ y, int64_t M, int64_t K, int accum) {
+    GX_KACQ();
     constexpr int BB = gx::QT<T>::kBB;
     __shared__ float red[NW];
     const int lane = (int)(threadIdx.x & 31u);

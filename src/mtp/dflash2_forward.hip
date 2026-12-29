@@ -244,6 +244,8 @@ struct DFlash2Ctx {
     int head_pref_split = 0;
     int prefix_rows = 0;
     int high_pos[3] = {-1000000, -1000000, -1000000};
+    int prewarmed_max_df2 = 0;
+    bool prewarmed_use_dvocab = false;
 
     // Optional lossless `--draft-vocab` filter per card (Stage 3C: optional balanced 50/50 TP=2 Card-1 pack)
     bool use_dvocab = false;
@@ -338,6 +340,8 @@ static inline void df2_free(Engine& E, DFlash2Ctx& D) {
     if (D.h_out_pin) { (void)hipHostFree(D.h_out_pin); D.h_out_pin = nullptr; }
     tp2::burst_ex::burst_free(D.burst);
     D.mod.free_all();
+    D.prewarmed_max_df2 = 0;
+    D.prewarmed_use_dvocab = false;
     D.ready = false;
 }
 
@@ -374,6 +378,12 @@ static inline int df2_conf_mode() {
 
 static inline bool df2_sam_chain_enabled() {
     static const char* e = std::getenv("GX_DF2_CHAIN");
+    static const bool on = (e == nullptr) || (std::atoi(e) != 0);
+    return on;
+}
+
+static inline bool df2_prewarm_enabled() {
+    static const char* e = std::getenv("GX_DF2_PREWARM");
     static const bool on = (e == nullptr) || (std::atoi(e) != 0);
     return on;
 }
@@ -1321,6 +1331,108 @@ static inline bool df2_profile_evict(Engine& E, DFlash2Ctx& D, int K, bool use_g
 }
 
 // ============================================================================
+// One-Time Pre-Warm of All DFlash-2 Drafter & Context-Ingest Graphs + OwnDispatch Tapes
+// Eliminates lazy mid-decode hipGraphInstantiate/OwnDispatch snap spikes inside s.draft_ms.
+// ============================================================================
+static inline bool df2_prewarm_drafter_graphs(Engine& E, DFlash2Ctx& D, int max_df2, bool use_graph) {
+    if (!use_graph || !D.ready || !df2_prewarm_enabled()) return true;
+    const int cap_n = std::min(max_df2, std::min(15, gx_df2::kMaxBlock - 1));
+    if (cap_n < 1) return true;
+    // Fast short-circuit (< 5 us) on subsequent --serve requests once all tapes are warmed:
+    if (D.prewarmed_max_df2 >= cap_n && D.prewarmed_use_dvocab == D.use_dvocab) return true;
+
+    const bool has_pref1 = (!D.use_dvocab && D.prefix_rows > 0);
+    const int p_hi = has_pref1 ? 1 : 0;
+    const uint32_t hty = E.c[0].P.head_type;
+    const bool use_s50_head = df2_s50::df2_s50_on() &&
+                              (hty == gx::kT_Q6_K || hty == gx::kT_Q8_0 ||
+                               hty == gx::kT_Q5_K || hty == gx::kT_Q4_K);
+    const bool use_peer_graph = use_s50_head && df2_s50::df2_peer_graph_on() && !D.use_dvocab &&
+                                D.h_peer != nullptr && D.d_peer[0] != nullptr &&
+                                D.mod.s50_q8_ready && D.mod.d_emb0_map != nullptr &&
+                                D.mod.d_mask_rows_ref != nullptr && D.mod.d_s_map != nullptr &&
+                                D.mod.cfg.rank <= 512;
+    const bool od0_on = (E.od[0] && gx::own_dispatch_enabled());
+    const bool ctx_graph_on = (D.mod.h_ctx_pos_pin != nullptr && D.mod.d_ctx_pos_map != nullptr &&
+                               D.mod.d_ctx_pos != nullptr && df2_s50::df2_peer_graph_on());
+    const int ctx_max = std::min((int)tp2::kMaxT, gx_df2::kMaxBlock);
+
+    GXH(hipSetDevice(E.c[0].dev));
+    if (!D.evict.ready) {
+        const size_t fk_bytes = (size_t)D.mod.cfg.n_taps * (size_t)D.mod.cfg.H * sizeof(float);
+        if (D.d_tap_t1) GXH(hipMemsetAsync(D.d_tap_t1, 0, fk_bytes, E.st[0]));
+        if (D.d_tap_bt) GXH(hipMemsetAsync(D.d_tap_bt, 0, (size_t)tp2::kMaxT * fk_bytes, E.st[0]));
+        GXH(hipStreamSynchronize(E.st[0]));
+    }
+
+    if (ctx_graph_on) {
+        D.mod.reset_context();
+        if (D.d_tap_t1) {
+            for (int w = 0; w < 4; ++w) {
+                if (D.mod.ctx_exec[0][1]) gx_prepare_graph(E, 0, D.mod.ctx_exec[0][1]);
+                D.mod.ingest_context(D.d_tap_t1, 1, 0, E.st[0], true, E.od[0].get());
+                GXH(hipStreamSynchronize(E.st[0]));
+                if (D.mod.ctx_exec[0][1]) gx_prepare_graph(E, 0, D.mod.ctx_exec[0][1]);
+                if (D.mod.ctx_exec[0][1] && (!od0_on || E.od[0]->is_ready(D.mod.ctx_exec[0][1]))) break;
+            }
+        }
+        if (D.d_tap_bt) {
+            hipStream_t cst = D.ctx_st ? D.ctx_st : E.st[0];
+            gx::OwnDispatch* cod = D.ctx_st ? nullptr : E.od[0].get();
+            for (int n = 1; n <= ctx_max; ++n) {
+                const int max_w = (cod && od0_on) ? 4 : 1;
+                for (int w = 0; w < max_w; ++w) {
+                    if (cod && D.mod.ctx_exec[1][n]) gx_prepare_graph(E, 0, D.mod.ctx_exec[1][n]);
+                    D.mod.ingest_context(D.d_tap_bt, n, 0, cst, true, cod);
+                    GXH(hipStreamSynchronize(cst));
+                    if (cod && D.mod.ctx_exec[1][n]) gx_prepare_graph(E, 0, D.mod.ctx_exec[1][n]);
+                    if (D.mod.ctx_exec[1][n] && (!cod || !od0_on || cod->is_ready(D.mod.ctx_exec[1][n]))) break;
+                }
+            }
+        }
+    }
+
+    int32_t d_tmp[gx_df2::kMaxBlock];
+    float p_tmp[gx_df2::kMaxBlock];
+    for (int p = p_hi; p >= 0; --p) {
+        if (p == 1) {
+            D.high_pos[0] = -1000000; D.high_pos[1] = -1000000; D.high_pos[2] = -1000000;
+        } else {
+            D.high_pos[0] = 1; D.high_pos[1] = 2; D.high_pos[2] = 3;
+        }
+        for (int n = 1; n <= cap_n; ++n) {
+            if (use_peer_graph && D.round_exec[n][p] &&
+                (!od0_on || E.od[0]->is_ready(D.round_exec[n][p])) &&
+                (gx::ActiveSpec::kTP <= 1 || !E.od[1] || !D.peer_exec[n][p] || E.od[1]->is_ready(D.peer_exec[n][p]))) {
+                continue;
+            }
+            const int max_w = (use_peer_graph && od0_on) ? 4 : 1;
+            for (int w = 0; w < max_w; ++w) {
+                if (!df2_draft_block(E, D, 13, 5, n, d_tmp, p_tmp)) return false;
+                if (use_peer_graph && D.round_exec[n][p]) {
+                    gx_prepare_graph(E, 0, D.round_exec[n][p]);
+                    if (!od0_on || E.od[0]->is_ready(D.round_exec[n][p])) break;
+                }
+            }
+        }
+    }
+
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+    }
+    GXH(hipSetDevice(E.c[0].dev));
+    if (D.ctx_st) GXH(hipStreamSynchronize(D.ctx_st));
+    reset_state(E);
+    D.mod.reset_context();
+    D.high_pos[0] = -1000000; D.high_pos[1] = -1000000; D.high_pos[2] = -1000000;
+    pool_reset_stats(E);
+    D.prewarmed_max_df2 = cap_n;
+    D.prewarmed_use_dvocab = D.use_dvocab;
+    return true;
+}
+
+// ============================================================================
 // Main Speculative Decode Loop with DFlash-2 + SAM + 5-Sample Median EVICT + 23-bit DICE
 // ============================================================================
 static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<int64_t>& prompt,
@@ -1360,6 +1472,7 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
         if (!df2_profile_evict(E, D, max_draft, use_graph, lazy)) return false;
         if (pre_chunk_pf) pool_ovf_release(E);
     }
+    if (use_graph && !df2_prewarm_drafter_graphs(E, D, max_df2, use_graph)) return false;
 
     mtp::SpecStats s;
     auto clk = std::chrono::steady_clock::now();
@@ -1379,6 +1492,11 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
         const int32_t pt = (int32_t)prompt[(size_t)i];
         D.ngram.push(pt);
         df2_note_tok(D, pt, i);
+    }
+    if (use_sam && df2_prewarm_enabled()) {
+        // Pre-index all P prompt tokens before timed decode so Window 1's first D.ngram.query()
+        // does not execute 5*P splitmix64/hash inserts (~75 ms at 512K) inside s.draft_ms (0-ULP).
+        D.ngram.index_before(P);
     }
     const int win = D.mod.cfg.win;
     const int fk = D.mod.cfg.n_taps * D.mod.cfg.H;
@@ -1639,7 +1757,15 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
                 }
             }
         }
-        s.draft_ms += lap();
+#if defined(__linux__)
+        if (D_run > 0 && gx::nvmemoe::nvme_dyn_spec_active()) {
+            D_run = gx::nvmemoe::nvme_dyn_spec_cap_k(
+                D_run, K_df2, sam_used ? nullptr : probs, sam_used ? 0 : K_df2, ec_live.draft_ms);
+            if (D_run < tp2::kMaxT) use_burst_win = false;
+        }
+#endif
+        const double w_draft = lap();
+        s.draft_ms += w_draft;
         s.drafted += D_run;
 
         int a = 1;
@@ -2011,13 +2137,16 @@ static inline bool df2_spec_decode(Engine& E, DFlash2Ctx& D, const std::vector<i
                 else if (a < T / 2) { b_sam_streak = 0; b_cur_T = b_start_t; }
             }
             if (env_trace && win_idx <= 5) {
-                std::printf("[df2] win %d pos %d sam=%d D=%d a=%d p0=%.2f drafts=%d,%d,%d,%d vg=%d,%d,%d,%d\n",
-                            win_idx, pos, (int)sam_used, D_run, a, probs[0],
+                std::printf("[df2] win %d pos %d sam=%d D=%d a=%d dms=%.2f vms=%.2f p0=%.2f drafts=%d,%d,%d,%d vg=%d,%d,%d,%d\n",
+                            win_idx, pos, (int)sam_used, D_run, a, w_draft, w_ver, probs[0],
                             drafts[0], drafts[1], drafts[2], drafts[3],
                             vg[0], vg[1], vg[2], vg[3]);
             }
         }
         s.accepted += a;
+#if defined(__linux__)
+        gx::nvmemoe::nvme_dyn_spec_observe(D_run, a);
+#endif
         kv_pager_commit_pos(E, pos + a);
         pos += a;
         tok = tok_new;

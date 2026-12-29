@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a reproducible defect in gfx11-engine v0.2.1
+about: Report a reproducible defect in gfx11-engine v0.3.0
 title: ""
 labels: ""
 assignees: ""
@@ -8,7 +8,7 @@ assignees: ""
 
 ## Environment
 
-- **gfx11-engine commit / tag:** (output of `git rev-parse --short HEAD` or release tag, e.g. `v0.2.1`)
+- **gfx11-engine commit / tag:** (output of `git rev-parse --short HEAD` or release tag, e.g. `v0.3.0`)
 - **Build target:** `gfx11-qfn-tp2` (`build/test_tp2_fast`) / `gfx11-35b-tp2` (`build/test_q4_35b_tp2`) / `gfx11-35b-tp1` (`build/test_q4_35b_tp1`)
 - **Build command and variables:** `ROCM_PATH`, `GPU_ARCH`, `GX_BUILD_TARGET`
 - **GPU(s):** model and `gfx` target (`gfx1100` / `gfx1101` / `gfx1102`), VRAM size, PCIe link, ReBAR state
@@ -25,7 +25,7 @@ assignees: ""
 - **KV mode:** `fp16` / `int8` / `nvfp4`
 - **KV pager:** off / `--kv-auto <dir>` / `--kv-nvme-tier <dir>` / `--kv-dram-only`; `--kv-resident`, `--kv-dram-mib` if set
 - **Session store:** off / `--kv-cache-dir <dir>`; `--kv-ram-cache-*`, `--kv-cache-slots` if set
-- **Speculative / Ostinato / v0.2.x flags:** `--spec N`, `--dflash2`, `--ostinato`, `--burst`, `--max-batch N`, `--cuda-moe`, `--hip-moe`, `--cpu-moe-mmap`, sampling flags
+- **Speculative / Ostinato / v0.3.0 flags:** `--spec N`, `--dflash2`, `--ostinato`, `--max-batch N`, `--cuda-moe`, `--hip-moe`, `--nvme-moe`, `--kv-dc-box`, `--cpu-moe-mmap`, sampling flags
 - **Full command line (with any personal paths redacted):**
 
 ```sh
@@ -54,4 +54,4 @@ A clear description of the failure. Include exact error text (copy all `!! [pref
 
 ## Additional notes
 
-Architecture, distro, or configuration details that differ from the documented `v0.2.1` assumptions.
+Architecture, distro, or configuration details that differ from the documented `v0.3.0` assumptions.

@@ -20,29 +20,70 @@
 #include <string>
 #include <vector>
 #include "common/model_spec.hpp"
+#include "loader/nv1_spill_planner.hpp"
 
 namespace gx {
 namespace ost {
 
 static constexpr uint32_t kCalMagic   = 0x314C4345u;  // "ECL1"
 static constexpr uint32_t kStrpMagic  = 0x50525453u;  // "STRP" (Stage 3C offline expert-ranking profile)
+static constexpr uint32_t kCalFpMagic = 0x31305046u;  // "FP01" (optional backwards-compatible GGUF fingerprint footer)
 static constexpr uint32_t kCalVersion = 1u;
 static constexpr int      kMaxLayers  = gx::ActiveSpec::kLayers;
 static constexpr int      kNExperts   = gx::ActiveSpec::kNExperts;
 static constexpr int      kLocExp     = gx::ActiveSpec::kLocExp;
 static constexpr int      kTopK       = gx::ActiveSpec::kTopK;
 
+struct CalFpFooter {
+    uint32_t magic;         // kCalFpMagic ("FP01")
+    uint32_t version;       // 1
+    uint64_t gguf_fp;       // 64-bit FNV-1a fingerprint over TP-independent model/quant/shard metadata
+    uint64_t shard0_bytes;  // exact byte size of primary GGUF shard 0 (0 if unavailable)
+    uint32_t spec_nlayers;  // nlayers recorded
+    uint32_t spec_nexperts; // kNExperts recorded
+};
+static_assert(sizeof(CalFpFooter) == 32, "CalFpFooter must be 32 bytes");
+
+enum class CalFpStatus {
+    kMatch = 0,
+    kMismatch = 1,
+    kLegacyMissing = 2,
+};
+
+static inline uint64_t cal_fnv1a_init() { return 14695981039346656037ULL; }
+
+static inline uint64_t cal_fnv1a_bytes(uint64_t h, const void* data, size_t n) {
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static inline uint64_t cal_fnv1a_u64(uint64_t h, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; ++i) b[i] = (uint8_t)((v >> (8 * i)) & 0xFFu);
+    return cal_fnv1a_bytes(h, b, 8);
+}
+
 struct CalStats {
     int nlayers = kMaxLayers;
     uint64_t tokens = 0;
-    std::vector<uint64_t> hits;   // [nlayers * 512]
-    std::vector<uint32_t> coact;  // [nlayers * 512 * 512]
+    std::vector<uint64_t> hits;   // [nlayers * kNExperts]
+    std::vector<uint32_t> coact;  // [nlayers * kNExperts * kNExperts]
+    bool has_gguf_fp = false;
+    uint64_t gguf_fp = 0ull;
+    uint64_t shard0_bytes = 0ull;
 
     void init(int nl = kMaxLayers) {
         nlayers = nl;
         tokens = 0;
         hits.assign((size_t)nlayers * kNExperts, 0ull);
         coact.assign((size_t)nlayers * kNExperts * kNExperts, 0u);
+        has_gguf_fp = false;
+        gguf_fp = 0ull;
+        shard0_bytes = 0ull;
     }
 
     bool valid() const {
@@ -97,6 +138,16 @@ struct CalStats {
                     ok = (std::fwrite(z.data(), sizeof(uint32_t), z.size(), f) == z.size());
             }
         }
+        if (ok && has_gguf_fp) {
+            CalFpFooter ft{};
+            ft.magic = kCalFpMagic;
+            ft.version = 1u;
+            ft.gguf_fp = gguf_fp;
+            ft.shard0_bytes = shard0_bytes;
+            ft.spec_nlayers = (uint32_t)nlayers;
+            ft.spec_nexperts = (uint32_t)kNExperts;
+            ok = (std::fwrite(&ft, sizeof(CalFpFooter), 1, f) == 1);
+        }
         std::fclose(f);
         return ok;
     }
@@ -127,6 +178,17 @@ struct CalStats {
             const bool ok =
                 (std::fread(hits.data(), sizeof(uint64_t), hits.size(), f) == hits.size()) &&
                 (std::fread(coact.data(), sizeof(uint32_t), coact.size(), f) == coact.size());
+            if (ok) {
+                CalFpFooter ft{};
+                if (std::fread(&ft, sizeof(CalFpFooter), 1, f) == 1 &&
+                    ft.magic == kCalFpMagic && ft.version == 1u &&
+                    ft.spec_nlayers == (uint32_t)nlayers &&
+                    ft.spec_nexperts == (uint32_t)kNExperts) {
+                    has_gguf_fp = true;
+                    gguf_fp = ft.gguf_fp;
+                    shard0_bytes = ft.shard0_bytes;
+                }
+            }
             std::fclose(f);
             return ok;
         }
@@ -147,9 +209,17 @@ struct CalStats {
                 std::fclose(f);
                 return false;
             }
+            CalFpFooter ft{};
+            const bool got_ft = (std::fread(&ft, sizeof(CalFpFooter), 1, f) == 1 &&
+                                 ft.magic == kCalFpMagic && ft.version == 1u &&
+                                 ft.spec_nlayers == (uint32_t)nl &&
+                                 ft.spec_nexperts == (uint32_t)kNExperts);
             std::fclose(f);
             nlayers = nl;
             tokens = (uint64_t)n_ranked;
+            has_gguf_fp = got_ft;
+            gguf_fp = got_ft ? ft.gguf_fp : 0ull;
+            shard0_bytes = got_ft ? ft.shard0_bytes : 0ull;
             hits.assign((size_t)nl * kNExperts, 0ull);
             coact.clear();
             coact.shrink_to_fit();
@@ -193,6 +263,17 @@ struct CalStats {
     }
 };
 
+static inline CalFpStatus check_cal_gguf_fp(const CalStats& cal, uint64_t expected_fp,
+                                            uint64_t expected_shard0_bytes) {
+    if (!cal.has_gguf_fp) return CalFpStatus::kLegacyMissing;
+    if (cal.gguf_fp != expected_fp) return CalFpStatus::kMismatch;
+    if (cal.shard0_bytes != 0ull && expected_shard0_bytes != 0ull &&
+        cal.shard0_bytes != expected_shard0_bytes) {
+        return CalFpStatus::kMismatch;
+    }
+    return CalFpStatus::kMatch;
+}
+
 struct Ep2Plan {
     int nlayers = 0;
     bool use_maxcut = false;
@@ -208,7 +289,9 @@ struct Ep2Plan {
     double max_hit_skew_pct = 0.0;   // worst per-layer |sum_r0 - sum_r1| / sum_all * 100
 };
 
-// Build identity parity plan: global e -> rank (e & 1), local_slot (e >> 1).
+// Build identity plan:
+//   TP == 2: global e -> rank (e & 1), local_slot (e >> 1)
+//   TP == 1: global e -> rank 0, local_slot e (kLocExp == kNExperts)
 static inline Ep2Plan make_identity_ep2(int nlayers) {
     Ep2Plan P;
     P.nlayers = nlayers;
@@ -219,17 +302,27 @@ static inline Ep2Plan make_identity_ep2(int nlayers) {
     for (int L = 0; L < nlayers; ++L) {
         for (int e = 0; e < kNExperts; ++e) {
             P.ex_map[(size_t)L * kNExperts + e] = (uint16_t)e;
-            P.inv_map[e & 1][(size_t)L * kLocExp + (e >> 1)] = e;
+            if constexpr (gx::ActiveSpec::kTP == 1) {
+                P.inv_map[0][(size_t)L * kLocExp + e] = e;
+                P.inv_map[1][(size_t)L * kLocExp + e] = e;
+            } else {
+                P.inv_map[e & 1][(size_t)L * kLocExp + (e >> 1)] = e;
+            }
         }
     }
     return P;
 }
 
 // Balanced 2-way Max-Cut per layer via greedy init + Kernighan-Lin 2-swap local search.
-// `sort_hot_first`: if true, within each (L, rank) assign local_slot 0..255 in descending `hits`
+// On TP == 1 (single card, kLocExp == kNExperts), returns the identity single-card plan directly.
+// `sort_hot_first`: if true, within each (L, rank) assign local_slot 0..kLocExp-1 in descending `hits`
 // order; if false, preserve ascending global ID order.
 static inline Ep2Plan solve_ep2_maxcut(const CalStats& cal, bool sort_hot_first = true) {
     Ep2Plan P = make_identity_ep2(cal.nlayers);
+    if constexpr (gx::ActiveSpec::kTP == 1) {
+        (void)sort_hot_first;
+        return P;
+    } else {
     if (!cal.valid() || !cal.has_coact()) return P;
     P.use_maxcut = true;
 
@@ -445,13 +538,16 @@ static inline Ep2Plan solve_ep2_maxcut(const CalStats& cal, bool sort_hot_first 
     P.parity_cut_frac = (total_edges_all > 0.0) ? (parity_cut_all / total_edges_all) : 0.0;
     P.maxcut_cut_frac = (total_edges_all > 0.0) ? (maxcut_cut_all / total_edges_all) : 0.0;
     // Exact identity: E[(n0 - n1)^2] = K^2 - 4 * E[cut_edges_per_token]
-    // Since each token has K*(K-1)/2 = 45 total pairs, E[cut_edges] = 45 * cut_frac.
-    const double par_v = std::max(0.0, 100.0 - 180.0 * P.parity_cut_frac);
-    const double mc_v  = std::max(0.0, 100.0 - 180.0 * P.maxcut_cut_frac);
+    // Since each token has K*(K-1)/2 total pairs, 4 * E[cut_edges] = 2 * K * (K - 1) * cut_frac.
+    const double k2  = (double)kTopK * (double)kTopK;
+    const double k2e = 2.0 * (double)kTopK * (double)(kTopK - 1);
+    const double par_v = std::max(0.0, k2 - k2e * P.parity_cut_frac);
+    const double mc_v  = std::max(0.0, k2 - k2e * P.maxcut_cut_frac);
     P.parity_rms_imbal = std::sqrt(par_v);
     P.maxcut_rms_imbal = std::sqrt(mc_v);
     P.max_hit_skew_pct = max_skew;
     return P;
+    }
 }
 
 struct OstinatoPoolPlan {
@@ -482,7 +578,8 @@ struct OstinatoPoolPlan {
 static inline OstinatoPoolPlan solve_ostinato_pool(int rank, int nlayers,
                                                    const std::vector<int64_t>& lstride,
                                                    int64_t budget_bytes, const Ep2Plan& ep2,
-                                                   const CalStats& cal, int min_per_layer = 8) {
+                                                   const CalStats& cal, int min_per_layer = 8,
+                                                   double makespan_alpha_override = -1.0) {
     OstinatoPoolPlan O;
     O.nlayers = nlayers;
     O.init_loc.assign((size_t)nlayers * kLocExp, 0);
@@ -536,34 +633,98 @@ static inline OstinatoPoolPlan solve_ostinato_pool(int rank, int nlayers,
         }
     }
 
-    // 2. Global cross-layer knapsack by hit density `hits / stride_bytes`
-    struct Item {
-        double density;
-        uint64_t hits;
-        int L;
-        int li;
-    };
-    std::vector<Item> items;
-    items.reserve((size_t)nlayers * kLocExp);
-    for (int L = 0; L < nlayers; ++L) {
-        const double inv_sz = 1.0 / (double)lstride[(size_t)L];
-        for (int li = 0; li < kLocExp; ++li) {
-            if (is_res[(size_t)L * kLocExp + li]) continue;
-            const uint64_t h = loc_hits[(size_t)L * kLocExp + li];
-            items.push_back({(double)h * inv_sz, h, L, li});
+    // 2. Global cross-layer VRAM placement:
+    //    - alpha == 0.0 (default when GX_V03_NV1_ALLOC=0): exact legacy hit-density `hits / lstride[L]` knapsack.
+    //    - alpha > 0.0 (v0.3.0-NV1 1B, default 0.35 when GX_V03_NV1_ALLOC=1 or GX_OST_MAKESPAN_ALPHA):
+    //      straggler-aware iterative greedy makespan solver weighting each layer by rem_host_mass[L]^alpha
+    //      to prevent VRAM starvation on Q8_0-promoted heavy layers (L2, L4, L30, L46, L47).
+    const double alpha = (makespan_alpha_override >= 0.0)
+                             ? std::clamp(makespan_alpha_override, 0.0, 2.0)
+                             : gx::nv1::ost_makespan_alpha();
+    if (alpha > 0.0) {
+        std::vector<std::vector<int>> stk((size_t)nlayers);
+        std::vector<size_t> ptr((size_t)nlayers, 0u);
+        std::vector<double> rem_host_mass((size_t)nlayers, 0.0);
+        std::vector<double> mass_pow((size_t)nlayers, 1.0);
+        for (int L = 0; L < nlayers; ++L) {
+            auto& v = stk[(size_t)L];
+            v.reserve((size_t)kLocExp);
+            double rm = 0.0;
+            const double st = (double)lstride[(size_t)L];
+            for (int li = 0; li < kLocExp; ++li) {
+                if (is_res[(size_t)L * kLocExp + li]) continue;
+                v.push_back(li);
+                rm += ((double)loc_hits[(size_t)L * kLocExp + li] + 0.5) * st;
+            }
+            std::sort(v.begin(), v.end(), [&](int a, int b) {
+                const uint64_t ha = loc_hits[(size_t)L * kLocExp + a];
+                const uint64_t hb = loc_hits[(size_t)L * kLocExp + b];
+                return ha != hb ? ha > hb : a < b;
+            });
+            rem_host_mass[(size_t)L] = rm;
+            mass_pow[(size_t)L] = std::pow(std::max(1.0, rm), alpha);
         }
-    }
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-        if (a.density != b.density) return a.density > b.density;
-        if (a.hits != b.hits) return a.hits > b.hits;
-        if (a.L != b.L) return a.L < b.L;
-        return a.li < b.li;
-    });
-    for (const Item& it : items) {
-        const int64_t st = lstride[(size_t)it.L];
-        if (st <= rem) {
-            is_res[(size_t)it.L * kLocExp + it.li] = 1u;
+        while (true) {
+            int best_L = -1;
+            int best_li = -1;
+            uint64_t best_h = 0ull;
+            double best_sc = -1.0;
+            for (int L = 0; L < nlayers; ++L) {
+                if (ptr[(size_t)L] >= stk[(size_t)L].size()) continue;
+                const int64_t st = lstride[(size_t)L];
+                if (st > rem) continue;
+                const int li = stk[(size_t)L][ptr[(size_t)L]];
+                const uint64_t h = loc_hits[(size_t)L * kLocExp + li];
+                const double sc = ((double)h / (double)st) * mass_pow[(size_t)L];
+                if (best_L < 0 ||
+                    sc > best_sc ||
+                    (sc == best_sc && (h > best_h ||
+                                       (h == best_h && (L < best_L ||
+                                                        (L == best_L && li < best_li)))))) {
+                    best_L = L;
+                    best_li = li;
+                    best_h = h;
+                    best_sc = sc;
+                }
+            }
+            if (best_L < 0) break;
+            const int64_t st = lstride[(size_t)best_L];
+            is_res[(size_t)best_L * kLocExp + best_li] = 1u;
             rem -= st;
+            rem_host_mass[(size_t)best_L] = std::max(
+                0.0, rem_host_mass[(size_t)best_L] - ((double)best_h + 0.5) * (double)st);
+            mass_pow[(size_t)best_L] = std::pow(std::max(1.0, rem_host_mass[(size_t)best_L]), alpha);
+            ++ptr[(size_t)best_L];
+        }
+    } else {
+        struct Item {
+            double density;
+            uint64_t hits;
+            int L;
+            int li;
+        };
+        std::vector<Item> items;
+        items.reserve((size_t)nlayers * kLocExp);
+        for (int L = 0; L < nlayers; ++L) {
+            const double inv_sz = 1.0 / (double)lstride[(size_t)L];
+            for (int li = 0; li < kLocExp; ++li) {
+                if (is_res[(size_t)L * kLocExp + li]) continue;
+                const uint64_t h = loc_hits[(size_t)L * kLocExp + li];
+                items.push_back({(double)h * inv_sz, h, L, li});
+            }
+        }
+        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+            if (a.density != b.density) return a.density > b.density;
+            if (a.hits != b.hits) return a.hits > b.hits;
+            if (a.L != b.L) return a.L < b.L;
+            return a.li < b.li;
+        });
+        for (const Item& it : items) {
+            const int64_t st = lstride[(size_t)it.L];
+            if (st <= rem) {
+                is_res[(size_t)it.L * kLocExp + it.li] = 1u;
+                rem -= st;
+            }
         }
     }
 

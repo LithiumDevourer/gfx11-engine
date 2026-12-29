@@ -8,7 +8,7 @@ This project implements its own inference engine. Its model loaders, quantizatio
   - Project: https://github.com/ggml-org/llama.cpp
   - GGUF specification: https://github.com/ggml-org/ggml/blob/master/docs/gguf.md
   - License: MIT (GGML / llama.cpp)
-- **Unsloth dynamic quants** — `UD-Q4_K_XL` quantization scheme and model cards (HuggingFace Unsloth).
+- **Unsloth dynamic quants** — `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL` (including Unsloth v3.5 `UD-Q4_K_XL`) quantization schemes and model cards (HuggingFace Unsloth).
   - Project: https://github.com/unslothai/unsloth
   - `Qwen4-35B-A3B-GGUF`: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
 - **Qwen4-family model releases** — `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` weights and reference architecture definitions. Model weights are not distributed with this repository.
@@ -23,6 +23,8 @@ This project implements its own inference engine. Its model loaders, quantizatio
 - **Strata / Strata-rdna3** — inference engine used as a comparison point and reference for QFN/Qwen4 support.
   - `nicejunjie/Strata-rdna3`: https://github.com/nicejunjie/Strata-rdna3
   - Upstream Strata: https://github.com/Niko1221/Strata
+- **Pyroclast (`AlienTekOrigin/Pyroclast`)** — Rust/HIP AMD RDNA3/RDNA4 inference engine used as a Host RAM / VRAM comparison point.
+  - Project: https://github.com/AlienTekOrigin/Pyroclast
 - **Crimson (Maggus407/Crimson)** — Vulkan/GLSL single-card `Qwen4-35B-A3B` engine, listed for benchmark comparisons.
   - Project: https://github.com/Maggus407/Crimson
 - **llama.cpp (ROCm and Vulkan backends)** — comparison baseline and source of quant-format compatibility.
@@ -37,6 +39,7 @@ This project implements its own inference engine. Its model loaders, quantizatio
 ## Drafters and speculative decoding
 
 - **`DFlash-2`** — block-diffusion drafter architecture and checkpoints (Inco AI / RadixArk releases).
+  - Paper: arXiv:2602.06036. https://arxiv.org/abs/2602.06036
   - Blog: https://inco.ai/blog/dflash2/
   - `QFN` DFlash-2: https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2 · https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF
   - `Qwen4-35B-A3B` DFlash-2: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
@@ -47,10 +50,27 @@ This project implements its own inference engine. Its model loaders, quantizatio
 ## Papers and technical references
 
 - **Ostinato** — *Low-Latency CPU–GPU MoE Inference for Local Agents.* arXiv:2611.11533. https://arxiv.org/abs/2611.11533
+- **Self-Sampling Guess-Verify-Refine (`GVR`)** — Cheng et al. *Self-Sampling Guess-Verify-Refine: Fast and Exact Top-K Selection for Long-Context Sparse Attention.* arXiv:2612.38217. https://arxiv.org/abs/2612.38217
+- **Early Reduction for Multi-GPU TP Hybrid Inference** — Samuel. *Hiding the MoE All-Reduce Behind the CPU Experts: Early Reduction for Multi-GPU Tensor-Parallel Hybrid Inference.* arXiv:2612.28329. https://arxiv.org/abs/2612.28329
+- **DC-Box** — *Dual-Channel Exact Bounding-Box KV Indexing for Sparse Long-Context Attention.* arXiv:2612.17084. https://arxiv.org/abs/2612.17084
+- **Tideway** — *Temporal Top-K Sparse KV Overlap & Delta-Page Fetching.* arXiv:2611.14848. https://arxiv.org/abs/2611.14848 · https://github.com/Afterglow231/Tideway
+- **FlatCake** — *Flat Extent-Aligned SSD KV Layout & Coalesced P2P Gather.* arXiv:2610.38355. https://arxiv.org/abs/2610.38355
+- **SSD-LLaMA** — *Layer-Wise Sequential SSD Weight Streaming.* arXiv:2609.18110. https://arxiv.org/abs/2609.18110
+- **HybriMoE** — *Makespan-Equalized CPU–GPU–SSD MoE Scheduling.* arXiv:2504.05897. https://arxiv.org/abs/2504.05897
+- **DualPath** — *Dual-Channel NVMe Ingress & I/O Pacing.* arXiv:2602.21548. https://arxiv.org/abs/2602.21548
+- **FlashQLA** — Xi Lin, Chengruidong Zhang, Huiqiang Jiang, Xiao Li, Zekun Wang, Junda Feng, et al. *FlashQLA: Efficient Context Parallelism for Gated DeltaNet.* arXiv:2611.32039. https://arxiv.org/abs/2611.32039
+- **StateQuant** — Minseok Shin. *Joint KV-Cache and Recurrent-State Quantization in Hybrid Linear-Attention LLMs.* arXiv:2611.38968. https://arxiv.org/abs/2611.38968
+- **EVICT** — Lehan Pan, Ziyang Tao, Xiao Wang, Zhimeng Zhao, Meng Wang, Yanyong Zhang. *Making Every Verified Token Count: Adaptive Verification for MoE Speculative Decoding.* arXiv:2605.00342. https://arxiv.org/abs/2605.00342
+- **SAM Decoding** — *Suffix Automaton Lossless Speculative Decoding.* arXiv:2411.10666. https://arxiv.org/abs/2411.10666
+- **SuffixDecoding** — *Extreme Speculative Decoding for Emerging AI Applications.* arXiv:2411.04975. https://arxiv.org/abs/2411.04975
 - **HybridSpec** — *Throughput-Aware Speculative Decoding for Hybrid GDN–MoE Models.* arXiv:2611.04055. https://arxiv.org/abs/2611.04055
 - **TreeWY** — *Speculative Verification for Gated DeltaNet Hybrids.* arXiv:2608.20961. https://arxiv.org/abs/2608.20961
 - **DICE** — *Speculative Decoding Is Less Speculative Than You Think.* arXiv:2611.27891. https://arxiv.org/abs/2611.27891
 - **Tail-Replay** — *Escaping the Curse of Linear Attention in Prefix Caching for Hybrid LLMs.* arXiv:2608.30310. https://arxiv.org/abs/2608.30310
+- **Fleet** — Chowdhary et al. *Fleet: Hierarchical Task-based Abstraction for Megakernels on Multi-Die GPUs.* arXiv:2604.15379. https://arxiv.org/abs/2604.15379
+- **μSmith** — Yaoyao Ding, Qidong Su, Baorun Mu, Yang Hu, Zihao Ye, Caitlin Wang, et al. *μSmith: An Agentic Factory for the Fastest Specialized LLM Serving Engines.* arXiv:2612.02898. https://arxiv.org/abs/2612.02898
+- **Moebius** — Shaoyu Wang, Yizhuo Liang, Jaeyong Song, Chong Li, Seo Jin Park. *Moebius: Serving Mixture-of-Expert Models with Seamless Runtime Parallelism Switch.* arXiv:2606.26607. https://arxiv.org/abs/2606.26607
+- **SSD-backed sparse KV cache design references** — **Tutti** (*Making SSD-Backed KV Cache Practical for Long-Context LLM Serving*, arXiv:2605.03375), **HiSparse** (*Scaling Sparse-Attention Decoding with Hierarchical KV Cache Management*, arXiv:2608.07009), **Gandalf** (*Increasing Flash Storage Lifetime for KV Cache Offloading*, arXiv:2610.30791), and **FlashOffloading** (*Low-Latency KV Cache Offloading for Long-Context LLM Serving*, arXiv:2611.07542).
 - **FlashAttention** — Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, Christopher Ré. *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness.* NeurIPS 2022. https://arxiv.org/abs/2205.14135
 - **Speculative decoding** — Yaniv Leviathan, Matan Kalman, Yossi Matias. *Fast Inference from Transformers via Speculative Decoding.* ICML 2023. https://arxiv.org/abs/2211.17192
 - **Speculative sampling** — Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau, Laurent Sifre, John Jumper. *Accelerating Large Language Model Decoding with Speculative Sampling.* 2023. https://arxiv.org/abs/2302.01318

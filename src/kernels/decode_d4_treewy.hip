@@ -56,6 +56,7 @@ __global__ void k_ple_conv_tree_b(const __half* __restrict__ w,
                                   const float* __restrict__ xn_t,
                                   const float* __restrict__ gated_t,
                                   float* __restrict__ R_t, TreeDesc tree) {
+    GX_KACQ();
     static constexpr int kD = Spec::kD;
     for (int c = (int)(threadIdx.x + blockIdx.x * blockDim.x); c < kD;
          c += (int)(blockDim.x * gridDim.x)) {
@@ -152,6 +153,7 @@ __device__ __forceinline__ float gdn_conv4_dot(float w0, float w1, float w2, flo
 template <typename Spec>
 __global__ void k_gdn_conv_tree_b(Args P, TreeDesc tree, const float* __restrict__ qkv_t,
                                   float* __restrict__ y_t) {
+    GX_KACQ();
     const float* w = (const float*)P.lay[0].conv;
     for (int c = (int)(threadIdx.x + blockIdx.x * blockDim.x); c < Spec::kGdnQkvLoc;
          c += (int)(blockDim.x * gridDim.x)) {
@@ -184,6 +186,7 @@ k_gdn_ssm_tree_b(Args P, TreeDesc tree, const float* __restrict__ mixed_t,
                  const float* __restrict__ z_t, const float* __restrict__ y_t,
                  float* __restrict__ ssm_o_t, float* __restrict__ bo_t,
                  const float* __restrict__ ssm_src) {
+    GX_KACQ();
     static constexpr int HD = Spec::kGdnHeadDim;
     static constexpr int RN = HD / NW;
     static constexpr int kKOff = Spec::kLocQkHeads * HD;
@@ -375,6 +378,7 @@ static inline void launch_gdn_tree_b(const Args& P, TreeDesc tree, const float* 
 template <typename Spec>
 __global__ void k_qsa_prep_tree_b(Args P, float* __restrict__ qg_t, float* __restrict__ kv_t,
                                   const int* __restrict__ pos_t) {
+    GX_KACQ();
     static constexpr int HD = Spec::kQsaHeadDim;
     static constexpr int KVH = Spec::kLocKvHeads;
     const int b = (int)blockIdx.x;
@@ -454,6 +458,7 @@ __global__ void k_idx_k_append_tree_b(TreeDesc tree, const float* __restrict__ k
                                       float* __restrict__ dead, const float* __restrict__ tail,
                                       __half* __restrict__ leaf_pool,
                                       const int* __restrict__ pos_t) {
+    GX_KACQ();
     static constexpr int kD = Spec::kIdxDim;
     static_assert(kD == 128, "k_idx_k_append_tree_b expects kIdxDim == 128");
     const int tid = (int)threadIdx.x;
@@ -519,6 +524,7 @@ __global__ void k_idx_score_tree_b(TreeDesc tree, const __half* __restrict__ poo
                                    const __half* __restrict__ leaf_pool,
                                    const float* __restrict__ q_t, int nbmax,
                                    const int* __restrict__ pos_t, float* __restrict__ score_t) {
+    GX_KACQ();
     static constexpr int kH = Spec::kIdxHeads;
     static constexpr int kD = Spec::kIdxDim;
     static_assert(kH == 4 && kD == 128, "k_idx_score_tree_b expects 4 heads x 128 dim");
@@ -603,6 +609,7 @@ __global__ void k_qsa_attn_split_tree_b(Args P, const float* __restrict__ qg_t,
                                         const int* __restrict__ idx_sel_t,
                                         const int* __restrict__ idx_nsel_t,
                                         float* __restrict__ qsa_part_b) {
+    GX_KACQ();
     static constexpr int HD = Spec::kQsaHeadDim;
     static constexpr int kQgStride = 2 * HD;
     static constexpr float kScale = 0.0625f;

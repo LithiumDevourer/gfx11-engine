@@ -1291,12 +1291,19 @@ k_dec_idx_sel2_finish(const float* __restrict__ score_base,
     }
 }
 
+#include "kernels/decode_v03_gvr_qsa.hip"
+
 template <typename Spec>
 static inline bool launch_idx_select_1blk(const float* score_base, int nbmax, int width,
                                           const int* pos_t, int* sel_base, int* nsel_t,
                                           int T, int sel_stride, hipStream_t s) {
     if (!(w6c_mask() & 2) || T < 1) return false;
     const int max_nb = (T == 1) ? kW6c1BlkMaxNbT1 : kW6c1BlkMaxNbBatch;
+    if (v03_qsa_gvr::t1b_enabled(nbmax, max_nb)) {
+        if (v03_qsa_gvr::launch_idx_select_gvr_v03<Spec>(
+                score_base, nbmax, width, pos_t, sel_base, nsel_t, T, sel_stride, s))
+            return true;
+    }
     if (nbmax <= max_nb) {
         k_idx_select_1blk_w6c<Spec><<<T, 256, 0, s>>>(
             score_base, nbmax, width, pos_t, sel_base, nsel_t, sel_stride);

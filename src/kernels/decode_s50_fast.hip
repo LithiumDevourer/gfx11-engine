@@ -7,7 +7,7 @@
 // Included inside `namespace gx::tp2` at the end of `src/kernels/tp2_tier2_t1.hip`.
 //
 // Runtime toggles (all default ON for `Spec::kEmbd <= 2048` [35B], OFF for QFN):
-//   `GX_S50_MASK`  (default 31 on 35B, 0 on QFN; bit 5 [32] opt-in 32-split QSA):
+//   `GX_S50_MASK`  (default 63 on 35B, 0 on QFN; all bits 0..5 ON by default on 35B):
 //     bit 0 (1):  HC (default FP32 0-ULP `GX_S50_A8HC=0`; opt-in rev2 8-slice A8 HC `GX_S50_A8HC=1`,
 //                 0 `k_hc_rms` launches, 0 new VRAM allocs reusing xn/hc_xn, 0 atomics, <=8.2 KB LDS).
 //     bit 1 (2):  Q8H16 dense GEMVs (256-thr 1-row/warp raw-u16 + block-uniform SWZ for K=2048; KTILE TB>=9)
@@ -16,7 +16,7 @@
 //     bit 3 (8):  Routed MoE (`ld32B_a2_nt`, `KqPack` 8 VGPRs; default 0-ULP FP32 `dot_kq_f32` GU+Down +
 //                 T=1 Win-Only N=16 AR + Q6_K sdot4 `lm_head` [4.85e-5 128-tok KLD, 0 router feedback]).
 //     bit 4 (16): T=2..16 fast 35B batch suite (comb_ar_2d + parallel down_part fold + TP=1 do_hcw + Win-Only N=16 AR).
-//     bit 5 (32): Opt-in 128-Block 4-Head-Group Prefetched 32-Split GQA-8 Shared-KV QSA (default OFF for 0-ULP 40L parity).
+//     bit 5 (32): 16-Split NH=4 Head-Group GQA-8 Shared-KV QSA (default ON in mask 63 on 35B; clear bit 5 to disable).
 //   `GX_S50_A8HC`  (default 0 on 35B = 0-ULP FP32 HC; 1 = rev2 8-slice A8 HC opt-in).
 //   `GX_S50_Q8MOE` (4-bit mask, default 4 on 35B: bit0=Q8_GU [OFF], bit1=Q8_DOWN [OFF],
 //                   bit2=Q8_HEAD [ON -> Q6_K sdot4 lm_head, 4.85e-5 128-tok KLD], bit3=SHARD_SH [OFF];
@@ -3599,6 +3599,7 @@ __global__ void __launch_bounds__(256, (TB <= 8) ? 4 : 2)
 k_moe_gu_2d_q8_s50(S50ExDesc D, const gxi::BlockQ8_1* __restrict__ bq_t, float* __restrict__ hbuf,
                    const int* __restrict__ uniq_li, const unsigned* __restrict__ umask,
                    const int* __restrict__ uslot, const int* __restrict__ ucount) {
+    GX_KACQ();
     static constexpr int kEmbd = Spec::kEmbd, kFfn = Spec::kFfn, kTopK = Spec::kTopK, kNbs = kEmbd >> 5;
     static_assert(kNbs == 64, "k_moe_gu_2d_q8_s50 expects kEmbd=2048");
     const int u = (int)blockIdx.y;
@@ -3689,6 +3690,7 @@ __global__ void __launch_bounds__(256, 4)
 k_moe_down_2d_q8_s50(S50ExDesc D, const float* __restrict__ hbuf, float* __restrict__ down_part,
                      const int* __restrict__ uniq_li, const unsigned* __restrict__ umask,
                      const int* __restrict__ uslot, const int* __restrict__ ucount) {
+    GX_KACQ();
     static constexpr int kEmbd = Spec::kEmbd, kFfn = Spec::kFfn, kTopK = Spec::kTopK;
     static_assert(kFfn == 512 && (kEmbd % 32) == 0 && TB <= 8, "k_moe_down_2d_q8_s50 geometry");
     const int u = (int)blockIdx.y;
@@ -3746,6 +3748,7 @@ k_moe_gu_2d_emitq8_s50(S50ExDesc D, const gxi::BlockQ8_1* __restrict__ bq_t,
                        gxi::BlockQ8_1* __restrict__ hq8,
                        const int* __restrict__ uniq_li, const unsigned* __restrict__ umask,
                        const int* __restrict__ uslot, const int* __restrict__ ucount) {
+    GX_KACQ();
     static constexpr int kEmbd = Spec::kEmbd, kFfn = Spec::kFfn, kTopK = Spec::kTopK, kNbs = kEmbd >> 5;
     static_assert(kFfn == 512 && TB >= 9 && TB <= 16, "k_moe_gu_2d_emitq8_s50 geometry");
     const int u = (int)blockIdx.y;
@@ -3842,6 +3845,7 @@ k_moe_down_2d_nold_q8_s50(S50ExDesc D, const gxi::BlockQ8_1* __restrict__ hq8,
                           float* __restrict__ down_part,
                           const int* __restrict__ uniq_li, const unsigned* __restrict__ umask,
                           const int* __restrict__ uslot, const int* __restrict__ ucount) {
+    GX_KACQ();
     static constexpr int kEmbd = Spec::kEmbd, kFfn = Spec::kFfn, kTopK = Spec::kTopK;
     static_assert(kFfn == 512 && (kEmbd % 32) == 0 && TB >= 9 && TB <= 16, "k_moe_down_2d_nold_q8_s50");
     const int u = (int)blockIdx.y;
@@ -4105,7 +4109,7 @@ __global__ void __launch_bounds__(256, 2)
 k_moe_pers_fp32_s50(S50ExDesc D, const float* __restrict__ mixed, float* __restrict__ hbuf,
                     float* __restrict__ down_part, const int* __restrict__ uniq_li,
                     const unsigned* __restrict__ umask, const int* __restrict__ uslot,
-                    const int* __restrict__ ucount) {
+                    const int* __restrict__ ucount, int v03_nt = 0) {
     GX_KACQ();
     static constexpr int kEmbd = Spec::kEmbd, kFfn = Spec::kFfn, kTopK = Spec::kTopK;
     static constexpr int kNgu = kFfn / 8;     // 64
@@ -4378,8 +4382,9 @@ static inline bool launch_moe_pers_pair_s50(int gt, int dt, const S50ExDesc& D,
         } else if (gt == (int)gx::kT_Q5_K) {
             if (dt == (int)gx::kT_Q5_K) { GX_S50_PERS_CALL(kT_Q5_K, kT_Q5_K); }
             if (dt == (int)gx::kT_Q6_K) { GX_S50_PERS_CALL(kT_Q5_K, kT_Q6_K); }
-        } else if (gt == (int)gx::kT_Q6_K && dt == (int)gx::kT_Q6_K) {
-            GX_S50_PERS_CALL(kT_Q6_K, kT_Q6_K);
+        } else if (gt == (int)gx::kT_Q6_K) {
+            if (dt == (int)gx::kT_Q6_K) { GX_S50_PERS_CALL(kT_Q6_K, kT_Q6_K); }
+            if (dt == (int)gx::kT_Q8_0) { GX_S50_PERS_CALL(kT_Q6_K, kT_Q8_0); }
         } else if (gt == (int)gx::kT_Q8_0 && dt == (int)gx::kT_Q8_0) {
             GX_S50_PERS_CALL(kT_Q8_0, kT_Q8_0);
         }
@@ -5045,29 +5050,38 @@ static inline bool launch_head_q6k_q8_s50(const void* W, const float* mixed_t,
     return false;
 }
 
-// §50.4 Phase B.3: 0-ULP FP32 Streaming Q8_0 lm_head for QFN (`K_DIM=2560`, `TB=1..8`, `GX_KACQ()`!)
-// Replaces slow `gx::gemv_kernel<8u>` (1.29 ms T=1 + OwnDispatch NONZERO=2) and `u32_a2`-split
-// `k_head_q8_nt_b` (1.87 ms T=7) with 128-bit `aligned(4)` `ld32B_a2_nt` -> ~0.46/0.55 ms, 0-ULP `T=1 == T=2..8`!
+// §50.4 Phase B.3 + v0.3.0 UD3.5: 0-ULP FP32 Streaming Q8_0 lm_head (`K_DIM=2048` TB=1..16 for 35B,
+// `K_DIM=2560` TB=1..8 for QFN, `GX_KACQ()`!). Replaces slow `gx::gemv_kernel<8u>` (OwnDispatch NONZERO)
+// and split 2x `k_head_q8_nt_b<8>` with single-walk 128-bit `aligned(4)` `ld32B_a2_nt`, 0-ULP `T=1 == T=2..16`!
+static inline bool s50_head_on() {
+    static const bool on = []() {
+        const char* e = std::getenv("GX_S50_HEAD");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
+}
+
 template <int TB, int K_DIM = 2560>
 __global__ void __launch_bounds__(256, 4)
 k_head_q8_f32_s50(const uint8_t* __restrict__ W, const float* __restrict__ x_t,
                   float* __restrict__ y, int64_t M) {
     GX_KACQ();
-    static_assert(K_DIM == 2560, "k_head_q8_f32_s50 targets QFN K=2560");
+    static_assert(K_DIM == 2048 || K_DIM == 2560, "k_head_q8_f32_s50 targets K=2048 (35B) or K=2560 (QFN)");
+    static constexpr int kNSb = K_DIM >> 5;           // 64 (35B) or 80 (QFN)
+    static constexpr int kNRd = (kNSb + 31) >> 5;     // 2  (35B) or 3  (QFN)
     const int wid = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31u);
     const int64_t row = (int64_t)blockIdx.x * 8 + wid;
     if (row >= M) return;
-    const uint8_t* wr = W + (size_t)row * (size_t)((K_DIM >> 5) * 34);
-    // §50.4 B.4 fix1: Non-unrolled 3-round single-KqPack streaming + per-t sched_barrier(0)
-    // prevents LLVM from hoisting all TB*32 x_t loads simultaneously (was 256 VGPR + 31 spills at TB=8;
-    // now <= 64 VGPR / 4 WGs/CU, 0 spills, 0 LDS, 0-ULP exact `(d0 + d1) + d2`, T=1 == T=2..8!).
+    const uint8_t* wr = W + (size_t)row * (size_t)(kNSb * 34);
+    // Non-unrolled kNRd-round single-KqPack streaming + per-t sched_barrier(0) prevents LLVM from
+    // hoisting all TB*32 x_t loads simultaneously: 0 spills, 0 LDS, 0-ULP exact `T=1 == T=2..16`!
     float acc[TB];
 #pragma unroll
     for (int t = 0; t < TB; ++t) acc[t] = 0.0f;
 #pragma unroll 1
-    for (int rd = 0; rd < 3; ++rd) {
+    for (int rd = 0; rd < kNRd; ++rd) {
         const int64_t sb = (int64_t)lane + (int64_t)rd * 32;
-        if (sb < 80) {
+        if (kNRd * 32 == kNSb || sb < kNSb) {
             KqPack p;
             load_kq_i8<(int)gx::kT_Q8_0>(wr, sb, p);
             const int64_t xo = sb << 5;
@@ -5089,12 +5103,13 @@ k_head_q8_f32_s50(const uint8_t* __restrict__ W, const float* __restrict__ x_t,
 template <typename Spec, int TB>
 static inline bool launch_head_q8_f32_s50(const void* W, const float* mixed_t,
                                           float* logits_t, int64_t M, hipStream_t s) {
-    if constexpr (Spec::kEmbd == 2560 && TB >= 1 && TB <= 8) {
-        static const bool qfn_hd_on = []() {
-            const char* e = std::getenv("GX_S50_HEAD");
-            return e == nullptr || e[0] != '0';
-        }();
-        if (!qfn_hd_on) return false;
+    if constexpr (Spec::kEmbd == 2048 && TB >= 1 && TB <= 16) {
+        if (!(s50_mask<Spec>() & 8) || !s50_head_on()) return false;
+        k_head_q8_f32_s50<TB, 2048><<<(int)((M + 7) / 8), 256, 0, s>>>(
+            (const uint8_t*)W, mixed_t, logits_t, M);
+        return true;
+    } else if constexpr (Spec::kEmbd == 2560 && TB >= 1 && TB <= 8) {
+        if (!s50_head_on()) return false;
         k_head_q8_f32_s50<TB, 2560><<<(int)((M + 7) / 8), 256, 0, s>>>(
             (const uint8_t*)W, mixed_t, logits_t, M);
         return true;

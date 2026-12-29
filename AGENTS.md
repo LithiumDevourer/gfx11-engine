@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.2.1` as released under MIT.
+Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.3.0` as released under MIT.
 
 ## 1. Repo map and build targets
 
@@ -68,7 +68,7 @@ Run these before any GPU work. Stop and report if a check fails instead of worki
    Pass `--model <path>` (single `.gguf`, shard-1 `*-00001-of-0000N.gguf` with auto-discovery up to 8 shards, or a model dir). A unique sibling `*ngram*.gguf` PLE shard is auto-discovered when the main shard lacks `per_layer_token_embd.weight`; otherwise pass `--ngram <path>`. `GX_MODEL_S1`/`GX_MODEL_S2` remains an explicit two-shard env override, while `--pack` is disabled in public builds (exits `2` and prompts for `--model`). Confirm the files and their hashes match the intended checkpoint before benchmarking.
 
 5. **NVMe KV tier path**
-   `--kv-auto <dir>` (alias `--kv-nvme-tier`) and `--kv-cache-dir <dir>` are opt-in and off by default, and they coexist in `v0.2.1`. Before enabling, confirm a dedicated non-OS directory on an `ext4`/`xfs` data NVMe with at least 4 GiB free and a sensible `--kv-cache-max-gib`:
+   `--kv-auto <dir>` (alias `--kv-nvme-tier`) and `--kv-cache-dir <dir>` are opt-in and off by default, and they coexist in `v0.3.0`. Before enabling, confirm a dedicated non-OS directory on an `ext4`/`xfs` data NVMe with at least 4 GiB free and a sensible `--kv-cache-max-gib`:
    ```sh
    df -h /mnt/nvme_scratch/gfx11-kv
    findmnt -T /mnt/nvme_scratch/gfx11-kv -o SOURCE,FSTYPE
@@ -189,4 +189,4 @@ These were measured and rejected on RDNA3; re-testing them without new evidence 
 
 ## 6. Benchmarks and claims
 
-Follow [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The `v0.2.0` dataset (92 new trials + 261 carried-forward `v0.1.2` baseline trials) passed fixed-seed DICE parity, `0` `io_err`, `0` `dup_writes`, `0` new `dmesg gcvm`, `SPILL_SUM == 82`, and `STRAY_NON_AVX512_SYMS == 0`. Do not invent numbers. Competitor throughput on identical hardware is not yet measured; those cells remain `[TBD]`, while competitor host RAM / VRAM is measured in Suite G. Any change that intends to alter a published number needs pre/post raw logs, `MAXRSS`, peak VRAM, and the exact CLI command. Comparisons must run on identical hardware, identical model files, and identical sampling settings against the same competitor builds (`Carnelian`, `Strata-rdna3`, `Crimson`, `llama.cpp` ROCm/Vulkan).
+Follow [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The `v0.3.0` dataset (228 new recorded rows + carried-forward `v0.2.0`/`v0.2.1` untouched-subsystem rows) passed fixed-seed DICE parity, `0` `io_err`, `0` `dup_writes`, `0` new `dmesg gcvm`, `SPILL_SUM == 82`, and `STRAY_NON_AVX512_SYMS == 0`. Do not invent numbers. Competitor throughput on identical hardware is not yet measured; those cells remain `[TBD]`, while competitor host RAM / VRAM is measured in Suite G (`Strata-rdna3`, `Carnelian`, `Pyroclast 0.6.3`). Any change that intends to alter a published number needs pre/post raw logs, `MAXRSS`, peak VRAM, and the exact CLI command. Comparisons must run on identical hardware, identical model files, and identical sampling settings against the same competitor builds (`Carnelian`, `Strata-rdna3`, `Pyroclast`, `Crimson`, `llama.cpp` ROCm/Vulkan).

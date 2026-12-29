@@ -690,6 +690,8 @@ struct Args {
     const gx_bp4::Bp4LmHead* bp4;
     int bp4_greedy;
 };
+static_assert(sizeof(Args) == 1120 && alignof(Args) == 8,
+              "v0.3.0 Wave-A invariant: sizeof(Args) must remain byte-identical to v0.2.1");
 
 // Roadmap v6 Phase 4 (§54, v0.2.1): Multi-slot state descriptor for continuous batching
 // (--max-batch B, 1 <= B <= 8). Kept strictly outside `Args` so sizeof(Args) and all B==1 /

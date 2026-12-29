@@ -1,14 +1,6 @@
 # Roadmap
 
-> **Draft — not shipped in `v0.2.1`.** Everything under "Planned" is future work and subject to change. For what is shipped and verified today, see [README.md](../README.md), [CHANGELOG.md](../CHANGELOG.md), and [BENCHMARKS.md](BENCHMARKS.md).
-
-## Planned for `v0.3.0`
-
-- **Improved NVMe weight streaming & makespan-aware Ostinato allocation.** Rework Tier-4 NVMe MoE spilling with `RssAnon`-anchored DDR5 budgeting, shadow-under-DDR5 Tier-4 eviction, a retained/ephemeral `MTYPE_UC` VRAM cache paired with a bounded anonymous-RAM hot-promotion ring (`T35HotRing`), and auto-gated scan-resistant layer-wise streaming Tier-4 prefill.
-- **High-throughput sparse NVMe KV paging (`NV-KV+`).** Replace per-token KV pager doorbells with batched window-union paging, zero-sync spilled prefill over zero-copy `HipFile` P2P, temporal hot-tail delta-page protection, and MoE-first `3.0 GiB` auto KV-RAM partitioning so long-context KV overflow does not evict warm DDR5 MoE weights.
-- **Long-context decode & prefill uplift.** Stateless single-pass Self-Sampling `GVR` sparse top-k indexing (decode + prefill), early FP32 P2P MoE all-reduce overlap behind cold-tier execution (with automatic per-layer Tier-4 NVMe bypass), and `DFlash-2` drafter graph pre-warming + prompt n-gram pre-indexing.
-- **Opt-in `DC-Box` exact bounding-box KV indexer.** Calibration-free NVMe KV block indexer for future MLA / dense-GQA model families without a native `QSAIndexer` (strictly opt-in via `--qsa-indexer 0 --kv-dc-box`, verified against sparse argmax fidelity, long-context passkey recall, and `DIFF=0`).
-- **Unsloth Dynamic 3.5 GGUF & single-XTX (`TP=1`) polish.** Fixed `TP=1` Ostinato calibration and placement, automatic backwards-compatible `.cal` GGUF fingerprint verification and mismatch warnings, a 0-ULP streaming `Q8_0` `lm_head` fastpath + `(Q6_K, Q8_0)` persistent MoE pair, and Zen 4 AVX-512 `Q8_0` `2row` CPU MoE.
+> **Draft — not shipped in `v0.3.0`.** Everything under "Planned" is future work and subject to change. For what is shipped and verified today, see [README.md](../README.md), [CHANGELOG.md](../CHANGELOG.md), and [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Planned for `v0.3.5`
 
@@ -42,7 +34,15 @@ Model-family additions are best-effort and may land incrementally across future 
 - **Next-generation speculative drafting (`DFly-2` & tier-biased cold pruning).** Zero-KV sparse MoE drafting (`DFly-2`) reusing target sparse KV latents, plus confidence-gated cold-tier pruning so outer speculative tokens do not saturate NVMe queues.
 - **Build & prefill backlog.** Multi-TU build split (`src/main.hip` + retiring superseded intermediate kernels to cut build time) and opt-in offline pre-packed `W4A4` prefill.
 
-## Recently shipped (`v0.2.0` / `v0.2.1`)
+## Recently shipped (`v0.3.0`)
+
+- Improved Tier-4 NVMe weight streaming & makespan-aware Ostinato allocation (`RssAnon`-anchored DDR5 budgeting, shadow-under-DDR5 Tier-4 eviction, retained/ephemeral `MTYPE_UC` VRAM cache + `T35HotRing`, and auto-gated scan-resistant layer-wise streaming Tier-4 prefill)
+- High-throughput sparse Tier-3 NVMe KV paging (`NV-KV+`: batched window-union paging, zero-sync spilled prefill over zero-copy `HipFile` P2P, Tideway hot-tail delta protection, and MoE-first `3.0 GiB` auto KV-RAM partitioning)
+- Long-context decode & prefill uplift (Self-Sampling `GVR` sparse top-k indexing in decode + prefill, early FP32 P2P MoE all-reduce overlap with automatic per-layer Tier-4 NVMe bypass, and `DFlash-2` drafter graph pre-warming + prompt n-gram pre-indexing)
+- Opt-in `DC-Box` exact bounding-box KV indexer (`--qsa-indexer 0 --kv-dc-box`)
+- Unsloth Dynamic 3.5 GGUF & single-XTX (`TP=1`) polish (fixed `TP=1` Ostinato calibration/placement, `"FP01"` `.cal` GGUF fingerprinting, 0-ULP streaming `Q8_0` `lm_head` + `(Q6_K, Q8_0)` persistent MoE pair, and Zen 4 AVX-512 `Q8_0` `2row` CPU MoE)
+
+## Earlier (`v0.2.0` / `v0.2.1`)
 
 - Non-P2P AMD HIP static expert sidecar (`--hip-moe`, `build/libgx_hip_moe.so`) in `v0.2.1`
 - Zero-copy `mmap` cold experts (`--cpu-moe-mmap`) for lower host RAM on large models/quants

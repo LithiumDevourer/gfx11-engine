@@ -737,6 +737,8 @@ static bool upload_card(Engine& E, Card& C, int nlayers) {
                     const uint64_t sc_sl = std::max<uint64_t>(qsl, (uint64_t)gx::tp2::kMaxT);
                     idx_vram = (uint64_t)B * qsl * ((nb + 1ull) * 256ull + 2048ull) +
                                (sc_sl * nb + qsl * 2056ull) * 4ull;
+                } else if (gx::tp2::dc_box::enabled()) {
+                    idx_vram = gx::tp2::dc_box::estimate_vram_bytes<gx::ActiveSpec>(kv_max);
                 }
                 const uint64_t slot_state_bytes =
                     ((uint64_t)gx::ActiveSpec::kLayers * ((uint64_t)kGdnQkvLoc * 4ull + (uint64_t)kLocVHeads * 16384ull) +
@@ -968,6 +970,14 @@ static bool upload_card(Engine& E, Card& C, int nlayers) {
     } else {
         P.idx_on = 0;
         P.idx_blocks = (P.kv_max > 0 ? P.kv_max : (int)gx::tp2::kMaxPos) / 4 + 1;
+        if (gx::tp2::dc_box::enabled()) {
+            const int dc_kv_max = (P.kv_max > 0) ? P.kv_max : (int)gx::tp2::kMaxPos;
+            const int dc_vpg = (P.kv_pager.ring != nullptr) ? P.kv_pager.vram_pages : 0;
+            if (!gx::tp2::dc_box::alloc_rank(P.rank, C.dev, dc_kv_max, dc_vpg)) {
+                std::printf("!! rank %d dc-box indexer alloc FAILED (kv_max=%d)\n", P.rank, dc_kv_max);
+                return false;
+            }
+        }
     }
     P.router_ids = up_arr<int>(kTopK, "router_ids");
     P.n_local = up_arr<int>(1, "n_local");
@@ -1671,6 +1681,7 @@ static void reset_state(Engine& E) {
             GXH(hipMemset(P.idx_sel, 0, slots * 2056 * 4));
             GXH(hipMemset(P.idx_nsel, 0, slots * 4));
         }
+        gx::tp2::dc_box::reset_rank(r, E.c[r].dev);
         const int z = 0;
         GXH(hipMemcpy(P.cur_pos, &z, 4, hipMemcpyHostToDevice));
         GXH(hipMemset(P.ar_round, 0, (size_t)gx::tp2::kArMaxBlocks * 4));
@@ -2100,8 +2111,13 @@ static inline void kv_pager_commit_pos(Engine& E, int cpos) {
 }
 
 static inline void kv_pager_rewind_pos(Engine& E, int new_pos) {
-    (void)E;
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        if (gx::tp2::dc_box::enabled() && E.c[r].P.idx_on == 0 && gx::tp2::dc_box::rank_ready(r) &&
+            new_pos > 0 && (new_pos & (gx::tp2::dc_box::kPageToks - 1)) != 0) {
+            GXH(hipSetDevice(E.c[r].dev));
+            gx::tp2::dc_box::launch_rewind_all<gx::ActiveSpec>(E.c[r].P, new_pos, E.st[r]);
+            GXH(hipStreamSynchronize(E.st[r]));
+        }
         if (g_kv_pager[r] != nullptr) g_kv_pager[r]->rewind_committed_pos(new_pos);
     }
 }
@@ -2166,6 +2182,7 @@ static inline void kv_pager_shutdown_all() {
         g_kv_pager[r] = nullptr;
     }
     gx::tp2::w6c_idx::dec_sel2_free_all();
+    gx::tp2::dc_box::free_all();
 }
 
 static bool run_token_graph(Engine& E, int64_t tok, int pos, RunOut* out) {
@@ -3534,6 +3551,7 @@ static bool rollback_capture_a(Engine& E, int a) {
             tp2_rollback_b(Pa[r].data(), a, E.c[r].lay_dev, E.c[r].lay_h.data(),
                            E.c[r].conv_base, E.c[r].ssm_base, E.c[r].bs, E.st[r]);
         }
+        gx::tp2::dc_box::launch_rollback_all<gx::ActiveSpec>(E.c[r].P, E.c[r].bs.pos, a, E.st[r]);
         GXH(hipStreamEndCapture(E.st[r], &g_rbgraph_t[a][r]));
         size_t nn = 0;
         GXH(hipGraphGetNodes(g_rbgraph_t[a][r], nullptr, &nn));
@@ -3769,6 +3787,10 @@ static bool run_rollback_tree_fast(Engine& E, gx::tp2::d4_tree::PathDesc path) {
                     c->E->c[r].ssm_base, c->E->c[r].P.kc, c->E->c[r].P.vc, c->E->c[r].bs,
                     c->E->st[r]))
                 return hipErrorInvalidValue;
+            if (c->path.a > 0 && c->path.a <= 8) {
+                gx::tp2::dc_box::launch_rollback_all<gx::ActiveSpec>(
+                    c->E->c[r].P, c->E->c[r].bs.pos + c->path.idx[c->path.a - 1], 1, c->E->st[r]);
+            }
             e = hipMemcpyAsync(c->ep_slot, c->E->c[r].P.errflag, 4, hipMemcpyDeviceToHost,
                                c->E->st[r]);
             if (e == hipSuccess) e = hipStreamSynchronize(c->E->st[r]);
@@ -3786,6 +3808,10 @@ static bool run_rollback_tree_fast(Engine& E, gx::tp2::d4_tree::PathDesc path) {
                 g_snap[r], E.c[r].P, path, E.c[r].lay_dev, E.c[r].conv_base, E.c[r].ssm_base,
                 E.c[r].P.kc, E.c[r].P.vc, E.c[r].bs, E.st[r]))
             return false;
+        if (path.a > 0 && path.a <= 8) {
+            gx::tp2::dc_box::launch_rollback_all<gx::ActiveSpec>(
+                E.c[r].P, E.c[r].bs.pos + path.idx[path.a - 1], 1, E.st[r]);
+        }
     }
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         GXH(hipSetDevice(E.c[r].dev));
@@ -3850,6 +3876,7 @@ static bool run_rollback_fast(Engine& E, int a, bool use_graph) {
                                     E.c[r].conv_base, E.c[r].ssm_base, E.c[r].bs, E.st[r]))
                     return false;
             }
+            gx::tp2::dc_box::launch_rollback_all<gx::ActiveSpec>(E.c[r].P, E.c[r].bs.pos, a, E.st[r]);
         }
     }
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
@@ -3924,6 +3951,7 @@ static bool batch_rb_diag(Engine& E, const int64_t* toks, int T, int a, int fill
                                 E.c[r].conv_base, E.c[r].ssm_base, E.c[r].bs, E.st[r]))
                 return false;
         }
+        gx::tp2::dc_box::launch_rollback_all<gx::ActiveSpec>(E.c[r].P, E.c[r].bs.pos, a, E.st[r]);
         GXH(hipStreamSynchronize(E.st[r]));
     }
     for (int r = 0; r < 1; ++r) {
@@ -4007,6 +4035,7 @@ static bool batch_rollback(Engine& E, const int64_t* toks, int T, int a, int fil
                                 E.c[r].conv_base, E.c[r].ssm_base, E.c[r].bs, E.st[r]))
                 return false;
         }
+        gx::tp2::dc_box::launch_rollback_all<gx::ActiveSpec>(E.c[r].P, E.c[r].bs.pos, a, E.st[r]);
         GXH(hipStreamSynchronize(E.st[r]));
     }
     E.hist.resize((size_t)(pos0 + a));   // the rejected suffix never happened
@@ -5411,6 +5440,73 @@ static void ar_prof_dump(Engine& E) {
 // ---------------------------------------------------------------- Ã‚Â§45.1 Ostinato / Max-Cut EP2
 #include "loader/ostinato_ep2.hpp"
 static gx::ost::CalStats g_ost_cal;    // calibration statistics (empty until loaded/recorded)
+static uint64_t g_model_gguf_fp = 0ull;
+static uint64_t g_model_shard0_bytes = 0ull;
+
+static uint64_t compute_model_gguf_fingerprint(const Engine& E, int nlayers, uint64_t* shard0_bytes_out) {
+    uint64_t h = gx::ost::cal_fnv1a_init();
+    h = gx::ost::cal_fnv1a_bytes(h, "GXCALFP1", 8);
+    // TP-independent model geometry so a .cal generated on TP=2 matches TP=1 for the exact same GGUF.
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)gx::ActiveSpec::kLayers);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)gx::ActiveSpec::kEmbd);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)gx::ActiveSpec::kFfn);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)gx::ActiveSpec::kNExperts);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)gx::ActiveSpec::kTopK);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)gx::ActiveSpec::kVocab);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)nlayers);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)E.tok_emb.type);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)E.c[0].P.head_type);
+    h = gx::ost::cal_fnv1a_u64(h, (uint64_t)E.ple_type);
+
+    const gx::Shard* sh0 = E.shards.owner("token_embd.weight");
+    if (!sh0 && E.shards.n > 0) sh0 = E.shards.s[0];
+    const uint64_t s0b = sh0 ? sh0->file_bytes() : 0ull;
+    if (shard0_bytes_out) *shard0_bytes_out = s0b;
+    h = gx::ost::cal_fnv1a_u64(h, s0b);
+    if (sh0 && sh0->base() && s0b > 0ull) {
+        const size_t nhead = (s0b < 65536ull) ? (size_t)s0b : 65536u;
+        h = gx::ost::cal_fnv1a_bytes(h, sh0->base(), nhead);
+    }
+
+    for (int L = 0; L < nlayers && L < (int)E.c[0].lay.size(); ++L) {
+        const LayerBlob& bl = E.c[0].lay[(size_t)L];
+        h = gx::ost::cal_fnv1a_u64(h, (uint64_t)bl.ex_gt);
+        h = gx::ost::cal_fnv1a_u64(h, (uint64_t)bl.ex_ut);
+        h = gx::ost::cal_fnv1a_u64(h, (uint64_t)bl.ex_dt);
+        h = gx::ost::cal_fnv1a_u64(h, (uint64_t)bl.ex_gb);
+        h = gx::ost::cal_fnv1a_u64(h, (uint64_t)bl.ex_ub);
+        h = gx::ost::cal_fnv1a_u64(h, (uint64_t)bl.ex_db);
+        char nm[64];
+        std::snprintf(nm, sizeof nm, "blk.%d.ffn_gate_exps.weight", L);
+        const gx::Shard* sl = E.shards.owner(nm);
+        h = gx::ost::cal_fnv1a_u64(h, sl ? sl->file_bytes() : 0ull);
+    }
+    return h;
+}
+
+static void report_cal_gguf_fp(const char* tag, const std::string& path, const gx::ost::CalStats& cal) {
+    const gx::ost::CalFpStatus st =
+        gx::ost::check_cal_gguf_fp(cal, g_model_gguf_fp, g_model_shard0_bytes);
+    if (st == gx::ost::CalFpStatus::kMatch) {
+        std::printf("  [cal-fp] %s GGUF match OK (fp=0x%016llx, shard0=%llu B)\n",
+                    tag, (unsigned long long)g_model_gguf_fp, (unsigned long long)g_model_shard0_bytes);
+    } else if (st == gx::ost::CalFpStatus::kMismatch) {
+        std::printf("!! WARNING [cal-fp]: %s '%s' GGUF fingerprint MISMATCH "
+                    "(cal=0x%016llx shard0=%llu B vs model=0x%016llx shard0=%llu B) -- "
+                    "stale/upgraded GGUF or wrong quant! Re-run --cal-text / --cal-experts to refresh.\n",
+                    tag, path.c_str(), (unsigned long long)cal.gguf_fp, (unsigned long long)cal.shard0_bytes,
+                    (unsigned long long)g_model_gguf_fp, (unsigned long long)g_model_shard0_bytes);
+        std::fprintf(stderr, "!! WARNING [cal-fp]: %s '%s' GGUF fingerprint MISMATCH "
+                             "(cal=0x%016llx shard0=%llu B vs model=0x%016llx shard0=%llu B) -- "
+                             "stale/upgraded GGUF or wrong quant! Re-run --cal-text / --cal-experts to refresh.\n",
+                     tag, path.c_str(), (unsigned long long)cal.gguf_fp, (unsigned long long)cal.shard0_bytes,
+                     (unsigned long long)g_model_gguf_fp, (unsigned long long)g_model_shard0_bytes);
+    } else {
+        std::printf("  [cal-fp] note: %s '%s' has no GGUF fingerprint footer (legacy v1 .cal); "
+                    "re-run --cal-text / --cal-experts if this GGUF was upgraded.\n",
+                    tag, path.c_str());
+    }
+}
 static gx::ost::Ep2Plan g_ep2;         // balanced Max-Cut permutation (identity by default)
 static bool g_ost_on = false;          // --ostinato: variable per-layer VRAM residency
 static std::string g_ost_path;         // --ostinato <cal>
@@ -5683,6 +5779,11 @@ static void pool_save_session_cal(int nlayers) {
         }
     }
     out.tokens += added / (uint64_t)std::max(1, (int)gx::ActiveSpec::kTopK);
+    if (g_model_gguf_fp != 0ull) {
+        out.has_gguf_fp = true;
+        out.gguf_fp = g_model_gguf_fp;
+        out.shard0_bytes = g_model_shard0_bytes;
+    }
     if (out.save(g_cal_save_session)) {
         std::printf("  [cal-session] saved merged profile (%llu session hits) -> %s\n",
                     (unsigned long long)added, g_cal_save_session.c_str());
@@ -9222,6 +9323,7 @@ static int gxcm_one(uint32_t type, int64_t K, int nrows, int nact, int isa_mode)
     double nd = 0.0, na = 0.0, da = 0.0, ns = 0.0, ds = 0.0, ng = 0.0, dgy = 0.0;
     double ma_h = 0.0, ma_s = 0.0, ma_g = 0.0, hmax = 0.0, gmax = 0.0;
     int t1_bit_diffs = 0;
+    int bdiff_2row = 0;
     bool host_ref = true;
     for (int rr = 0; rr < nrows; ++rr) {
         const uint8_t* row = rows.data() + (size_t)rr * (size_t)rb;
@@ -9238,6 +9340,23 @@ static int gxcm_one(uint32_t type, int64_t K, int nrows, int nact, int isa_mode)
                 if (u1 != un) ++t1_bit_diffs;
             }
         }
+#if defined(__x86_64__)
+        if (isa_mode == 2 && nact == 1 && (rr & 1) == 1 &&
+            (type == gx::kT_Q4_K || type == gx::kT_Q8_0)) {
+            const uint8_t* r0p = rows.data() + (size_t)(rr - 1) * (size_t)rb;
+            const uint8_t* r1p = row;
+            float y1_0 = 0.0f, y2_0 = 0.0f, y2_1 = 0.0f;
+            const float* p1[1] = {ax[0]};
+            run_backend(r0p, p1, 1, &y1_0);
+            if (type == gx::kT_Q4_K) gx::cpumoe::dot_2row_q4_k_avx512_t1<false>(r0p, r1p, (int)K, ax[0], y2_0, y2_1);
+            else                     gx::cpumoe::dot_2row_q8_0_avx512_t1<false>(r0p, r1p, (int)K, ax[0], y2_0, y2_1);
+            uint32_t a0 = 0, b0 = 0, a1 = 0, b1 = 0;
+            std::memcpy(&a0, &y1_0, 4);  std::memcpy(&b0, &y2_0, 4);
+            std::memcpy(&a1, &av[0], 4); std::memcpy(&b1, &y2_1, 4);
+            if (a0 != b0) ++bdiff_2row;
+            if (a1 != b1) ++bdiff_2row;
+        }
+#endif
         for (int a = 0; a < nact; ++a) {
             float abs_unused = 0.0f;
             hh[(size_t)a] = 0.0f;
@@ -9279,14 +9398,14 @@ static int gxcm_one(uint32_t type, int64_t K, int nrows, int nact, int isa_mode)
     const double cos_a = (nd > 1e-30 && na > 1e-30) ? da / (std::sqrt(nd) * std::sqrt(na)) : 0.0;
     const double cos_s = (nd > 1e-30 && ns > 1e-30) ? ds / (std::sqrt(nd) * std::sqrt(ns)) : 0.0;
     const bool ok = cos_g >= 0.9999999 && ma_g <= 1e-4 * (1.0 + gmax) &&
-                    ma_avx_scalar <= 1e-4 * (1.0 + gmax) && t1_bit_diffs == 0 &&
+                    ma_avx_scalar <= 1e-4 * (1.0 + gmax) && t1_bit_diffs == 0 && bdiff_2row == 0 &&
                     (!host_ref || (cos_a >= 0.9999999 && cos_s >= 0.9999999 &&
                                    ma_h <= 1e-4 * (1.0 + hmax) && ma_s <= 1e-4 * (1.0 + hmax)));
     const char* tag = (isa_mode == 2) ? "avx512" : ((isa_mode == 1) ? "avx2" : "scalar");
     std::printf("  cpu-moe type %-2u K=%-5lld nact=%d: cos(%s-gpu)=%.9f "
-                "maxabs(%s-gpu)=%.3e %s-vs-scalar=%.3e t1_bdiff=%d%s  %s\n",
+                "maxabs(%s-gpu)=%.3e %s-vs-scalar=%.3e t1_bdiff=%d 2row_bdiff=%d%s  %s\n",
                 type, (long long)K, nact, tag, cos_g, tag, ma_g, tag,
-                ma_avx_scalar, t1_bit_diffs, host_ref ? "" : " (host dot n/a)", ok ? "ok" : "FAIL");
+                ma_avx_scalar, t1_bit_diffs, bdiff_2row, host_ref ? "" : " (host dot n/a)", ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -9387,6 +9506,62 @@ static int gxcm_run(int dev_id = 0) {
                         bn[i], per_gu, per_dn, per_gu + per_dn);
         }
     }
+#if defined(__x86_64__)
+    if (use512) {
+        const uint32_t bt2[] = {gx::kT_Q4_K, gx::kT_Q8_0};
+        const char* bn2[] = {"Q4_K", "Q8_0"};
+        std::printf("-- cpu-moe 35B 1row vs 2row (gate+up 2x512x2048 + down 2048x512, AVX-512, 1 thread) --\n");
+        for (size_t i = 0; i < sizeof(bt2) / sizeof(bt2[0]); ++i) {
+            const uint32_t ty = bt2[i];
+            auto bench_pair = [&](int K, int nrows, double& us1, double& us2) {
+                const size_t rb = (size_t)gx::row_bytes(ty, K);
+                std::vector<uint8_t> rows((size_t)nrows * rb, 0x11);
+                std::vector<float> ax((size_t)K, 0.01f);
+                const float* axp[1] = {ax.data()};
+                volatile float sink = 0.0f;
+                auto run1 = [&]() {
+                    float acc = 0.0f;
+                    for (int r = 0; r < nrows; ++r) {
+                        float o = 0.0f;
+                        gx::cpumoe::dot_row_avx512(rows.data() + (size_t)r * rb, K, ty, axp, 1, &o);
+                        acc += o;
+                    }
+                    sink = acc;
+                };
+                auto run2 = [&]() {
+                    float acc = 0.0f;
+                    for (int r = 0; r < nrows; r += 2) {
+                        const uint8_t* p0 = rows.data() + (size_t)r * rb;
+                        const uint8_t* p1 = p0 + rb;
+                        float o0 = 0.0f, o1 = 0.0f;
+                        if (ty == gx::kT_Q4_K) gx::cpumoe::dot_2row_q4_k_avx512_t1<false>(p0, p1, K, ax.data(), o0, o1);
+                        else                   gx::cpumoe::dot_2row_q8_0_avx512_t1<false>(p0, p1, K, ax.data(), o0, o1);
+                        acc += o0 + o1;
+                    }
+                    sink = acc;
+                };
+                for (int w = 0; w < 2; ++w) { run1(); run2(); }
+                const int reps = 8;
+                const auto a0 = std::chrono::steady_clock::now();
+                for (int rep = 0; rep < reps; ++rep) run1();
+                const auto a1 = std::chrono::steady_clock::now();
+                for (int rep = 0; rep < reps; ++rep) run2();
+                const auto a2 = std::chrono::steady_clock::now();
+                (void)sink;
+                us1 = std::chrono::duration<double, std::micro>(a1 - a0).count() / (double)reps;
+                us2 = std::chrono::duration<double, std::micro>(a2 - a1).count() / (double)reps;
+            };
+            double gu1 = 0.0, gu2 = 0.0, dn1 = 0.0, dn2 = 0.0;
+            bench_pair(2048, 128, gu1, gu2);
+            bench_pair(512, 256, dn1, dn2);
+            const double pgu1 = (gu1 / 128.0) * 1024.0, pgu2 = (gu2 / 128.0) * 1024.0;
+            const double pdn1 = (dn1 / 256.0) * 2048.0, pdn2 = (dn2 / 256.0) * 2048.0;
+            std::printf("  %-5s GU: 1row %5.1f -> 2row %5.1f us (%+.1f%%) | DN: 1row %5.1f -> 2row %5.1f us (%+.1f%%)\n",
+                        bn2[i], pgu1, pgu2, 100.0 * (pgu2 - pgu1) / pgu1,
+                        pdn1, pdn2, 100.0 * (pdn2 - pdn1) / pdn1);
+        }
+    }
+#endif
     std::printf("-- cpu-moe unit gate: %s (%d failing cases) --\n", bad == 0 ? "PASS" : "FAIL", bad);
     return bad == 0 ? 0 : 1;
 }
@@ -9420,39 +9595,42 @@ static int s45_cal_run(Engine& E, const std::string& path, int maxtok, gx::ost::
 // 45.1-fix: the metric is per token: for every (token, layer) sample, n0 = #selected experts on
 // GPU0, and the routing cost is max(n0, 10-n0) -- not max(summed hits per layer).
 static std::vector<int> g_bal_lay;   // one entry per stored token
-static std::vector<int> g_bal_ids;   // 10 global expert ids per stored token
+static std::vector<int> g_bal_ids;   // kTopK global expert ids per stored token
 static void s45_bal_tap(int L, const int* ids, int nt) {
+    constexpr int K = gx::ActiveSpec::kTopK;
     for (int t = 0; t < nt; ++t) {
         g_bal_lay.push_back(L);
-        for (int k = 0; k < 10; ++k) g_bal_ids.push_back(ids[(size_t)t * 10 + (size_t)k]);
+        for (int k = 0; k < K; ++k) g_bal_ids.push_back(ids[(size_t)t * K + (size_t)k]);
     }
 }
 static void s45_balance_print(const gx::ost::CalStats& cal) {
     (void)cal;
+    constexpr int K = gx::ActiveSpec::kTopK;
     const size_t ntok = g_bal_lay.size();
     double sp = 0.0, sm = 0.0;
     int wp = 0, wm = 0;
     for (size_t i = 0; i < ntok; ++i) {
         const int L = g_bal_lay[i];
         int n0p = 0, n0m = 0;
-        for (int k = 0; k < 10; ++k) {
-            const int e = g_bal_ids[i * 10 + (size_t)k];
+        for (int k = 0; k < K; ++k) {
+            const int e = g_bal_ids[i * K + (size_t)k];
             if ((e & 1) == 0) ++n0p;
             const int m = g_ep2.use_maxcut
                               ? (int)g_ep2.ex_map[(size_t)L * gx::ost::kNExperts + (size_t)e]
                               : e;
             if ((m & 1) == 0) ++n0m;
         }
-        const int mp = std::max(n0p, 10 - n0p);
-        const int mm = std::max(n0m, 10 - n0m);
+        const int mp = std::max(n0p, K - n0p);
+        const int mm = std::max(n0m, K - n0m);
         sp += (double)mp;
         sm += (double)mm;
         wp = std::max(wp, mp);
         wm = std::max(wm, mm);
     }
+    const size_t nlay = (size_t)std::max(1, g_nlayers);
     std::printf("held-out balance (per token): %zu samples over %zu tokens, "
                 "mean E[max(n0,n1)] parity %.3f -> maxcut %.3f, worst %d -> %d\n",
-                ntok, ntok / 48, ntok ? sp / (double)ntok : 0.0, ntok ? sm / (double)ntok : 0.0,
+                ntok, ntok / nlay, ntok ? sp / (double)ntok : 0.0, ntok ? sm / (double)ntok : 0.0,
                 wp, wm);
 }
 
@@ -9505,6 +9683,8 @@ static void gx_print_usage(const char* argv0) {
         "  --kv-nvme-tier <dir>   Alias for --kv-auto <dir>\n"
         "  --kv-dram-only         VRAM + unpaged Tier-2 DRAM KV (0 SSD wear; bounded DramLru if small --kv-dram-mib)\n"
         "  --kv-dram-mib <M>      Per-card DRAM-LRU capacity in MiB (auto-sized from MemAvailable when omitted)\n"
+        "  --kv-dc-box            Enable opt-in DC-Box exact bounding-box KV indexer when QSAIndexer is off (env: GX_KV_DC_BOX=1)\n"
+        "  --no-kv-dc-box         Disable DC-Box KV indexer (default)\n"
         "  --kv-cache-dir <dir>   Persistent multi-session NVMe KV store dir (coexists with pager)\n"
         "  --kv-disk-budget-gib <G> Hard disk cap for --kv-cache-dir in GiB (default 128, 0 = disabled)\n"
         "  --kv-ttl-days <D>      Auto-prune inactive cached sessions older than D days (default 30, 0 = disabled)\n"
@@ -10280,14 +10460,14 @@ static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
             return false;
         }
         if (arch.rfind("gfx1103", 0) == 0 || arch.rfind("gfx115", 0) == 0 || prop.integrated != 0) {
-            std::printf("!! [preflight] HIP device %d is an integrated APU (%s: %s), which is out of scope for v0.2.1.\n"
+            std::printf("!! [preflight] HIP device %d is an integrated APU (%s: %s), which is out of scope for v0.3.0.\n"
                         "   Supported GPUs: discrete RDNA3 gfx1100 (RX 7900), gfx1101 (RX 7800/7700), gfx1102 (RX 7600).\n",
                         dev, arch.c_str(), prop.name);
             return false;
         }
         if (arch != "gfx1100" && arch != "gfx1101" && arch != "gfx1102") {
             std::printf("!! [preflight] HIP device %d has unsupported ISA '%s' (%s).\n"
-                        "   Supported GPUs (v0.2.1): discrete RDNA3 gfx1100, gfx1101, gfx1102 only.\n"
+                        "   Supported GPUs (v0.3.0): discrete RDNA3 gfx1100, gfx1101, gfx1102 only.\n"
                         "   Remediation: set HIP_VISIBLE_DEVICES or --device to select supported RDNA3 dGPU(s).\n",
                         dev, arch.c_str(), prop.name);
             return false;
@@ -10332,7 +10512,7 @@ static bool gx_startup_preflight(Engine& E, int req_dev0, int req_dev1) {
                         "   Remediation:\n"
                         "     1. Enable 'Above 4G Decoding' and 'Resizable BAR (ReBAR)' in motherboard BIOS.\n"
                         "     2. Boot Linux with 'iommu=pt' (and disable PCIe ACS isolation if on HEDT/server).\n"
-                        "     3. Ensure both GPUs sit on PCIe slots with direct P2P routing (non-P2P TP=2 all-reduce is out of scope for v0.2.1; use gfx11-35b-tp1 with optional --hip-moe for a non-P2P secondary AMD GPU).\n",
+                        "     3. Ensure both GPUs sit on PCIe slots with direct P2P routing (non-P2P TP=2 all-reduce is out of scope for v0.3.0; use gfx11-35b-tp1 with optional --hip-moe for a non-P2P secondary AMD GPU).\n",
                         d0, d1, d0, d1, can01, hipGetErrorString(e01),
                         d1, d0, can10, hipGetErrorString(e10));
             return false;
@@ -10594,6 +10774,8 @@ int main(int argc, char** argv) {
             if (v != 0 && v != 1) { std::printf("unknown --qsa-indexer %d (0|1)\n", v); return 2; }
             g_idx_on = v;
         }
+        else if (!std::strcmp(argv[i], "--kv-dc-box")) gx::tp2::dc_box::set_cli_flag(1);
+        else if (!std::strcmp(argv[i], "--no-kv-dc-box")) gx::tp2::dc_box::set_cli_flag(0);
         else if (!std::strcmp(argv[i], "--no-gate-a")) do_a = false;
         else if (!std::strcmp(argv[i], "--no-gate-c")) do_c = false;
         else if (!std::strcmp(argv[i], "--no-oracle")) g_no_oracle = true;
@@ -11103,6 +11285,8 @@ int main(int argc, char** argv) {
                         (double)((r == 0 ? g_df2.vram_c0 : g_df2.vram_c1) >> 20));
         }
     }
+    // Compute TP-independent GGUF calibration fingerprint before loading/saving .cal files.
+    g_model_gguf_fp = compute_model_gguf_fingerprint(E, nlayers, &g_model_shard0_bytes);
     // Â§44.15: expert pools are built once the dense half is resident, so the budget is real.
     // §45.1: Ostinato / Max-Cut planning must precede the pools (they are sized by it)
     {
@@ -11117,6 +11301,7 @@ int main(int argc, char** argv) {
                         is_strp ? "STRP" : "ECL1", g_ost_cal.nlayers,
                         (unsigned long long)g_ost_cal.tokens,
                         is_strp ? "ranked pairs" : "routed tokens", cpath.c_str());
+            report_cal_gguf_fp("primary", cpath, g_ost_cal);
             for (const auto& mp : g_cal_merge_paths) {
                 gx::ost::CalStats extra;
                 bool ex_strp = false;
@@ -11124,6 +11309,7 @@ int main(int argc, char** argv) {
                     std::printf("!! calibration merge load failed: %s\n", mp.c_str());
                     return 2;
                 }
+                report_cal_gguf_fp("merge", mp, extra);
                 if (!g_ost_cal.merge_from(extra, g_cal_merge_weight)) {
                     std::printf("!! calibration merge mismatch: %s\n", mp.c_str());
                     return 2;
@@ -11164,6 +11350,26 @@ int main(int argc, char** argv) {
         }
     }
     pool_sync_res_mask(E, nlayers);
+    // v0.3.0 Phase 2B: MoE-first RAM guard (cap auto KV DramLru <= 3.0 GiB total when nhost > 0).
+    if (gxt3_v03::p1_nvme_kv_enabled() && !g_kv_dram_mib_explicit) {
+        int nhost_tot = 0;
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) nhost_tot += g_pool[r].nhost_total;
+        const uint64_t prev_cap = g_kv_auto_dram_cap_card;
+        const uint64_t new_cap = gxt3_v03::compute_moe_first_kv_dram_cap_card(
+            prev_cap, nhost_tot, gx::ActiveSpec::kTP, g_kv_dram_mib_explicit,
+            gxt3_v03::p1_moe_first_env_gib());
+        if (nhost_tot > 0 && new_cap > 0ULL && (prev_cap == 0ULL || new_cap < prev_cap)) {
+            g_kv_auto_dram_cap_card = new_cap;
+            int shrunk = 0;
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r)
+                if (g_kv_pager[r] != nullptr && g_kv_pager[r]->apply_auto_dram_cap(new_cap)) ++shrunk;
+            std::printf("  [kv-p2] MoE-first RAM guard: nhost=%d -> auto KV DramLru cap %.2f GiB total "
+                        "(%.2f GiB/card, prev %.2f GiB/card, resized=%d/%d)\n",
+                        nhost_tot, (double)(new_cap * (uint64_t)gx::ActiveSpec::kTP) / 1073741824.0,
+                        (double)new_cap / 1073741824.0, (double)prev_cap / 1073741824.0,
+                        shrunk, gx::ActiveSpec::kTP);
+        }
+    }
     // §45.2 + §47.1 Wave D0: release the ~50 MB co-activation matrix, but keep the 192 KB
     // per-layer hit prior (g_ost_cal.hits) alive for Tier-2 CUDA packing & two-zone overflow fill.
     g_ost_cal.coact.clear();
@@ -11571,7 +11777,7 @@ int main(int argc, char** argv) {
                 return 0ull;
             };
 
-            struct T4Cand { uint64_t hits; int r; int L; int li; int hs; uint64_t bytes; };
+            using T4Cand = gx::nv1::ShadowCand;
             std::vector<T4Cand> cands;
             uint64_t total_t3_bytes = 0ull;
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
@@ -11588,39 +11794,130 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            // Sort coldest first (ascending Ostinato hit count; deterministic tie-break).
-            std::sort(cands.begin(), cands.end(), [](const T4Cand& a, const T4Cand& b) {
-                if (a.hits != b.hits) return a.hits < b.hits;
-                if (a.L != b.L) return a.L > b.L;
-                if (a.r != b.r) return a.r < b.r;
-                return a.li > b.li;
-            });
 
+            const bool nv1_on = gx::nv1::nv1_alloc_enabled();
+            const bool nvw2_on = gx::nvmemoe::nvw2_enabled();
+            uint64_t mem_avail = 0ull;
+            const bool have_mem_avail = gx_mem_available_bytes(mem_avail);
+            constexpr uint64_t kOsFloorBytes = 4ull << 30;  // 4.0 GiB OS/page-cache safety floor (legacy/NV-W2)
             uint64_t ddr5_budget_bytes = 0ull;
-            if (g_nvme_moe_ddr5_gib >= 0.0f) {
-                ddr5_budget_bytes = (uint64_t)((double)g_nvme_moe_ddr5_gib * 1073741824.0);
-            } else {
-                uint64_t mem_avail = 0ull;
-                double hr_gib = 8.0;
-                if (const char* he = std::getenv("GX_NVME_MOE_HEADROOM_GIB"); he && *he) {
-                    const double v = std::atof(he);
-                    if (v >= 1.0 && v <= 48.0) hr_gib = v;
-                }
-                const uint64_t hr_bytes = (uint64_t)(hr_gib * 1073741824.0);
-                if (gx_mem_available_bytes(mem_avail) && mem_avail > hr_bytes) {
-                    ddr5_budget_bytes = mem_avail - hr_bytes;
-                }
-            }
-
+            uint64_t t35_budget_total = 0ull;
             std::vector<T4Cand> t4_sel[2];
             uint64_t rem_t3_bytes = total_t3_bytes;
             uint64_t t4_bytes = 0ull;
-            for (const auto& c : cands) {
-                if (rem_t3_bytes <= ddr5_budget_bytes) break;
-                t4_sel[c.r].push_back(c);
-                rem_t3_bytes -= c.bytes;
-                t4_bytes += c.bytes;
+
+            if (nv1_on) {
+                // Phase 1 (v0.3.0-NV1): 1A RssAnon-anchored DDR5 budgeting + 1C Shadow-Under-DDR5 packer.
+                gx::nv1::Nv1BudgetInput bi{};
+                bi.have_mem_total  = gx::nv1::read_mem_total_bytes(bi.mem_total_bytes);
+                bi.have_rss_anon   = gx::nv1::read_self_rss_anon_bytes(bi.rss_anon_bytes);
+                bi.have_mem_avail  = have_mem_avail;
+                bi.mem_avail_bytes = mem_avail;
+                uint64_t kv_res = g_kv_ram_cache_bytes;
+                uint64_t kv_lru_tot = 0ull;
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    if (g_kv_pager[r] != nullptr) {
+                        kv_lru_tot += (uint64_t)g_kv_pager[r]->lru.cap_pages *
+                                      (uint64_t)g_kv_pager[r]->lru.entry_bytes;
+                    }
+                }
+                if (!g_kv_dram_mib_explicit && kv_lru_tot > (3ull << 30)) kv_lru_tot = (3ull << 30);
+                bi.kv_ram_reserve_bytes = gx::nv1::sat_add_u64(kv_res, kv_lru_tot);
+                bi.headroom_gib = 3.0;
+                if (const char* he = std::getenv("GX_NVME_MOE_HEADROOM_GIB"); he && *he) {
+                    const double v = std::atof(he);
+                    if (v >= 1.0 && v <= 48.0) bi.headroom_gib = v;
+                }
+                bi.os_floor_gib = 2.5;
+                bi.max_t35_gib  = 2.5;
+                if (const char* te = std::getenv("GX_NVME_T35_GIB"); te && *te) {
+                    const double v = std::atof(te);
+                    bi.max_t35_gib = (v <= 0.0) ? 0.0 : ((v > 2.5) ? 2.5 : v);
+                }
+                const auto br = gx::nv1::compute_nv1_ddr5_budget(bi);
+                if (g_nvme_moe_ddr5_gib >= 0.0f) {
+                    ddr5_budget_bytes = (uint64_t)((double)g_nvme_moe_ddr5_gib * 1073741824.0);
+                } else {
+                    ddr5_budget_bytes = br.ddr5_budget_bytes;
+                }
+                int t4_layers_touched = 0;
+                if (have_cal) {
+                    auto sr = gx::nv1::pack_shadow_under_ddr5(
+                        cands, nlayers, ddr5_budget_bytes, g_ost_cal.tokens);
+                    t4_sel[0]         = std::move(sr.t4_sel[0]);
+                    t4_sel[1]         = std::move(sr.t4_sel[1]);
+                    rem_t3_bytes      = sr.rem_t3_bytes;
+                    t4_bytes          = sr.t4_bytes;
+                    t4_layers_touched = sr.t4_layers_touched;
+                } else {
+                    std::sort(cands.begin(), cands.end(), [](const T4Cand& a, const T4Cand& b) {
+                        if (a.hits != b.hits) return a.hits < b.hits;
+                        if (a.L != b.L) return a.L > b.L;
+                        if (a.r != b.r) return a.r < b.r;
+                        return a.li > b.li;
+                    });
+                    std::vector<uint8_t> touched((size_t)nlayers, 0u);
+                    for (const auto& c : cands) {
+                        if (rem_t3_bytes <= ddr5_budget_bytes) break;
+                        t4_sel[c.r].push_back(c);
+                        rem_t3_bytes -= c.bytes;
+                        t4_bytes += c.bytes;
+                        if (c.L >= 0 && c.L < nlayers && !touched[(size_t)c.L]) {
+                            touched[(size_t)c.L] = 1u;
+                            ++t4_layers_touched;
+                        }
+                    }
+                }
+                t35_budget_total = gx::nv1::compute_nv1_t35_budget(bi, br, rem_t3_bytes, t4_bytes, nvw2_on);
+                std::printf("  [nvme-moe] nv1-alloc: mem_total=%.2f rss_anon=%.2f kv_res=%.2f hr=%.2f -> budget=%.2f GiB | t4_layers=%d/%d\n",
+                            (double)bi.mem_total_bytes / 1073741824.0,
+                            (double)bi.rss_anon_bytes / 1073741824.0,
+                            (double)bi.kv_ram_reserve_bytes / 1073741824.0,
+                            bi.headroom_gib,
+                            (double)ddr5_budget_bytes / 1073741824.0,
+                            t4_layers_touched, nlayers);
+            } else {
+                // Sort coldest first (ascending Ostinato hit count; deterministic tie-break).
+                std::sort(cands.begin(), cands.end(), [](const T4Cand& a, const T4Cand& b) {
+                    if (a.hits != b.hits) return a.hits < b.hits;
+                    if (a.L != b.L) return a.L > b.L;
+                    if (a.r != b.r) return a.r < b.r;
+                    return a.li > b.li;
+                });
+                if (g_nvme_moe_ddr5_gib >= 0.0f) {
+                    ddr5_budget_bytes = (uint64_t)((double)g_nvme_moe_ddr5_gib * 1073741824.0);
+                } else {
+                    double hr_gib = nvw2_on ? 5.5 : 8.0;
+                    if (const char* he = std::getenv("GX_NVME_MOE_HEADROOM_GIB"); he && *he) {
+                        const double v = std::atof(he);
+                        if (v >= 1.0 && v <= 48.0) hr_gib = v;
+                    }
+                    const uint64_t hr_bytes = (uint64_t)(hr_gib * 1073741824.0);
+                    if (have_mem_avail && mem_avail > hr_bytes &&
+                        (!nvw2_on || mem_avail > kOsFloorBytes)) {
+                        ddr5_budget_bytes = mem_avail - hr_bytes;
+                    }
+                }
+                for (const auto& c : cands) {
+                    if (rem_t3_bytes <= ddr5_budget_bytes) break;
+                    t4_sel[c.r].push_back(c);
+                    rem_t3_bytes -= c.bytes;
+                    t4_bytes += c.bytes;
+                }
+                if (nvw2_on && t4_bytes > 0ull && have_mem_avail &&
+                    mem_avail > (kOsFloorBytes + rem_t3_bytes)) {
+                    const uint64_t safe_slack = mem_avail - kOsFloorBytes - rem_t3_bytes;
+                    double want_t35_gib = 2.5;
+                    if (const char* te = std::getenv("GX_NVME_T35_GIB"); te && *te) {
+                        const double v = std::atof(te);
+                        want_t35_gib = (v <= 0.0) ? 0.0 : ((v > 2.5) ? 2.5 : v);
+                    }
+                    const uint64_t cap_bytes = (uint64_t)(want_t35_gib * 1073741824.0);
+                    const uint64_t cand_t35 = std::min(safe_slack, std::min(cap_bytes, t4_bytes));
+                    if (cand_t35 >= (256ull << 20)) t35_budget_total = cand_t35;
+                }
             }
+            g_nvme_moe_bridge.set_t35_budget_per_card(t35_budget_total / (uint64_t)gx::ActiveSpec::kTP);
             const size_t n_t4_tot = t4_sel[0].size() + t4_sel[1].size();
             const size_t n_t3_tot = cands.size() - n_t4_tot;
             const double t4_frac = cands.empty() ? 0.0 : ((double)n_t4_tot / (double)cands.size());
@@ -11758,15 +12055,27 @@ int main(int argc, char** argv) {
             gx::ost::CalStats cal;
             const int rc = s45_cal_run(E, g_cal_text, g_cal_tokens, cal);
             if (rc) return rc;
-            const gx::ost::Ep2Plan mc = gx::ost::solve_ep2_maxcut(cal, true);
-            std::printf("  cal ep2: cut %.3f (parity %.3f), rms imbalance %.2f%% -> %.2f%%\n",
-                        mc.maxcut_cut_frac, mc.parity_cut_frac, mc.parity_rms_imbal, mc.maxcut_rms_imbal);
+            if constexpr (gx::ActiveSpec::kTP > 1) {
+                const gx::ost::Ep2Plan mc = gx::ost::solve_ep2_maxcut(cal, true);
+                std::printf("  cal ep2: cut %.3f (parity %.3f), rms imbalance %.2f%% -> %.2f%%\n",
+                            mc.maxcut_cut_frac, mc.parity_cut_frac, mc.parity_rms_imbal, mc.maxcut_rms_imbal);
+            } else {
+                std::printf("  cal tp1: %d layers, %llu routed tokens (single-card identity EP)\n",
+                            cal.nlayers, (unsigned long long)cal.tokens);
+            }
             if (!g_cal_out.empty()) {
+                if (g_model_gguf_fp != 0ull) {
+                    cal.has_gguf_fp = true;
+                    cal.gguf_fp = g_model_gguf_fp;
+                    cal.shard0_bytes = g_model_shard0_bytes;
+                }
                 if (!cal.save(g_cal_out)) {
                     std::printf("!! calibration save failed: %s\n", g_cal_out.c_str());
                     return 2;
                 }
-                std::printf("  calibration saved: %s\n", g_cal_out.c_str());
+                std::printf("  calibration saved: %s (gguf_fp=0x%016llx, shard0=%llu B)\n",
+                            g_cal_out.c_str(), (unsigned long long)cal.gguf_fp,
+                            (unsigned long long)cal.shard0_bytes);
             }
             return 0;
         }

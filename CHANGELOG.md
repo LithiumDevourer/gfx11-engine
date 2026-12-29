@@ -2,6 +2,31 @@
 
 All notable changes to `gfx11-engine` are documented here.
 
+## `v0.3.0` — 2026-12-28
+
+### Added
+- **Improved Tier-4 NVMe weight streaming & makespan-aware Ostinato allocation (`--nvme-moe`, default ON when `--nvme-moe` is enabled):**
+  - `RssAnon`-anchored DDR5 budgeting (`src/loader/nv1_spill_planner.hpp`) + shadow-under-DDR5 Tier-4 eviction (`1A`/`1C`) cut `QFN UD-Q6_K_XL` NVMe spill nearly in half with `0` swap.
+  - Retained/ephemeral `MTYPE_UC` VRAM cache + bounded anonymous-RAM hot-promotion ring (`T35HotRing`) cut NVMe reads by `-83.7%`, lifting `QFN UD-Q6_K_XL --nvme-moe` auto small-spill from `26.3/27.1/28.3` to **`32.2 / 35.9 / 35.9 tok/s`** (`+22%..+32%`, `DIFF=0/512`, `posix_rd=0`).
+  - Auto-gated scan-resistant layer-wise streaming Tier-4 prefill (`src/prefill/prefill_t4_stream_v03.hpp`, auto-activates at `t4_frac >= 0.30`): lifts heavy 400B-class `4K` decode from `22.9 / 24.9` to **`36.5 / 34.5 tok/s`** (**`+59.4%` / `+38.6%`**) at `150–161 tok/s` prefill (`2.6×`), and hits **`778.9 tok/s`** prefill / **`18.9 tok/s`** decode at `16K` (`DIFF=0`, `posix_rd=0`).
+- **High-throughput sparse Tier-3 NVMe KV paging (`NV-KV+`, `src/serve/kv_tier3_v03_batch.hpp`, default ON):**
+  - Replaces per-token decode pager doorbells with batched window-union paging, adds zero-sync spilled prefill over zero-copy `HipFile` P2P, protects Tideway hot-tail delta pages, and enforces a MoE-first `3.0 GiB` auto KV-RAM cap when cold MoE experts live in DDR5.
+  - Lifts `35B TP=2` `128K` forced Tier-3 NVMe KV spill from `96.0 →` **`141.7 tok/s`** (**`1.48×`**) on `int8` and `90.2 →` **`142.2 tok/s`** (**`1.58×`**) on `nvfp4` (`85.9%` reuse, `DIFF=0/256`, `n_posix_reads=0`); lifts `35B TP=1` `34K` 8 KiB spill from `99.1 →` **`128.7 tok/s`** (**`1.30×`**).
+- **Long-context decode & prefill uplift (default ON):**
+  - Stateless single-pass Self-Sampling `GVR` sparse top-k QSA indexer (`src/kernels/decode_v03_gvr_qsa.hip`) in decode and prefill: lifts `35B TP=2` pure-VRAM prefill to **`8,373 tok/s`** (`+5.4%`) at `512K` and **`7,236 tok/s`** (`+10.7%`) at `950K`, and `QFN IQ3_S` `128K` decode to **`162.2 / 159.3 tok/s`** (`+7.5%`).
+  - Early FP32 P2P MoE all-reduce overlap (`src/kernels/moe_v03_lookahead_ar.hip`) behind cold-tier execution with automatic cross-rank-symmetric per-layer Tier-4 NVMe bypass (`QFN UD-Q6_K_XL` `--nvme-moe` OFF `39.2 → 42.7 tok/s` `+8.9%`, `+ --cuda-moe` `42.8 → 51.5 tok/s` `+20.3%`, `QFN UD-Q5_K_XL` `57.9 → 59.8–61.8 tok/s`).
+  - `DFlash-2` drafter graph pre-warming + prompt n-gram pre-indexing eliminate lazy capture spikes (`35B 512K` unprofiled `draft 1.22 ms/win`, `232.2 tok/s` decode).
+  - Remaining `GX_KACQ()` prologues across `--treewy` (7/7), `q8_s50` (4/4), and `k_quant_q8_1` (`0 keep acquire` in `OwnDispatch`).
+- **Opt-in `DC-Box` exact bounding-box KV indexer (`--qsa-indexer 0 --kv-dc-box`, `src/kernels/kv_v03_dc_box.hip`, default OFF):**
+  - Calibration-free sparse NVMe KV block indexer for models without a native `QSAIndexer`: achieves **`90.4 tok/s`** (`DIFF=0/256`, `PASSKEY=YES`, `n_posix_reads=0`) on `35B TP=2 int8` `128K` forced spill and **`115.1 tok/s`** on `QFN IQ3_S` `34K`, plus fixes a latent `DramLru` hot-tail eviction bug.
+- **Unsloth Dynamic 3.5 GGUF & single-XTX (`TP=1`) polish:**
+  - Verified support for Unsloth Dynamic 3.5 `Qwen4-35B-A3B UD-Q4_K_XL` (`TP=2` up to **`381.5 tok/s`** JSON ON, `310.8` code ON, `341.2` code OFF; `TP=1` with `--ostinato` `187.6 / 194.8 / 227.1` ON, `251.6` code OFF).
+  - Fixed `kTP == 1` Ostinato identity mapping and `--cal-text` max-cut guard (`+11%` on `35B TP=1`), added backwards-compatible 32-byte `"FP01"` `.cal` GGUF fingerprint verification and mismatch warnings, added 0-ULP streaming `Q8_0` `lm_head` fastpath (`k_head_q8_f32_s50`) + `(Q6_K, Q8_0)` persistent MoE pair, and added Zen 4 AVX-512 `Q8_0` `2row` CPU MoE (`35B Q8_0 TP=1` `140.1 / 143.3 / 135.7` ON, `162.8` code OFF).
+- **4-engine RAM shootout (`MEMORY_COMPARISON.md`):** Added `Pyroclast 0.6.3` and `QFN UD-Q5_K_XL` across `gfx11-engine v0.3.0`, `Strata-rdna3`, `Carnelian`, and `Pyroclast` (`gfx11-engine` uses **84%–93%** less system RAM).
+
+### Changed
+- All 3 HIP binaries remain locked at `SPILL_SUM == 82` (`0` new spills), `STRAY_NON_AVX512_SYMS == 0`, `sizeof(gx::tp2::Args) == 1120`, 9/9 zero-env selftests PASS, and `0` new `dmesg gcvm`.
+
 ## `v0.2.1` — 2026-12-27
 
 ### Added

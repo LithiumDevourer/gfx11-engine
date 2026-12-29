@@ -564,5 +564,19 @@ k_pfc_idx_sel2_emit(const float* __restrict__ score,
     }
 }
 
+// v0.3.0 T1b optional prefill Self-Sampling GVR dispatch helper (default-ON GX_V03_QSA_GVR=1, 0=OFF).
+static inline bool pf_idx_select_gvr_v03(const float* score, int nbmax, int width,
+                                         int pos0, int nt, uint32_t* cand_k, int32_t* cand_b,
+                                         int* sel, int* nsel, hipStream_t s) {
+#ifdef GX_V03_GVR_QSA_LOADED
+    return gx::tp2::w6c_idx::v03_qsa_gvr::launch_pfc_idx_gvr_v03(
+        score, nbmax, width, pos0, nt, cand_k, cand_b, sel, nsel, s);
+#else
+    (void)score; (void)nbmax; (void)width; (void)pos0; (void)nt;
+    (void)cand_k; (void)cand_b; (void)sel; (void)nsel; (void)s;
+    return false;
+#endif
+}
+
 }  // namespace pf_idx
 }  // namespace gx

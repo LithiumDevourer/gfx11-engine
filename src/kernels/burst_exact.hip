@@ -1984,7 +1984,175 @@ static inline BurstPhase0Meta burst_layer_phase0_pre_ar(
         const int isl = L / gx::ActiveSpec::kQsaInterval;
         float* idx_ktmp_L = B.idx_ktmp_t + (size_t)isl * (size_t)B.maxt * 128u;
         if (Q_kv_paged(P_L)) {
-            // Spilled paged KV path: exact per-token probe + wait_install + QSA
+            const bool has_idx_p1 = (A.idx_on != 0 && P_L.idx_pool != nullptr);
+            const bool idx_ready_p1 = has_idx_p1 && P_L.idx_blocks > 0 && A.idxq8.q && A.idxk8.q &&
+                                      B.idx_q_t && B.idx_sel_t && B.idx_nsel_t && S0.aux_isc &&
+                                      (t2_mask() & 32) && w4f_prod::w4f_idx_cd_enabled();
+            if (gxt3_v03::p1_batch_decode_enabled() && !bt_seq_mode() && P_L.idx_qsave == nullptr &&
+                (!has_idx_p1 || idx_ready_p1)) {
+                // v0.3.0 P1 (FlatCake [N1] FC-CIO + DualPath [N6]): batched indexer -> window-union
+                // probe overlapped with slice QKV GEMVs -> wait_install -> batched prep + s50 QSA.
+                gxi::BlockQ8_1* aoq8_all = ((w6b_batch::w6b_mask() & 2) && B.attn_o_q8) ? B.attn_o_q8 : nullptr;
+                bool all_aoq8 = (aoq8_all != nullptr);
+                if (has_idx_p1) {
+                    constexpr int qdim = gx::ActiveSpec::kIdxHeads * gx::ActiveSpec::kIdxDim;
+                    constexpr int kdim = gx::ActiveSpec::kIdxDim;
+                    float* ktmp_vram = B.rb_in_vram ? idx_ktmp_L : B.idx_ktmp_cur;
+                    for (int si = 0; si < n_sl; ++si) {
+                        const int s0 = sls[si].off;
+                        const int cT = sls[si].len;
+                        const float* mx_sl = B.mixed + (size_t)s0 * (size_t)kEmbd;
+                        const gxi::BlockQ8_1* mq8_sl =
+                            mq8_all ? (mq8_all + (size_t)s0 * (size_t)(kEmbd >> 5)) : nullptr;
+                        if (!(mq8_sl && (w6c_idx::w6c_mask() & 4) &&
+                              w6b_batch::launch_gemv_q8_w6b(A.idxq8, mq8_sl, B.idx_q_t + (size_t)s0 * qdim, qdim, kEmbd, cT, qdim, st)) &&
+                            !tq8_b(A.idxq8, mx_sl, B.idx_q_t + (size_t)s0 * qdim, qdim, kEmbd, cT, kEmbd, qdim, st)) {
+                            for (int lt = 0; lt < cT; ++lt)
+                                tq8(A.idxq8, mx_sl + (size_t)lt * kEmbd, B.idx_q_t + (size_t)(s0 + lt) * qdim, qdim, kEmbd, st, "idx_q");
+                        }
+                        if (!(mq8_sl && (w6c_idx::w6c_mask() & 4) &&
+                              w6b_batch::launch_gemv_q8_w6b(A.idxk8, mq8_sl, ktmp_vram + (size_t)s0 * kdim, kdim, kEmbd, cT, kdim, st)) &&
+                            !tq8_b(A.idxk8, mx_sl, ktmp_vram + (size_t)s0 * kdim, kdim, kEmbd, cT, kEmbd, kdim, st)) {
+                            for (int lt = 0; lt < cT; ++lt)
+                                tq8(A.idxk8, mx_sl + (size_t)lt * kEmbd, ktmp_vram + (size_t)(s0 + lt) * kdim, kdim, kEmbd, st, "idx_k");
+                        }
+                    }
+                    if (!B.rb_in_vram) {
+                        const size_t n4 = ((size_t)T * (size_t)kdim) >> 2;
+                        k_burst_copy_f4<<<grd((int)n4, 256), 256, 0, st>>>(idx_ktmp_L, ktmp_vram, n4);
+                    }
+                    d1_batch::k_idx_q_b<gx::ActiveSpec><<<dim3(gx::ActiveSpec::kIdxHeads, T), kdim, 0, st>>>(
+                        B.idx_q_t, (const float*)A.idx_qn, B.pos);
+                    d1_batch::k_idx_k_append_b<gx::ActiveSpec><<<1, kdim, 0, st>>>(
+                        T, ktmp_vram, (const float*)A.idx_kn, P_L.idx_pool, P_L.idx_dead, P_L.idx_tail, B.pos);
+                }
+
+                const int nbmax = P_L.idx_blocks > 0 ? P_L.idx_blocks : 1;
+                const int sblk  = ((nbmax + 31) / 32 < 768) ? ((nbmax + 31) / 32) : 768;
+                const int g_sc  = sblk > 0 ? sblk : 1;
+                constexpr int kKvW = kLocKvHeads * kHeadDim;
+
+                for (int si = 0; si < n_sl; ++si) {
+                    const int s0 = sls[si].off;
+                    const int cT = sls[si].len;
+                    BatchSpace sv = burst_slice_view(B, S0, s0);
+                    const gxi::BlockQ8_1* mq8_sl =
+                        mq8_all ? (mq8_all + (size_t)s0 * (size_t)(kEmbd >> 5)) : nullptr;
+                    int* sel_base = has_idx_p1 ? (int*)sv.idx_sel_t : nullptr;
+                    if (has_idx_p1) {
+                        if (cT == 1) {
+                            k_idx_score_fast<<<g_sc, 128, 0, st>>>(
+                                P_L.idx_pool, P_L.idx_dead, sv.idx_q_t, nbmax, sv.pos, S0.aux_isc);
+                        } else {
+#define GX_BP1_IDXSC(N)                                                                              \
+    case N:                                                                                          \
+        if constexpr (kMaxT >= (N)) {                                                                \
+            d1_batch::k_idx_score_fast_b<gx::ActiveSpec, N><<<g_sc, 128, 0, st>>>(                   \
+                P_L.idx_pool, P_L.idx_dead, sv.idx_q_t, nbmax, sv.pos, S0.aux_isc);                  \
+        }                                                                                            \
+        break
+                            switch (cT) {
+                                GX_BP1_IDXSC(2);  GX_BP1_IDXSC(3);  GX_BP1_IDXSC(4);  GX_BP1_IDXSC(5);
+                                GX_BP1_IDXSC(6);  GX_BP1_IDXSC(7);  GX_BP1_IDXSC(8);  GX_BP1_IDXSC(9);
+                                GX_BP1_IDXSC(10); GX_BP1_IDXSC(11); GX_BP1_IDXSC(12); GX_BP1_IDXSC(13);
+                                GX_BP1_IDXSC(14); GX_BP1_IDXSC(15); GX_BP1_IDXSC(16);
+                            }
+#undef GX_BP1_IDXSC
+                        }
+                        if (!w6c_idx::launch_idx_select_1blk<gx::ActiveSpec>(
+                                S0.aux_isc, nbmax, gx::ActiveSpec::kIdxWidth, sv.pos,
+                                sel_base, sv.idx_nsel_t, cT, 2056, st)) {
+                            for (int lt = 0; lt < cT; ++lt) {
+                                w4f_prod::launch_idx_select_cd<gx::ActiveSpec>(
+                                    S0.aux_isc + (size_t)lt * nbmax, nbmax, gx::ActiveSpec::kIdxWidth,
+                                    sv.pos + lt, sel_base + (size_t)lt * 2056, sv.idx_nsel_t + lt,
+                                    P_L.errflag, st);
+                            }
+                        }
+                    }
+
+                    const int subT_cap = gxt3_v03::p1_decode_sub_t(
+                        cT, P_L.kv_pager.vram_pages, gxt3::kMaxMissPages, gxt3_v03::p1_strict_subt_enabled());
+                    const int subT0 = (subT_cap < cT) ? subT_cap : cT;
+                    gxt3_v03::k_kv_pager_probe_batch_v03<<<1, 256, 0, st>>>(
+                        P_L.kv_pager, sv.pos, subT0, has_idx_p1 ? sel_base : nullptr,
+                        has_idx_p1 ? sv.idx_nsel_t : nullptr, 2056, P_L.k8, P_L.v8,
+                        P_L.errflag, P_L.qsa_layer, /*is_spec=*/1);
+
+                    // Slice QKV GEMVs overlap slice-0 CardPager HipFile P2P DMA.
+                    int qkv_rc = w6b_batch::launch_qsa_qkv_fused_q8_w6b<gx::ActiveSpec>(A, cT, mq8_sl, sv.qg, sv.kv, st);
+                    if (qkv_rc == 0) qkv_rc = d1_batch::launch_qsa_qkv_fused_b<gx::ActiveSpec>(P_L, A, cT, sv.mixed, sv.qg, sv.kv, st);
+                    if (qkv_rc == 0) {
+                        if (!w6b_batch::launch_gemv_q8_w6b(A.k8, mq8_sl, sv.kv, kKvW, kEmbd, cT, 2 * kKvW, st) &&
+                            !tq8_b(A.k8, sv.mixed, sv.kv, kKvW, kEmbd, cT, kEmbd, 2 * kKvW, st)) {
+                            for (int lt = 0; lt < cT; ++lt)
+                                tq8(A.k8, sv.mixed + (size_t)lt * kEmbd, sv.kv + (size_t)lt * 2 * kKvW, kKvW, kEmbd, st, "attn_k");
+                        }
+                        if (!w6b_batch::launch_gemv_q8_w6b(A.v8, mq8_sl, sv.kv + kKvW, kKvW, kEmbd, cT, 2 * kKvW, st) &&
+                            !tq8_b(A.v8, sv.mixed, sv.kv + kKvW, kKvW, kEmbd, cT, kEmbd, 2 * kKvW, st)) {
+                            for (int lt = 0; lt < cT; ++lt)
+                                tq8(A.v8, sv.mixed + (size_t)lt * kEmbd, sv.kv + (size_t)lt * 2 * kKvW + kKvW, kKvW, kEmbd, st, "attn_v");
+                        }
+                    }
+                    if (qkv_rc < 2) {
+                        if (!w6b_batch::launch_gemv_q8_w6b(A.qg8, mq8_sl, sv.qg, kQsaQLoc, kEmbd, cT, kQsaQLoc, st) &&
+                            !tq8_b(A.qg8, sv.mixed, sv.qg, kQsaQLoc, kEmbd, cT, kEmbd, kQsaQLoc, st)) {
+                            for (int lt = 0; lt < cT; ++lt)
+                                tq8(A.qg8, sv.mixed + (size_t)lt * kEmbd, sv.qg + (size_t)lt * kQsaQLoc, kQsaQLoc, kEmbd, st, "attn_q");
+                        }
+                    }
+
+                    for (int lt0 = 0; lt0 < cT; lt0 += subT_cap) {
+                        const int subT = ((cT - lt0) < subT_cap) ? (cT - lt0) : subT_cap;
+                        float* qg_sub  = sv.qg + (size_t)lt0 * (size_t)kQsaQLoc;
+                        float* kv_sub  = sv.kv + (size_t)lt0 * (size_t)(2 * kKvW);
+                        const int* pos_sub  = sv.pos + lt0;
+                        const int* sel_sub  = has_idx_p1 ? (sel_base + (size_t)lt0 * 2056u) : nullptr;
+                        const int* nsel_sub = has_idx_p1 ? (sv.idx_nsel_t + lt0) : nullptr;
+                        float* ao_f_sub     = sv.attn_o + (size_t)lt0 * (size_t)kQsaOutKLoc;
+                        gxi::BlockQ8_1* ao_q8_sub =
+                            aoq8_all ? (sv.attn_o_q8 + (size_t)lt0 * (size_t)(kQsaOutKLoc >> 5)) : nullptr;
+
+                        if (lt0 > 0) {
+                            gxt3_v03::k_kv_pager_probe_batch_v03<<<1, 256, 0, st>>>(
+                                P_L.kv_pager, pos_sub, subT, sel_sub, nsel_sub, 2056,
+                                P_L.k8, P_L.v8, P_L.errflag, P_L.qsa_layer, /*is_spec=*/1);
+                        }
+                        gxt3::k_kv_pager_wait_install<<<1, 256, 0, st>>>(
+                            P_L.kv_pager, P_L.k8, P_L.v8, P_L.errflag, P_L.qsa_layer);
+                        k_qsa_prep_fused_b<<<dim3(kLocQHeads + kLocKvHeads, subT), 256, 0, st>>>(
+                            P_L, qg_sub, kv_sub, pos_sub);
+
+                        if (!s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
+                                P_L, subT, qg_sub, pos_sub, sel_sub, nsel_sub, has_idx_p1 ? 2056 : 0,
+                                S0.qsa_part_b, ao_f_sub, ao_q8_sub, st)) {
+                            if (has_idx_p1) {
+                                dim3 sq(kLocQHeads, kQsaSplits, subT);
+                                if (w6c_idx::w6c_mask() & 8)
+                                    w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
+                                        P_L, qg_sub, pos_sub, sel_sub, nsel_sub, S0.qsa_part_b);
+                                else
+                                    d1_batch::k_qsa_attn_split_sparse_b<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
+                                        P_L, qg_sub, pos_sub, sel_sub, nsel_sub, S0.qsa_part_b);
+                                d1_batch::k_qsa_attn_merge_d1<gx::ActiveSpec><<<dim3(kLocQHeads, subT), kHeadDim, 0, st>>>(
+                                    S0.qsa_part_b, qg_sub, ao_f_sub, ao_q8_sub);
+                            } else {
+                                all_aoq8 = false;
+                                for (int k = 0; k < subT; ++k) {
+                                    Args Q = batch_args(P_L, sv, lt0 + k);
+                                    dim3 sq(kLocQHeads, kQsaSplits);
+                                    k_qsa_attn_split<<<sq, 256, kQsaTile * (int)sizeof(float), st>>>(Q);
+                                    k_qsa_attn_merge<<<kLocQHeads, 256, 0, st>>>(Q);
+                                }
+                            }
+                        }
+                    }
+                }
+                GXH(hipGetLastError());
+                meta.have_out_q8 = all_aoq8;
+                return meta;
+            }
+            // Spilled paged KV path (c638f44 default when GX_V03_P1_NVME_KV=0): exact per-token probe + wait_install + QSA
             const bool use_w6c_paged = (w6c_idx::w6c_mask() & 1) && (P_L.s2_mask & 2) && (B.attn_o_q8 != nullptr);
             bool used_ao_q8 = false;
             for (int si = 0; si < n_sl; ++si) {

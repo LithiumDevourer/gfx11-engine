@@ -18,6 +18,7 @@
 #include "common/iq_decode.hpp"
 #include "common/iq_tables.hpp"
 #include "common/quant_all.hpp"
+#include "kernels/kacq_s50.cuh"
 
 namespace gx {
 namespace iqmoe {
@@ -385,6 +386,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 // Self-test kernel: one warp per row, `row_bytes` stride, dots against the same x.
 __global__ void k_iq_dot_rows(const uint8_t* rows, int64_t row_bytes, int64_t nrows, int type,
                               int64_t K, const float* x, float* out) {
+    GX_KACQ();
     const int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
     const int lane = (int)(threadIdx.x & 31);
     if (warp >= nrows) return;

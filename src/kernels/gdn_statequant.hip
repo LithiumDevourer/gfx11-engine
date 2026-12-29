@@ -60,6 +60,7 @@ template <typename Spec>
 __global__ void k_gdn_f32_to_i8_g16_w4d(const float* __restrict__ S_f32,
                                         uint32_t* __restrict__ S_q8,
                                         uint16_t* __restrict__ S_sc) {
+    GX_KACQ();
     static constexpr int HD = Spec::kGdnHeadDim;
     static constexpr int NW = 8;
     static constexpr int RN = HD / NW;  // 16
@@ -101,6 +102,7 @@ template <typename Spec>
 __global__ void k_gdn_i8_g16_to_f32_w4d(const uint32_t* __restrict__ S_q8,
                                         const uint16_t* __restrict__ S_sc,
                                         float* __restrict__ S_f32) {
+    GX_KACQ();
     static constexpr int HD = Spec::kGdnHeadDim;
     static constexpr int NW = 8;
     static constexpr int RN = HD / NW;  // 16
@@ -146,6 +148,7 @@ static inline void launch_i8_to_f32(const uint32_t* s_q8, const uint16_t* s_sc, 
 template <typename Spec>
 __global__ void __launch_bounds__(256, 2)
 k_gdn_i8_g16_bdr_w4d(Args P, float eps_B) {
+    GX_KACQ();
     static constexpr int HD = Spec::kGdnHeadDim;
     static constexpr int NW = 8;
     static constexpr int RN = HD / NW;  // 16 == group size
@@ -347,6 +350,7 @@ k_gdn_i8_g16_b_w4d(Args P, int T, const float* __restrict__ mixed_t,
                    const float* __restrict__ z_t, const float* __restrict__ y_t,
                    float* __restrict__ ssm_o_t, float* __restrict__ bo_t,
                    uint32_t* __restrict__ s_q8, uint16_t* __restrict__ s_sc, float eps_B) {
+    GX_KACQ();
     static constexpr int HD = Spec::kGdnHeadDim;
     static constexpr int NW = 8;
     static constexpr int RN = HD / NW;  // 16 == group size
