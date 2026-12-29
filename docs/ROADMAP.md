@@ -4,6 +4,7 @@
 
 ## Planned for `v0.3.5`
 
+- **Single-GPU `Qwen3.8-Flash-Next` (`TP=1`).** Add a `TP=1` build target (`gfx11-qfn-tp1`) for running `Qwen3.8-Flash-Next` (125B) on a single RDNA3 GPU alongside host DDR5 / optional sidecar / Tier-4 NVMe MoE tiers.
 - **Vision support.** Multimodal vision encoder support with three residency modes:
   - **On-demand (planned default):** keep the vision encoder hot in host DRAM (or optionally NVMe), stage it into VRAM on demand when images arrive, and offload it back once all images are processed so zero VRAM is displaced during text-only decode.
   - **Static VRAM:** keep the vision encoder permanently resident in VRAM for minimum image-turn latency.
