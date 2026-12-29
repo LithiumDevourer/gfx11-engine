@@ -17,6 +17,14 @@
   - **Static VRAM:** keep the vision encoder permanently resident in VRAM for minimum image-turn latency.
   - **Static DRAM:** keep and execute the vision encoder in host DRAM without touching VRAM.
 
+## Planned for `v0.4.0`
+
+- **Wave32 `WMMA` Verify + `SAM` + `PfBurst`.** Replace scalar/`sdot4` multi-token verification with RDNA3 Wave32 `WMMA` verify kernels (`T=8..64`), unlocking high-speed `SAM + PfBurst` lossless file-edit verification.
+
+## Planned for `v0.5.0`
+
+- **Continuous Batching + Hybrid Radix Cache.** Expanded continuous batching paired with a hybrid radix prefix cache (sharing KV and linear-attention/GDN state prefixes across concurrent requests and turns).
+
 ## Planned model support
 
 Model-family additions are best-effort and may land incrementally across future releases:
@@ -31,7 +39,7 @@ Model-family additions are best-effort and may land incrementally across future 
 ## Later & backlog
 
 - **Multi-NVMe weight streaming & dual-source P2P.** Additive dual-source DDR5 + NVMe P2P load balancing, bounded cross-layer P2P overlap, and optional read-only multi-NVMe weight striping.
-- **Next-generation speculative drafting (`DFly-2` & tier-biased WMMA verify).** Zero-KV sparse MoE drafting (`DFly-2`) reusing target sparse KV latents, RDNA3 `WMMA` `T=8..64` verification (which also unlocks `SAM + PfBurst` file-edit verification beyond scalar/`sdot4` limits), and confidence-gated cold-tier pruning so outer speculative tokens do not saturate NVMe queues.
+- **Next-generation speculative drafting (`DFly-2` & tier-biased cold pruning).** Zero-KV sparse MoE drafting (`DFly-2`) reusing target sparse KV latents, plus confidence-gated cold-tier pruning so outer speculative tokens do not saturate NVMe queues.
 - **Build & prefill backlog.** Multi-TU build split (`src/main.hip` + retiring superseded intermediate kernels to cut build time) and opt-in offline pre-packed `W4A4` prefill.
 
 ## Recently shipped (`v0.2.0` / `v0.2.1`)
