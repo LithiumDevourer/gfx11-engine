@@ -55,6 +55,16 @@ PUBLIC_FILES=(
 SOURCE_FILES=(
   "tests/test_tp2_fast.hip:tests/test_tp2_fast.hip"
   "tests/test_cu_moe_standalone.cpp:tests/test_cu_moe_standalone.cpp"
+  "tests/host_unit_cal_fp.cpp:tests/host_unit_cal_fp.cpp"
+  "tests/host_unit_nv1_alloc.cpp:tests/host_unit_nv1_alloc.cpp"
+  "tests/host_unit_nvw1_t4_p2p.cpp:tests/host_unit_nvw1_t4_p2p.cpp"
+  "tests/host_unit_nvw2_tier_cache.cpp:tests/host_unit_nvw2_tier_cache.cpp"
+  "tests/host_unit_nvw3_makespan.cpp:tests/host_unit_nvw3_makespan.cpp"
+  "tests/host_unit_nvw4_pf_stream.cpp:tests/host_unit_nvw4_pf_stream.cpp"
+  "tests/host_unit_p1_nvme_kv.cpp:tests/host_unit_p1_nvme_kv.cpp"
+  "tests/host_unit_p3_dc_box.cpp:tests/host_unit_p3_dc_box.cpp"
+  "tests/host_unit_t1_qsa_gvr.cpp:tests/host_unit_t1_qsa_gvr.cpp"
+  "tests/host_unit_t6_moe_lookahead.cpp:tests/host_unit_t6_moe_lookahead.cpp"
 )
 
 # ---- source directories (recursively, text/source only) -------------------

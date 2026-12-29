@@ -89,7 +89,7 @@ Matched `--max-context 32768`, `--kv int8`, minimal 1-token forward pass on 16-t
 
 | Engine | Git SHA | Net Host RAM Drop (GiB) | Swap Delta (GiB) | `VmHWM` / `RssAnon` (GiB) | `RssFile` peak (GiB) | VRAM Card 0 + 1 (GiB) | Status |
 |---|---|---:|---:|---|---:|---:|---|
-| **`gfx11-engine v0.3.0` (`--cpu-moe-mmap`)** | `ec2247e` | **5.337** | **0.000** | **6.752 / 3.478** | 2.986 | 23.702 + 23.730 = 47.432 | **PASS** (52.0 s) |
+| **`gfx11-engine v0.3.0` (`--cpu-moe-mmap`)** | `v0.3.0` | **5.337** | **0.000** | **6.752 / 3.478** | 2.986 | 23.702 + 23.730 = 47.432 | **PASS** (52.0 s) |
 | `Strata-rdna3` default arena *(pinned v0.1.2)* | `ad11c0a` | 0.63 (partial) | 0.00 | 3.08 / 0.28 | 1.65 | 0.04 + 5.65 = 5.69 | **TIMEOUT** `rc=124` |
 | `Strata-rdna3` `--resident-experts` *(pinned v0.1.2)* | `ad11c0a` | 33.39 | 0.00 | 42.13 / 0.79 | 40.75 | 23.70 + 23.74 = 47.44 | PASS (73.9 s) |
 | `Carnelian` (`v2026.12.8`, *pinned v0.1.2*) | `a224139` | 39.54 | 0.00 | 42.54 / 4.85 | 5.25 | 23.70 + 23.01 = 46.71 | PASS (62.8 s) |
@@ -101,7 +101,7 @@ Matched `--max-context 32768`, `--kv int8`, minimal 1-token forward pass on 16-t
 
 | Engine | Git SHA | Net Host RAM Drop (GiB) | Swap Delta (GiB) | `VmHWM` / `RssAnon` (GiB) | `RssFile` peak (GiB) | VRAM Card 0 + 1 (GiB) | Status |
 |---|---|---:|---:|---|---:|---:|---|
-| **`gfx11-engine v0.3.0` (`--cpu-moe-mmap`)** | `ec2247e` | **3.782** | **0.004** | **6.753 / 3.480** | 3.276 | 23.819 + 23.844 = 47.663 | **PASS** (54.9 s) |
+| **`gfx11-engine v0.3.0` (`--cpu-moe-mmap`)** | `v0.3.0` | **3.782** | **0.004** | **6.753 / 3.480** | 3.276 | 23.819 + 23.844 = 47.663 | **PASS** (54.9 s) |
 | `Strata-rdna3` default arena | `f37edc6` | 0.513 (partial) | 0.000 | 2.712 / 0.399 | 1.737 | 0.040 + 5.649 = 5.689 | **TIMEOUT** `rc=124` (300 s) |
 | `Strata-rdna3` `--resident-experts` | `f37edc6` | 53.346 | **0.278** | 57.285 / 52.007 | 37.202 | 23.745 + 23.787 = 47.532 | PASS (115.0 s) |
 | `Carnelian` | `efc077c` | 57.217 | **1.392** | 57.574 / 56.953 | 1.796 | 23.718 + 23.027 = 46.745 | PASS (77.9 s) |

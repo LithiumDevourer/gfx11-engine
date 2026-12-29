@@ -1,2 +1,3 @@
 *.hip linguist-language=C++
 *.cuh linguist-language=C++
+src/cuda/cu_moe_kernels_ptx.h linguist-generated=true

@@ -40,7 +40,7 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 |---|---|
 | `--kv <fp16|int8|nvfp4>` | KV cache format. `int8` is required on QFN; `nvfp4` is training-native for `Qwen4-35B-A3B` and rejected on QFN. |
 | `--max-context <N>` | Maximum context length (default: `tp2::kMaxPos` = `16896` cells for the non-paged decode layout; when a pager is enabled, `P.kv_max` is at least `max(N, --kv-resident)`). |
-| `--kv-resident <N>` | VRAM-resident KV tokens. In `v0.2.0`, auto-sized to free VRAM first (respecting `--max-batch` and a `384 MiB/card` expert-floor guard on cold-MoE packs). Pass an explicit value to override. |
+| `--kv-resident <N>` | VRAM-resident KV tokens. In `v0.3.0`, auto-sized to free VRAM first (respecting `--max-batch` and a `384 MiB/card` expert-floor guard on cold-MoE packs). Pass an explicit value to override. |
 | `--kv-auto <dir>` | Unified KV v2 pager under `DIR`: VRAM hot ring → host DRAM → `HipFile` P2P / `io_uring` `O_DIRECT` NVMe (`DIR/r<rank>/kv_t3_r<rank>.bin`). Off by default. `--kv-nvme-tier` is an alias. |
 | `--kv-dram-only` | Unpaged Tier-2 host DRAM KV spill; no directory, no disk writes. Mutually exclusive with `--kv-auto` / `--kv-nvme-tier`; requires `--kv int8` or `nvfp4`. Overflow aborts with `ENOMEM` rather than dropping pages. |
 | `--kv-dram-mib <M>` | Per-card Tier-2 DRAM LRU capacity in MiB when using `--kv-auto`. When omitted, auto-sized from `MemAvailable`. Must be `> 0`. |
@@ -74,9 +74,10 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 | `--adapt-every <N>` | Expert-residency adaptation interval; `0` disables dynamic swaps. When `--ostinato` is set and `--adapt-every` is not given, defaults to `0` (static residency). |
 | `--adapt-swaps <N>` | Expert exchanges per adapt step, per GPU (default `16`). |
 | `--qsa-indexer <0|1>` | Enable or disable the QSA block-indexer attention path. |
+| `--kv-dc-box` | Opt-in calibration-free Dual-Channel Exact Bounding-Box KV indexer (`GX_KV_DC_BOX=1`, default OFF). Use with `--qsa-indexer 0 --kv-auto <dir>` for sparse Tier-3 NVMe KV paging on models without a native trained `QSAIndexer`. |
 | `--mtp-selftest` | MTP parity self-test. |
 | `--mtp-parity <N>` | Greedy vs. speculative parity over `--eval-file` (requires `--eval-file`). |
-| `--temp F`, `--top-k N`, `--top-p F`, `--min-p F`, `--seed N` | Sampling controls. There is no `--presence-penalty` CLI flag in `v0.2.0`. |
+| `--temp F`, `--top-k N`, `--top-p F`, `--min-p F`, `--seed N` | Sampling controls. There is no `--presence-penalty` CLI flag in `v0.3.0`. |
 | `--draft-vocab <path>` | Trimmed lossless draft-vocabulary file for speculative decoding. |
 | `--treewy` | Enable the opt-in TreeWY comb-tree verifier. |
 | `--burst`, `--burst-exact` | Enable opt-in `PfBurst` `T=64–128` lossless WMMA file-edit verification (`GX_BURST_EXACT=1`; default OFF, `--no-burst` disables). |
@@ -166,7 +167,7 @@ On `TP=2`, `950K`–`1M` of `nvfp4` KV (`~2.8 GiB/card`) and `int8` KV (`~4.95 G
 # For heavy quants exceeding DDR5 (e.g., UD-Q6_K_XL without a sidecar), add --nvme-moe /mnt/nvme_scratch/gfx11-t4
 ```
 
-`UD-Q4_K_XL` is a 4-shard checkpoint; `--model` with shard 1 discovers shards `1..4`. `--kv nvfp4` is rejected on QFN. With `--cpu-moe-mmap` (default ON), static cold experts read directly from mapped GGUF shards without copying into anonymous RAM. For DRAM-only live KV (no SSD scratch), replace `--kv-auto DIR` with `--kv-dram-only`. For continuous batching (`--max-batch 8`), use a pure-VRAM / unpaged context budget (e.g., `--max-context 16384` on `IQ3_S` or `8192` on `UD-Q4_K_XL` without `--kv-auto`).
+`UD-Q4_K_XL` is a 4-shard checkpoint (`UD-Q5_K_XL` and `UD-Q6_K_XL` are 6-shard checkpoints); `--model` with shard 1 auto-discovers all shards up to 8. `--kv nvfp4` is rejected on QFN. With `--cpu-moe-mmap` (default ON), static cold experts read directly from mapped GGUF shards without copying into anonymous RAM (`UD-Q5_K_XL` fits 100% in VRAM + 64 GB DDR5; `UD-Q6_K_XL` runs either via warm `mmap`, `--cuda-moe`, or `--nvme-moe /mnt/nvme_scratch/gfx11-t4` for live Tier-4 NVMe P2P spilling). For DRAM-only live KV (no SSD scratch), replace `--kv-auto DIR` with `--kv-dram-only`. For models or runs without a native `QSAIndexer`, add `--qsa-indexer 0 --kv-dc-box` alongside `--kv-auto DIR` to enable opt-in sparse bounding-box KV paging. For continuous batching (`--max-batch 8`), use a pure-VRAM / unpaged context budget (e.g., `--max-context 16384` on `IQ3_S` or `8192` on `UD-Q4_K_XL` without `--kv-auto`).
 
 ### Ostinato calibration
 

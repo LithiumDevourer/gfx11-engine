@@ -8,12 +8,12 @@
 - ROCm with HIP. Other distributions build through `ROCM_PATH` (default `/opt/rocm`); the build scripts auto-detect `clang++` under `$ROCM_PATH/lib/llvm/bin` or `$ROCM_PATH/llvm/bin`.
 - One or two RDNA3 discrete GPUs: `gfx1100`, `gfx1101`, or `gfx1102`.
 - Optional static expert sidecar: secondary AMD GPU (`build/libgx_hip_moe.so`, `--hip-moe`, no PCIe P2P required) **or** NVIDIA GPU (`build/libgx_cuda_moe.so`, `--cuda-moe`), both loaded via `dlopen()` only when requested (zero mandatory link dependency).
-- Host RAM for the `QFN` 125B models: 64 GB DDR5. `v0.2.0` uses zero-copy read-only `mmap` for static cold experts (`--cpu-moe-mmap`, default ON): `QFN IQ3_S` uses `4.09 GiB` net host RAM drop (`5.87 GiB` 1-tok `VmHWM`), and `QFN UD-Q4_K_XL` (`77 GiB` backbone + `27 GiB` NVMe-streamed PLE shard, `103.7 GiB` across 4 shards) uses `4.46 GiB` net drop (`6.75 GiB` 1-tok `VmHWM`), fitting comfortably inside 64 GB.
+- Host RAM for the `QFN` 125B models: 64 GB DDR5. `v0.3.0` uses zero-copy read-only `mmap` for static cold experts (`--cpu-moe-mmap`, default ON): `QFN IQ3_S` uses `4.09 GiB` net host RAM drop (`5.87 GiB` 1-tok `VmHWM`), `QFN UD-Q4_K_XL` (`77 GiB` backbone + `27 GiB` NVMe-streamed PLE shard, `103.7 GiB` across 4 shards) uses `5.34 GiB` net drop (`6.75 GiB` 1-tok `VmHWM`), and `QFN UD-Q5_K_XL` (147.4 GiB) uses `3.78 GiB` net drop (`6.75 GiB` 1-tok `VmHWM`), fitting comfortably inside 64 GB.
 - CPU: runtime CPUID dispatch selects **AVX-512** (Zen 4/5) → **AVX2+FMA+F16C** → portable scalar for CPU-offloaded experts (`-march=x86-64-v3` base build).
 
 ### Memory and storage
 
-Measured `v0.2.0` `MAXRSS` and peak per-card VRAM (pure dual RX 7900 XTX; see [BENCHMARKS.md](BENCHMARKS.md)):
+Measured `v0.3.0` `VmHWM` and peak per-card VRAM (pure dual RX 7900 XTX; see [BENCHMARKS.md](BENCHMARKS.md)):
 
 | Workload | Peak VRAM | Host RAM (`VmHWM` / 1-tok drop) | Notes |
 |---|---|---|---|
@@ -21,15 +21,15 @@ Measured `v0.2.0` `MAXRSS` and peak per-card VRAM (pure dual RX 7900 XTX; see [B
 | `Qwen4-35B-A3B` `UD-Q4_K_XL`, `TP=2` (`int8` or `nvfp4` KV) | ~15.3–18.4 GiB / card | 3.61–3.68 GiB | 100% VRAM weights + pure-VRAM KV up to `950K`. |
 | `Qwen4-35B-A3B` `Q8_0`, `TP=2` | ~21.6 GiB / card | 3.83 GB | 100% VRAM weights. |
 | `Qwen3.8-Flash-Next` `IQ3_S`, `TP=2` | ~23.7 GiB / card | 5.87 GiB (`4.09 GiB` drop) | Ostinato hot experts + zero-copy `--cpu-moe-mmap`; `8.94 GiB` at `128K`. |
-| `Qwen3.8-Flash-Next` `UD-Q4_K_XL`, `TP=2` | ~23.7 GiB / card | 6.75 GiB (`4.46 GiB` drop) | Zero-copy `--cpu-moe-mmap` (`-90.9%` vs. `v0.1.2`), 0 swap, inside 64 GB DDR5. |
-| `Qwen3.8-Flash-Next` `UD-Q5_K_XL`, `TP=2` | ~23.8 GiB / card | 6.75 GiB (`4.96 GiB` drop) | Pure dual-XTX; fits 100% in VRAM + 64 GB DDR5 via `--cpu-moe-mmap`. |
+| `Qwen3.8-Flash-Next` `UD-Q4_K_XL`, `TP=2` | ~23.7 GiB / card | 6.75 GiB (`5.34 GiB` drop) | Zero-copy `--cpu-moe-mmap` (`-84%` to `-90%` vs. competitors), 0 swap, inside 64 GB DDR5. |
+| `Qwen3.8-Flash-Next` `UD-Q5_K_XL`, `TP=2` | ~23.8 GiB / card | 6.75 GiB (`3.78 GiB` drop) | Pure dual-XTX; fits 100% in VRAM + 64 GB DDR5 via `--cpu-moe-mmap` (`-93%` vs. competitors). |
 | `Qwen3.8-Flash-Next` `UD-Q6_K_XL`, `TP=2` | ~23.95 GiB / card | 6.75 GiB (`5.10 GiB` drop) | Opt-in `--nvme-moe` live Tier-4 NVMe P2P or `--cuda-moe` sidecar. |
 
 `VmHWM` grows with context when KV pages spill to host DRAM (`35B` `UD-Q4_K_XL` stays flat at `3.61 GiB` even at `950K` in pure VRAM; `QFN IQ3_S` uses `8.94 GiB` at `128K`). Keep 4 GiB or more free host RAM for the OS and page cache; the pager auto-sizes its DRAM budget from `/proc/meminfo` `MemAvailable` and the launcher checks host RAM before opening model shards.
 
-For the NVMe KV / session tiers (`--kv-auto <dir>`, `--kv-cache-dir <dir>`), use a dedicated `ext4` or `xfs` directory on a non-OS NVMe drive with at least 4 GiB free and working `O_DIRECT`. Both tiers are opt-in and off by default. `v0.2.0` adds configurable lazy auto-pruning (`--kv-disk-budget-gib`, default `128`; `--kv-ttl-days`, default `30`). For strict `HipFile` NVMe-to-GPU P2P DMA (optional; automatic `io_uring` fallback otherwise), install an AIS-capable `amdgpu-dkms` driver (e.g., `amdgpu/7.2.3` in `dkms status`, KFD AIS capability `0x40`, verified via `ais-check -v`) and set `options nvme_core multipath=N`.
+For the NVMe KV / session tiers (`--kv-auto <dir>`, `--kv-cache-dir <dir>`), use a dedicated `ext4` or `xfs` directory on a non-OS NVMe drive with at least 4 GiB free and working `O_DIRECT`. Both tiers are opt-in and off by default. `v0.3.0` includes `NV-KV+` batched window-union paging, MoE-first `3.0 GiB` auto KV-RAM partitioning, and configurable lazy auto-pruning (`--kv-disk-budget-gib`, default `128`; `--kv-ttl-days`, default `30`). For strict `HipFile` NVMe-to-GPU P2P DMA (optional; automatic `io_uring` fallback otherwise), install an AIS-capable `amdgpu-dkms` driver (e.g., `amdgpu/7.2.3` in `dkms status`, KFD AIS capability `0x40`, verified via `ais-check -v`) and set `options nvme_core multipath=N`.
 
-### Not supported in `v0.2.1`
+### Not supported in `v0.3.0`
 
 - WSL2.
 - RDNA3 APUs (`gfx1103`, `gfx115x`).
@@ -122,7 +122,7 @@ Primary HIP binaries carry zero link-time dependency on either sidecar library a
 
 ### Optional kernel tuning (NVMe P2P & low-jitter CPU-MoE)
 
-- **Strict `HipFile` NVMe-to-GPU P2P:** Requires an AIS-capable `amdgpu-dkms` driver (e.g., `amdgpu/7.2.3` in `dkms status`, KFD AIS capability `0x40`, `ais-check -v` 4/4 `True`) and `options nvme_core multipath=N` in `/etc/modprobe.d/` + `update-initramfs`. Without this, `v0.2.0` falls back automatically to `IoUringBounceTransport`.
+- **Strict `HipFile` NVMe-to-GPU P2P:** Requires an AIS-capable `amdgpu-dkms` driver (e.g., `amdgpu/7.2.3` in `dkms status`, KFD AIS capability `0x40`, `ais-check -v` 4/4 `True`) and `options nvme_core multipath=N` in `/etc/modprobe.d/` + `update-initramfs`. Without this, `v0.3.0` falls back automatically to `IoUringBounceTransport`.
 - **Low-jitter CPU-MoE (`nohz_full`):** On dedicated inference hosts, adding `nohz_full=1-7 rcu_nocbs=1-7 irqaffinity=0` (keeping CPU `C6` states enabled) reduces OS timer jitter on pinned CPU-MoE worker cores.
 
 ## Model selection and runtime flags

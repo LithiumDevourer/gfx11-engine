@@ -22,7 +22,7 @@ All notable changes to `gfx11-engine` are documented here.
 - **Unsloth Dynamic 3.5 GGUF & single-XTX (`TP=1`) polish:**
   - Verified support for Unsloth Dynamic 3.5 `Qwen4-35B-A3B UD-Q4_K_XL` (`TP=2` up to **`381.5 tok/s`** JSON ON, `310.8` code ON, `341.2` code OFF; `TP=1` with `--ostinato` `187.6 / 194.8 / 227.1` ON, `251.6` code OFF).
   - Fixed `kTP == 1` Ostinato identity mapping and `--cal-text` max-cut guard (`+11%` on `35B TP=1`), added backwards-compatible 32-byte `"FP01"` `.cal` GGUF fingerprint verification and mismatch warnings, added 0-ULP streaming `Q8_0` `lm_head` fastpath (`k_head_q8_f32_s50`) + `(Q6_K, Q8_0)` persistent MoE pair, and added Zen 4 AVX-512 `Q8_0` `2row` CPU MoE (`35B Q8_0 TP=1` `140.1 / 143.3 / 135.7` ON, `162.8` code OFF).
-- **4-engine RAM shootout (`MEMORY_COMPARISON.md`):** Added `Pyroclast 0.6.3` and `QFN UD-Q5_K_XL` across `gfx11-engine v0.3.0`, `Strata-rdna3`, `Carnelian`, and `Pyroclast` (`gfx11-engine` uses **84%–93%** less system RAM).
+- **4-engine RAM shootout (`docs/BENCHMARKS.md` Suite G):** Added `Pyroclast 0.6.3` and `QFN UD-Q5_K_XL` across `gfx11-engine v0.3.0`, `Strata-rdna3`, `Carnelian`, and `Pyroclast` (`gfx11-engine` uses **84%–93%** less system RAM).
 
 ### Changed
 - All 3 HIP binaries remain locked at `SPILL_SUM == 82` (`0` new spills), `STRAY_NON_AVX512_SYMS == 0`, `sizeof(gx::tp2::Args) == 1120`, 9/9 zero-env selftests PASS, and `0` new `dmesg gcvm`.

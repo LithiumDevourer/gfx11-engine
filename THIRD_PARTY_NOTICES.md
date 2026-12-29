@@ -92,4 +92,4 @@ This project implements its own inference engine. Its model loaders, quantizatio
 
 ## Acknowledgements
 
-Thanks to the maintainers of llama.cpp/GGML, Strata, Carnelian, Crimson, Unsloth, Inco AI, RadixArk, and the Qwen team for publishing formats, weights, and reference code that made a clean-room RDNA3 engine feasible.
+Thanks to the maintainers of llama.cpp/GGML, Strata, Carnelian, Pyroclast, Crimson, Unsloth, Inco AI, RadixArk, and the Qwen team for publishing formats, weights, and reference code that made a clean-room RDNA3 engine feasible.

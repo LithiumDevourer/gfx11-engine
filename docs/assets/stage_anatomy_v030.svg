@@ -157,7 +157,7 @@
 <text x="760" y="742" text-anchor="end" font-size="12" fill="#8b95a7" class="mono">64.6%</text>
 
 <line x1="56" y1="766" x2="760" y2="766" stroke="#272c38"/>
-<text x="56" y="790" font-size="11" fill="#8b95a7" class="sans">*64-tok cold-mmap anatomy capture (first-pass fault-in); steady-state 4K medians reach 101.5–128.9 (Q4XL+4070 Ti) &amp; 32.2–35.9 tok/s (Q6XL --nvme-moe).</text>
+<text x="56" y="790" font-size="10" fill="#8b95a7" class="sans">*64-tok cold-mmap capture; steady-state 4K medians reach 101.5–128.9 (Q4XL+4070 Ti) &amp; 32.2–35.9 tok/s (Q6XL --nvme-moe).</text>
 
 <!-- Bottom Right Panel: Key v0.3.0 Bottleneck Insights -->
 <rect x="812" y="420" width="556" height="396" rx="10" fill="#161920" stroke="#272c38"/>

@@ -106,7 +106,7 @@ Every change must pass all of the following on the target hardware before it is 
    python3 tools/readelf_desc.py build/gfx11-35b-tp2  > /tmp/readelf_35b_tp2.txt
    python3 tools/readelf_desc.py build/gfx11-35b-tp1  > /tmp/readelf_35b_tp1.txt
    ```
-   Compare the `spill` column per kernel against the pre-change build. The recorded `v0.1.2` baseline is **`SPILL_SUM == 82`** on each of the three binaries, with `0` new spills and `0` spills on newly added kernels. Do not raise the baseline.
+   Compare the `spill` column per kernel against the pre-change build. The recorded `v0.3.0` baseline is **`SPILL_SUM == 82`** on each of the three binaries, with `0` new spills and `0` spills on newly added kernels. Do not raise the baseline.
 
 4. **Non-AVX-512 host audit — zero stray AVX-512 instructions**
    Run an `objdump -d -C` scan over each binary and require every `%zmm`/mask-register/EVEX instruction outside the `gx::cpumoe::*avx512*` symbols to be absent:
@@ -130,7 +130,7 @@ Every change must pass all of the following on the target hardware before it is 
        if bad_syms: sys.exit(1)
    PY
    ```
-   The `v0.1.2` baseline is `STRAY_NON_AVX512_SYMS == 0` on all three binaries (17 AVX-512 symbols).
+   The `v0.3.0` baseline is `STRAY_NON_AVX512_SYMS == 0` on all three binaries (17 AVX-512 symbols).
 
 5. **GCVM delta — zero new lines**
    Capture `dmesg | grep -i gcvm` before and after each test session and diff the exact lines (counts alone are not enough; the ring buffer can evict old lines). Any new `GCVM` / `amdgpu` fault means stop, revert, and report.
