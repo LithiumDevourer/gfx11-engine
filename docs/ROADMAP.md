@@ -14,6 +14,10 @@
 
 - **Wave32 `WMMA` Verify + `SAM` + `PfBurst`.** Replace scalar/`sdot4` multi-token verification with RDNA3 Wave32 `WMMA` verify kernels (`T=8..64`), unlocking high-speed `SAM + PfBurst` lossless file-edit verification.
 
+## Planned for `v0.4.5`
+
+- **`DFlash-2 + DDTree` & Dynamic `TreeWY` Verification.** Construct optimal prefix-closed speculative draft trees from single-pass `DFlash-2` block-diffusion outputs using fork-calibrated tree scoring (`DDTree` / `DForkTree`), verified inside a single static HIP graph via dynamic-parent `TreeWY` with lossless draft-free `DICE` tree verification and cold-tier branch pruning.
+
 ## Planned for `v0.5.0`
 
 - **Continuous Batching + Hybrid Radix Cache.** Expanded continuous batching paired with a hybrid radix prefix cache (sharing KV and linear-attention/GDN state prefixes across concurrent requests and turns).
