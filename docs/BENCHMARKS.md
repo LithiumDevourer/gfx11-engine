@@ -161,3 +161,17 @@ Measured on identical hardware, identical GGUF files, and identical sampling set
 | `Carnelian` | `[TBD]` | `[TBD]` | `[TBD]` |
 | `Strata-rdna3` | `[TBD]` | `[TBD]` | `[TBD]` |
 | `Pyroclast` / `Crimson` / `llama.cpp` | `[TBD]` | `[TBD]` | `[TBD]` |
+
+## Math fidelity & parity (`v0.3.0`)
+
+Internal verification summary across all shipped `v0.3.0` execution paths (all default paths are `0-ULP` greedy / `DIFF=0` fixed-seed `DICE` distribution-exact; opt-in approximations are gated by `--kl-dump` `sym_KLD <= 1e-3` against the FP32 reference or sparse-indexer argmax + passkey recall):
+
+| Path / Subsystem | Comparison | Measured Fidelity / Parity | Gate |
+|---|---|---|---|
+| **Batched `T=5` verify vs. `T=1` sequential** (`commit_gate.sh`) | Greedy logits | `worst cos = 1.00000000`, `argmax 5/5`, `top10 5/5` | `0-ULP` lossless (`PASS`) |
+| **Speculative decode (`DFlash-2` + `SAM` + `EVICT`)** | `--spec 7/15` vs. `--spec 0` (`DICE`, fixed seed) | **`DIFF = 0/2048`** (`35B TP=2`, `35B TP=1`, `35B Q8_0`, `QFN IQ3_S`, `UD-Q4_K_XL`, `UD-Q5_K_XL`); **`0/512`** (`UD-Q6_K_XL` & 400B-class) | Distribution-exact (`PASS`) |
+| **Multi-tier MoE (`--hip-moe` / `--cuda-moe` / `AVX-512` / `AVX2` / `--nvme-moe`)** | Sidecar, CPU, and NVMe P2P vs. GPU FP64 ref | `cos = 1.000000000` (`45/45` standalone), `t1_bdiff = 0`, `2row_bdiff = 0`, `bit_diffs = 0`, `crc_bad = 0` (`12/12` P2P) | `0-ULP` lossless (`PASS`) |
+| **Tier-3 NVMe KV paging (`NV-KV+`)** | Forced `128K` spill (`--spec 15` vs. `--spec 0`, `int8` & `nvfp4`) | **`DIFF = 0/256`**, `PASSKEY = YES`, `n_posix_reads = 0`, `io_err = 0`, `dup_writes = 0` | `0-ULP` lossless (`PASS`) |
+| **Continuous batching (`--serve --max-batch 8`)** | Staggered `B=4` mixed-`DICE` & chunked-prefill interleave | **`DIFF = 0/156 + 0/72`** (`--batch-selftest`) | Distribution-exact (`PASS`) |
+| **Opt-in `--kv-dc-box`** (`--qsa-indexer 0 --kv-dc-box`, 0 trained weights) | Dense prefix (`0..2047`) & sparse window (`2048..2559`) vs. dense ref (`35B TP=2 int8`) | Dense prefix: **`sym_KLD = 0.000000e+00`** (`100.00%` top-1); Sparse window: **`84.57%` top-1** (`+3.12 pp` vs. model's native trained `QSAIndexer` `81.45%`); `128K` forced spill `DIFF = 0/256`, `PASSKEY = YES` | Opt-in sparse indexer (`PASS`) |
+| **Chunked prefill determinism** (`commit_gate.sh` Check 7) | Repeat 4K real-prose runs (`C=512` × 2) | Bit-identical output hash (`Run1 == Run2 IDENTICAL`) | Deterministic (`PASS`) |
