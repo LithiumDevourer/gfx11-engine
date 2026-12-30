@@ -2,36 +2,29 @@
 
 > **Draft — not shipped in `v0.3.0`.** Everything under "Planned" is future work and subject to change. For what is shipped and verified today, see [README.md](../README.md), [CHANGELOG.md](../CHANGELOG.md), and [BENCHMARKS.md](BENCHMARKS.md).
 
-## Planned for `v0.3.5`
+## Planned — next major release
+
+The work originally planned across `v0.3.5`–`v0.5.5` is being rolled into one major update (alongside planned new model families below):
 
 - **Single-GPU `Qwen3.8-Flash-Next` (`TP=1`).** Add a `TP=1` build target (`gfx11-qfn-tp1`) for running `Qwen3.8-Flash-Next` (125B) on a single RDNA3 GPU alongside host DDR5 / optional sidecar / Tier-4 NVMe MoE tiers.
-- **Vision support.** Multimodal vision encoder support with three residency modes:
+- **Vision support.** Multimodal vision encoder support (`mmproj` ViT with L2-swizzled WMMA and pinned-ring staging) in three residency modes:
   - **On-demand (planned default):** keep the vision encoder hot in host DRAM (or optionally NVMe), stage it into VRAM on demand when images arrive, and offload it back once all images are processed so zero VRAM is displaced during text-only decode.
   - **Static VRAM:** keep the vision encoder permanently resident in VRAM for minimum image-turn latency.
   - **Static DRAM:** keep and execute the vision encoder in host DRAM without touching VRAM.
-
-## Planned for `v0.4.0`
-
 - **Wave32 `WMMA` Verify + `SAM` + `PfBurst`.** Replace scalar/`sdot4` multi-token verification with RDNA3 Wave32 `WMMA` verify kernels (`T=8..64`), unlocking high-speed `SAM + PfBurst` lossless file-edit verification.
-
-## Planned for `v0.4.5`
-
 - **`DFlash-2 + DDTree` & Dynamic `TreeWY` Verification.** Construct optimal prefix-closed speculative draft trees from single-pass `DFlash-2` block-diffusion outputs using fork-calibrated tree scoring (`DDTree` / `DForkTree`), verified inside a single static HIP graph via dynamic-parent `TreeWY` with lossless draft-free `DICE` tree verification and cold-tier branch pruning.
-
-## Planned for `v0.5.0`
-
 - **Continuous Batching + Hybrid Radix Cache.** Expanded continuous batching paired with a hybrid radix prefix cache (sharing KV and linear-attention/GDN state prefixes across concurrent requests and turns).
+- **`0-ULP` long-context & serving polish.** Exact 4-lane QSA decode scorer (`QSA_QUAD`), low-VRAM prefill slot loaning, and multi-tier `0-ULP` kernel polish.
 
 ## Planned model support
 
-Model-family additions are best-effort and may land incrementally across future releases:
+Targeted to land alongside the next major release where possible (best-effort):
 
 - **All Qwen4-family models** as they release.
 - **Tied in priority (order TBD):** `Muse Glimmer 1.5 30B` and `Mistral 5 Nano`.
 - **Additional larger MoE families**, in planned order:
   1. `Hy4.1-Flash`
-  2. `GLM-5.3-Flash`
-  3. `DeepSeek-V4.1-Flash`
+  2. `DeepSeek-V4.1-Flash`
 
 ## Later & backlog
 
