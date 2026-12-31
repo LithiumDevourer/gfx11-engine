@@ -33,6 +33,7 @@ static inline bool d3_rb_enabled() {
     return on;
 }
 
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 // ============================================================================
 // 1. Single-Launch All-Layer GDN Conv + SSM State Commit (0-ULP Bit-Exact)
 // ============================================================================
@@ -318,7 +319,10 @@ __global__ void k_idx_k_append_all_b(const LayerAddr* __restrict__ lay_dev, int 
         __syncthreads();
         if (tid < (kNrot >> 1)) {
             const int i = tid, j = tid + (kNrot >> 1);
-            const int rp = (pos == 0) ? 0 : (4 * (pos >> 2));
+            const int rp = (pos == 0)
+                               ? 0
+                               : gx::vis::mrope_idx_grp_pos(pos >> 2, i, g_mrope_dev.delta,
+                                                            g_mrope_dev.open_grp);
             const float th = (float)rp * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
             const float a0 = sm[i], b0 = sm[j];
@@ -347,6 +351,15 @@ template <typename Spec>
 static inline bool launch_rollback_d3(const BatchSnap& snap, const Args* Pt, int a,
                                       const LayerAddr* lay_dev, float* conv_base, float* ssm_base,
                                       const BatchSpace& S, hipStream_t s) {
+    if constexpr (Spec::kAttnPattern == gx::AttnPatternKind::kGdpDsaMqa) {
+        (void)snap; (void)lay_dev; (void)conv_base; (void)ssm_base; (void)S;
+        if (a < 0 || a > kMaxT) return false;
+        gx::nemochonk::nc_rollback_single(Pt[0].rank, a, s);
+        return true;
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)snap; (void)lay_dev; (void)conv_base; (void)ssm_base; (void)S;
+        return gx::dsv41::dsv41_rollback_single(Pt[0].rank, a, s);
+    } else {
     if (!d3_rb_enabled()) return false;
     if (a < 1 || a > kMaxT) return false;
     if (Pt[0].gdn_i8) return false;  // --gdn-i8 stays on legacy sq_gdn path
@@ -377,6 +390,7 @@ static inline bool launch_rollback_d3(const BatchSnap& snap, const Args* Pt, int
         GXH(hipGetLastError());
     }
     return true;
+    }  // else (!kGdpDsaMqa)
 }
 
 
@@ -649,7 +663,10 @@ __global__ void k_idx_k_append_tree_commit_b(const LayerAddr* __restrict__ lay_d
         __syncthreads();
         if (tid < (kNrot >> 1)) {
             const int i = tid, j = tid + (kNrot >> 1);
-            const int rp = (pos == 0) ? 0 : (4 * (pos >> 2));
+            const int rp = (pos == 0)
+                               ? 0
+                               : gx::vis::mrope_idx_grp_pos(pos >> 2, i, g_mrope_dev.delta,
+                                                            g_mrope_dev.open_grp);
             const float th = (float)rp * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
             const float a0 = sm[i], b0 = sm[j];
@@ -739,6 +756,17 @@ static inline bool launch_rollback_tree_d4(const BatchSnap& snap, const Args& P0
                                            d4_tree::PathDesc path, const LayerAddr* lay_dev,
                                            float* conv_base, float* ssm_base, __half* kc_base,
                                            __half* vc_base, const BatchSpace& S, hipStream_t s) {
+    if constexpr (Spec::kAttnPattern == gx::AttnPatternKind::kGdpDsaMqa) {
+        (void)snap; (void)lay_dev; (void)conv_base; (void)ssm_base;
+        (void)kc_base; (void)vc_base; (void)S;
+        if (path.a < 0 || path.a > kMaxT) return false;
+        gx::nemochonk::nc_rollback_single(P0.rank, path.a, s);
+        return true;
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)snap; (void)lay_dev; (void)conv_base; (void)ssm_base;
+        (void)kc_base; (void)vc_base; (void)S;
+        return gx::dsv41::dsv41_rollback_single(P0.rank, path.a, s);
+    } else {
     if (path.a < 1 || path.a > kMaxT) return false;
     if (P0.gdn_i8) return false;
     if (!snap.conv || snap.conv == conv_base) return false;
@@ -771,6 +799,28 @@ static inline bool launch_rollback_tree_d4(const BatchSnap& snap, const Args& P0
         GXH(hipGetLastError());
     }
     return true;
+    }  // else (!kGdpDsaMqa)
 }
+#else
+// Muse-Glimmer-1.5 (pure-attention dense) and Hy4.1-Flash (SWA-512 ring KV + MLA IndexPool)
+// both have 0 GDN and 0 Qwen4 PLE; linear/ring KV writes are 0-ULP rollback-invariant!
+template <typename Spec>
+static inline bool launch_rollback_d3(const BatchSnap& snap, const Args* Pt, int a,
+                                      const LayerAddr* lay_dev, float* conv_base, float* ssm_base,
+                                      const BatchSpace& S, hipStream_t s) {
+    (void)snap; (void)Pt; (void)lay_dev; (void)conv_base; (void)ssm_base; (void)S; (void)s;
+    return (a >= 1 && a <= kMaxT);
+}
+
+template <typename Spec>
+static inline bool launch_rollback_tree_d4(const BatchSnap& snap, const Args& P0,
+                                           d4_tree::PathDesc path, const LayerAddr* lay_dev,
+                                           float* conv_base, float* ssm_base, __half* kc_base,
+                                           __half* vc_base, const BatchSpace& S, hipStream_t s) {
+    (void)snap; (void)P0; (void)lay_dev; (void)conv_base; (void)ssm_base;
+    (void)kc_base; (void)vc_base; (void)S; (void)s;
+    return (path.a >= 1 && path.a <= kMaxT);
+}
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 
 }  // namespace d3_rb

@@ -39,8 +39,25 @@
 #include "kernels/kv_nvfp4.hip"
 #include "prefill/prefill_gdn_flashqla.hip"
 #include "prefill/prefill_moe_h11p.hip"
+#include "vision/vis_types.hpp"
 
 namespace gx_s503 {
+
+__device__ __forceinline__ int s503_mrope_pos(
+    int logical_pos, int i_pair,
+    const gx::vis::MropePos3D* pos3d, int pos3d_base, int n_pos3d,
+    int32_t prev_delta, gx::vis::MropeOpenGrp prev_open) {
+    if (pos3d && logical_pos >= pos3d_base && logical_pos < pos3d_base + n_pos3d) {
+        const gx::vis::MropePos3D p = pos3d[logical_pos - pos3d_base];
+        const int ax = gx::vis::mrope_axis_for_pair(i_pair);
+        return (ax == 0) ? p.t : ((ax == 1) ? p.h : p.w);
+    }
+    if (prev_open.blk >= 0 && (logical_pos >> 2) == prev_open.blk && (logical_pos & 3) == 0) {
+        const int ax = gx::vis::mrope_axis_for_pair(i_pair);
+        return (ax == 0) ? prev_open.pos_t : ((ax == 1) ? prev_open.pos_h : prev_open.pos_w);
+    }
+    return logical_pos + prev_delta;
+}
 
 using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
 using v8f32  = float    __attribute__((ext_vector_type(8)));
@@ -456,7 +473,10 @@ template <int W, int KNROT>
 __global__ void __launch_bounds__(256, 4)
 k_s503_qrope_gate32(const float* __restrict__ src, float* __restrict__ dst,
                     const float* __restrict__ gamma, int hstride, int tstride,
-                    int pos0, float rms_eps, float rope_base) {
+                    int pos0, float rms_eps, float rope_base,
+                    const gx::vis::MropePos3D* __restrict__ pos3d = nullptr,
+                    int pos3d_base = 0, int n_pos3d = 0, int32_t prev_delta = 0,
+                    gx::vis::MropeOpenGrp prev_open = gx::vis::kInactiveOpenGrp) {
     static_assert(W == 256, "k_s503_qrope_gate32 specialized for W=256");
     const int t = (int)blockIdx.x;
     const int h = (int)blockIdx.y;
@@ -483,7 +503,9 @@ k_s503_qrope_gate32(const float* __restrict__ src, float* __restrict__ dst,
     s503_lds_barrier();
     if (i < (KNROT >> 1)) {
         const int a = i, b = i + (KNROT >> 1);
-        const float th = (float)(pos0 + t) * __powf(rope_base, -2.0f * (float)i / (float)KNROT);
+        const int rpos = s503_mrope_pos(pos0 + t, i, pos3d, pos3d_base, n_pos3d,
+                                        prev_delta, prev_open);
+        const float th = (float)rpos * __powf(rope_base, -2.0f * (float)i / (float)KNROT);
         const float cs = __cosf(th), sn = __sinf(th);
         const float xa = sm[a], xb = sm[b];
         sm[a] = xa * cs - xb * sn;

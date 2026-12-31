@@ -15,6 +15,7 @@
 #include <cstdint>
 
 #include "common/quant_all.hpp"
+#include "kernels/kacq_s50.cuh"
 
 namespace gx {
 
@@ -32,6 +33,7 @@ namespace gx {
 template <uint32_t T>
 __global__ void dequant_row_kernel(const uint8_t* __restrict__ src, float* __restrict__ dst,
                                   int64_t n) {
+    GX_KACQ();
     constexpr int BE = QT<T>::kBE, BB = QT<T>::kBB;
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (int64_t)gridDim.x * blockDim.x) {
@@ -56,12 +58,28 @@ inline bool dequant_row_gpu(uint32_t type, const void* d_src_row, float* d_dst, 
             dequant_row_kernel<kT_IQ4_NL><<<blocks, 256, 0, stream>>>(s, d_dst, n);
             break;
         case kT_Q2_0: dequant_row_kernel<kT_Q2_0><<<blocks, 256, 0, stream>>>(s, d_dst, n); break;
+        case kT_Q2_K: dequant_row_kernel<kT_Q2_K><<<blocks, 256, 0, stream>>>(s, d_dst, n); break;
         case kT_Q3_K: dequant_row_kernel<kT_Q3_K><<<blocks, 256, 0, stream>>>(s, d_dst, n); break;
         case kT_Q4_K: dequant_row_kernel<kT_Q4_K><<<blocks, 256, 0, stream>>>(s, d_dst, n); break;
         case kT_Q5_K: dequant_row_kernel<kT_Q5_K><<<blocks, 256, 0, stream>>>(s, d_dst, n); break;
         case kT_Q6_K: dequant_row_kernel<kT_Q6_K><<<blocks, 256, 0, stream>>>(s, d_dst, n); break;
+        case kT_IQ2_XXS:
+            dequant_row_kernel<kT_IQ2_XXS><<<blocks, 256, 0, stream>>>(s, d_dst, n);
+            break;
+        case kT_IQ2_XS:
+            dequant_row_kernel<kT_IQ2_XS><<<blocks, 256, 0, stream>>>(s, d_dst, n);
+            break;
+        case kT_IQ1_S:
+            dequant_row_kernel<kT_IQ1_S><<<blocks, 256, 0, stream>>>(s, d_dst, n);
+            break;
         case kT_IQ4_XS:
             dequant_row_kernel<kT_IQ4_XS><<<blocks, 256, 0, stream>>>(s, d_dst, n);
+            break;
+        case kT_MXFP4:
+            dequant_row_kernel<kT_MXFP4><<<blocks, 256, 0, stream>>>(s, d_dst, n);
+            break;
+        case kT_NVFP4:
+            dequant_row_kernel<kT_NVFP4><<<blocks, 256, 0, stream>>>(s, d_dst, n);
             break;
         default: {
             std::fprintf(stderr, "dequant_row_gpu: unsupported type %u\n", type);
@@ -102,6 +120,7 @@ __device__ __forceinline__ float dot_row_dev(const uint8_t* __restrict__ row,
 template <uint32_t T>
 __global__ void gemv_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
                             float* __restrict__ y, int64_t M, int64_t K, int64_t rb, int accum) {
+    GX_KACQ();
     const int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
     const int64_t m = (int64_t)warp;
     if (m >= M) return;
@@ -156,6 +175,9 @@ inline bool gemv_quant(uint32_t type, const void* d_W, const float* d_x, float* 
         case kT_Q2_0:
             gemv_kernel<kT_Q2_0><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
             break;
+        case kT_Q2_K:
+            gemv_kernel<kT_Q2_K><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
+            break;
         case kT_Q3_K:
             gemv_kernel<kT_Q3_K><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
             break;
@@ -168,8 +190,23 @@ inline bool gemv_quant(uint32_t type, const void* d_W, const float* d_x, float* 
         case kT_Q6_K:
             gemv_kernel<kT_Q6_K><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
             break;
+        case kT_IQ2_XXS:
+            gemv_kernel<kT_IQ2_XXS><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
+            break;
+        case kT_IQ2_XS:
+            gemv_kernel<kT_IQ2_XS><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
+            break;
+        case kT_IQ1_S:
+            gemv_kernel<kT_IQ1_S><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
+            break;
         case kT_IQ4_XS:
             gemv_kernel<kT_IQ4_XS><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
+            break;
+        case kT_MXFP4:
+            gemv_kernel<kT_MXFP4><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
+            break;
+        case kT_NVFP4:
+            gemv_kernel<kT_NVFP4><<<blocks, 256, 0, stream>>>(W, d_x, d_y, M, K, rb, accum);
             break;
         default: {
             std::fprintf(stderr, "gemv_quant: unsupported type %u\n", type);

@@ -25,11 +25,15 @@
 #include <cstdlib>
 
 #include "kernels/tp2_forward.hip"
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+#include "kernels/burst_v04_wmma.hip"   // v0.4.0 Stage W4: Unified single-pass WMMA PfBurst (opt-in)
+#endif
+#include "mtp/sam_splice_v04.hpp"       // v0.4.0 Stage W4: Online Blumer SAM + Splice controller (opt-in)
 
 namespace gx {
 namespace tp2 {
 
-static constexpr int kMaxT = (gx::ActiveSpec::kEmbd <= 2048) ? 16 : 8;
+static constexpr int kMaxT = 16;
 static const int kQsaTileB = 512;               // §44.28: match T=1 kQsaTile=512 (<= 16 KB at T=8)
 // §44.19: A/B switch for the single-pass GDN (GX_GDNB=0 forces the per-token path).
 static inline bool g_bgd_b = true;
@@ -39,7 +43,8 @@ static inline bool g_bgd_b_init() {
     return g_bgd_b;
 }
 static const int kArSlotsB = 16;                // §44.19: batched AR payload slots
-static const int kArBatchStride = kMaxT * kEmbd; // one slot holds kMaxT x kEmbd floats
+static constexpr int kArMaxT = (kMaxBatchSlots > kMaxT) ? kMaxBatchSlots : kMaxT;
+static const int kArBatchStride = kArMaxT * kEmbd; // one slot holds up to kArMaxT x kEmbd floats
 
 // ---------------------------------------------------------------- per-token buffer set
 struct BatchSpace {
@@ -57,6 +62,7 @@ struct BatchSpace {
     uint16_t* aux_ssc = nullptr;  // Phase 4 Wave 4D: pristine ssm_sc base
 
     int maxt = 0;
+    int head_rows_loc = 0;
     float* R = nullptr;          // [maxt][kD]
     float* mixed = nullptr;      // [maxt][kEmbd]
     float* block_out = nullptr;  // [maxt][kEmbd]
@@ -73,7 +79,7 @@ struct BatchSpace {
     float* kv = nullptr;         // [maxt][2*kHeadDim]
     float* attn_o = nullptr;     // [maxt][kQsaOutKLoc]
     float* qsa_part_b = nullptr; // §44.28: [maxt][kLocQHeads][kQsaSplits][2 + kHeadDim] (1.58 MiB)
-    float* logits_loc = nullptr; // [maxt][kHeadRowsLoc]
+    float* logits_loc = nullptr; // [maxt][head_rows_loc]
     float* ple_emb = nullptr;    // [maxt][kEmbd]
     float* rlogits = nullptr;    // [maxt][512]
     float* inject = nullptr;     // [maxt][kHc]
@@ -141,9 +147,40 @@ static inline int* bs_iarr(size_t n, const char* what) {
     return p;
 }
 
-static inline bool batch_alloc(BatchSpace& S, int maxt) {
+static inline bool batch_alloc(BatchSpace& S, int maxt, int head_rows_loc = (int)kHeadRowsLoc) {
     S.maxt = maxt;
     const size_t T = (size_t)maxt;
+    const size_t hrows = (head_rows_loc > 0) ? (size_t)head_rows_loc : (size_t)kHeadRowsLoc;
+    S.head_rows_loc = (int)hrows;
+#if GX_ACTIVE_IS_GLIMMER15
+    // Slim dense-only BatchSpace: ZERO MoE, GDN, HC, PLE, or Indexer allocations!
+    S.R          = bs_arr(T * kEmbd, "R");
+    S.mixed      = bs_arr(T * kEmbd, "mixed");
+    S.block_out  = bs_arr(T * kEmbd, "block_out");
+    S.logits_loc = bs_arr(T * hrows, "logits_loc");
+    S.pos        = bs_iarr(T, "pos");
+    S.slot_id    = bs_iarr(T, "slot_id");
+    return true;
+#elif GX_ACTIVE_IS_HY41
+    // Slim Hy4.1 BatchSpace (0 GDN / 0 PLE / 0 Qwen4-HC scratch; Hy4.1 state lives in Hy41CardRuntime!)
+    S.R          = bs_arr(T * kD, "R");
+    S.mixed      = bs_arr(T * kEmbd, "mixed");
+    S.block_out  = bs_arr(T * kEmbd, "block_out");
+    S.logits_loc = bs_arr(T * hrows, "logits_loc");
+    S.pos        = bs_iarr(T, "pos");
+    S.slot_id    = bs_iarr(T, "slot_id");
+    return true;
+#else
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        // Slim NemoChonk BatchSpace: state/scratch live in nc_ctx(r) (saves ~250 MiB/card VRAM!)
+        S.R          = bs_arr(T * kD, "R");
+        S.mixed      = bs_arr(T * kEmbd, "mixed");
+        S.block_out  = bs_arr(T * kEmbd, "block_out");
+        S.logits_loc = bs_arr(T * hrows, "logits_loc");
+        S.pos        = bs_iarr(T, "pos");
+        S.slot_id    = bs_iarr(T, "slot_id");
+        return true;
+    }
     S.R = bs_arr(T * kD, "R");
     S.mixed = bs_arr(T * kEmbd, "mixed");
     S.block_out = bs_arr(T * kEmbd, "block_out");
@@ -159,8 +196,8 @@ static inline bool batch_alloc(BatchSpace& S, int maxt) {
     S.qg = bs_arr(T * kQsaQLoc, "qg");
     S.kv = bs_arr(T * 2 * kLocKvHeads * kHeadDim, "kv");
     S.attn_o = bs_arr(T * kQsaOutKLoc, "attn_o");
-    S.qsa_part_b = bs_arr(T * kLocQHeads * (kEmbd <= 2048 ? 32 : kQsaSplits) * (2 + kHeadDim), "qsa_part_b");
-    S.logits_loc = bs_arr(T * kHeadRowsLoc, "logits_loc");
+    S.qsa_part_b = bs_arr(T * kLocQHeads * gx::ActiveSpec::kAttnSplits * (2 + kHeadDim), "qsa_part_b");
+    S.logits_loc = bs_arr(T * hrows, "logits_loc");
     S.ple_emb = bs_arr(T * kEmbd, "ple_emb");
     S.rlogits = bs_arr(T * kExperts, "rlogits");
     S.inject = bs_arr(T * kHc, "inject");
@@ -184,8 +221,8 @@ static inline bool batch_alloc(BatchSpace& S, int maxt) {
     S.gated = bs_arr(kD, "gated");
     S.scr = bs_arr(kGdnQkvLoc, "scr");
     S.scr2 = bs_arr(kGdnQkvLoc, "scr2");
-    S.qkv_t = bs_arr((int64_t)kLayers * kMaxT * kGdnQkvLoc, "qkv_t");
-    S.mixed0 = bs_arr((int64_t)kLayers * kMaxT * kEmbd, "mixed0");
+    S.qkv_t = bs_arr((int64_t)kLayers * (int64_t)T * kGdnQkvLoc, "qkv_t");
+    S.mixed0 = bs_arr((int64_t)kLayers * (int64_t)T * kEmbd, "mixed0");
     S.idx_ktmp_t = bs_arr((size_t)kQsaSlots * T * 128, "idx_ktmp_t");
     S.hc_xn_q8 = (void*)bs_arr((size_t)T * (size_t)(kD >> 5) * 12, "hc_xn_q8");
     // ---- 44.40 bit 1/2 scratch (`S.idx_q_t` 512 q floats/token, 2056 selection slots/token)
@@ -201,6 +238,7 @@ static inline bool batch_alloc(BatchSpace& S, int maxt) {
     S.attn_o_q8 = (gxi::BlockQ8_1*)bs_arr(T * (size_t)(kQsaOutKLoc >> 5) * bq_f, "attn_o_q8");
     S.down_part = bs_arr(T * (size_t)kTopK * (size_t)kEmbd, "down_part");
     return true;
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 }
 
 static inline void batch_free(BatchSpace& S) {
@@ -224,36 +262,37 @@ static inline void batch_free(BatchSpace& S) {
 
 static inline Args batch_args(const Args& P, const BatchSpace& S, int t) {
     Args A = P;
-    A.R = S.R + (int64_t)t * kD;
-    A.mixed = S.mixed + (int64_t)t * kEmbd;
-    A.block_out = S.block_out + (int64_t)t * kEmbd;
-    A.qkv = S.qkv + (int64_t)t * kGdnQkvLoc;
-    A.z = S.z + (int64_t)t * kGdnGateLoc;
-    A.y = S.y + (int64_t)t * kGdnQkvLoc;
-    A.ssm_o = S.ssmo + (int64_t)t * kGdnGateLoc;
-    A.sh_out = S.sh_out + (int64_t)t * kEmbd;
-    A.routed = S.routed + (int64_t)t * kEmbd;
-    A.hbuf = S.hbuf + (int64_t)t * (int64_t)kTopK * kFfn;
-    A.sh_h = S.sh_h + (int64_t)t * kFfn;
-    A.qg = S.qg + (int64_t)t * kQsaQLoc;
-    A.kv = S.kv + (int64_t)t * 2 * kLocKvHeads * kHeadDim;
-    A.attn_o = S.attn_o + (int64_t)t * kQsaOutKLoc;
-    A.logits_loc = S.logits_loc + (int64_t)t * kHeadRowsLoc;
-    A.ple_emb = S.ple_emb + (int64_t)t * kEmbd;
-    A.router_logits = S.rlogits + (int64_t)t * kExperts;
-    A.inject = S.inject + (int64_t)t * kHc;
-    A.xn = S.hc_xn + (int64_t)t * kD;
-    A.rs = S.rs_t + (int64_t)t * kHc;
-    A.lo = S.lo_t + (int64_t)t * kLR;
-    A.gate = S.gate_t + (int64_t)t * kD;
+    const int64_t hrows = (S.head_rows_loc > 0) ? (int64_t)S.head_rows_loc : (int64_t)kHeadRowsLoc;
+    A.R = S.R ? (S.R + (int64_t)t * kD) : nullptr;
+    A.mixed = S.mixed ? (S.mixed + (int64_t)t * kEmbd) : nullptr;
+    A.block_out = S.block_out ? (S.block_out + (int64_t)t * kEmbd) : nullptr;
+    A.qkv = S.qkv ? (S.qkv + (int64_t)t * kGdnQkvLoc) : nullptr;
+    A.z = S.z ? (S.z + (int64_t)t * kGdnGateLoc) : nullptr;
+    A.y = S.y ? (S.y + (int64_t)t * kGdnQkvLoc) : nullptr;
+    A.ssm_o = S.ssmo ? (S.ssmo + (int64_t)t * kGdnGateLoc) : nullptr;
+    A.sh_out = S.sh_out ? (S.sh_out + (int64_t)t * kEmbd) : nullptr;
+    A.routed = S.routed ? (S.routed + (int64_t)t * kEmbd) : nullptr;
+    A.hbuf = S.hbuf ? (S.hbuf + (int64_t)t * (int64_t)kTopK * kFfn) : nullptr;
+    A.sh_h = S.sh_h ? (S.sh_h + (int64_t)t * kFfn) : nullptr;
+    A.qg = S.qg ? (S.qg + (int64_t)t * kQsaQLoc) : nullptr;
+    A.kv = S.kv ? (S.kv + (int64_t)t * 2 * kLocKvHeads * kHeadDim) : nullptr;
+    A.attn_o = S.attn_o ? (S.attn_o + (int64_t)t * kQsaOutKLoc) : nullptr;
+    A.logits_loc = S.logits_loc ? (S.logits_loc + (int64_t)t * hrows) : nullptr;
+    A.ple_emb = S.ple_emb ? (S.ple_emb + (int64_t)t * kEmbd) : nullptr;
+    A.router_logits = S.rlogits ? (S.rlogits + (int64_t)t * kExperts) : nullptr;
+    A.inject = S.inject ? (S.inject + (int64_t)t * kHc) : nullptr;
+    A.xn = S.hc_xn ? (S.hc_xn + (int64_t)t * kD) : nullptr;
+    A.rs = S.rs_t ? (S.rs_t + (int64_t)t * kHc) : nullptr;
+    A.lo = S.lo_t ? (S.lo_t + (int64_t)t * kLR) : nullptr;
+    A.gate = S.gate_t ? (S.gate_t + (int64_t)t * kD) : nullptr;
     A.gated = S.gated;
-    A.cur_pos = S.pos + t;
-    A.router_ids = S.ids + (int64_t)t * kTopK;
-    A.local_e = S.local_e + (int64_t)t * kTopK;
-    A.lw = S.lw + (int64_t)t * kTopK;
-    A.router_w = S.rw + (int64_t)t * kTopK;
-    A.n_local = S.nl + t;
-    A.sh_gate = S.shg + t;
+    A.cur_pos = S.pos ? (S.pos + t) : nullptr;
+    A.router_ids = S.ids ? (S.ids + (int64_t)t * kTopK) : nullptr;
+    A.local_e = S.local_e ? (S.local_e + (int64_t)t * kTopK) : nullptr;
+    A.lw = S.lw ? (S.lw + (int64_t)t * kTopK) : nullptr;
+    A.router_w = S.rw ? (S.rw + (int64_t)t * kTopK) : nullptr;
+    A.n_local = S.nl ? (S.nl + t) : nullptr;
+    A.sh_gate = S.shg ? (S.shg + t) : nullptr;
     return A;
 }
 
@@ -278,7 +317,11 @@ static inline int bt_skip_mask() {
 // §44.30 bit 0: when a batched k_ar_b carries the batch space, the residual write-back
 // rides along, so tp2_layer_phase_b must not launch its own k_hc_write.
 static inline bool bt_hcw_on() {
+#if GX_ACTIVE_IS_GLIMMER15 || GX_ACTIVE_IS_HY41
+    return false;
+#else
     return (t2_mask() & 1) && !(bt_skip_mask() & 1) && !(bt_skip_mask() & 16);
+#endif
 }
 
 
@@ -292,6 +335,7 @@ static inline int bt_new_mask() {
     return v;
 }
 
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 // ---------------------------------------------------------------- batched I8SoA / N4SoA / Q2SoA GEMV
 template <int DM16, int TB>
 __global__ void k_gemv_i8soa_b(const int8_t* __restrict__ Wq, const float2* __restrict__ Wdm,
@@ -1363,8 +1407,12 @@ __global__ void k_hc_up_b(int T, const int8_t* wq, const float2* wdm, const floa
                           float* gate_t, int coop = 1) {
     GX_KACQ();
     extern __shared__ __align__(16) char hc_up_smem[];
+    if constexpr (kLR < 32) {
+        (void)T; (void)wq; (void)wdm; (void)lo_t; (void)gate_t; (void)coop; (void)hc_up_smem;
+        return;
+    } else {
     gxi::BlockQ8_1* blq = (gxi::BlockQ8_1*)hc_up_smem;
-    const int nb = (int)(kLR / 32);
+    constexpr int nb = (kLR >= 32) ? (int)(kLR / 32) : 1;
     const int tid = (int)threadIdx.x;
     const int nthr = (int)blockDim.x;
     const int lane = tid & 31;
@@ -1393,6 +1441,7 @@ __global__ void k_hc_up_b(int T, const int8_t* wq, const float2* wdm, const floa
         float a = hc_on ? hc_dot16(hv, blq + (size_t)tt * nb, dmr, lane) : 0.0f;
         a = warp_red(a);
         if (lane == 0) gate_t[(size_t)tt * kD + row] = a;
+    }
     }
 }
 
@@ -1569,15 +1618,56 @@ static inline void tp2_hc_down_up_tb(int hcq, const void* wdown, const void* wup
 #include "kernels/decode_w7a_iq_nt.hip"
 #include "kernels/decode_w7a_df2_nt.hip"
 
+template <typename Spec = gx::ActiveSpec>
 static inline void tp2_hc_read_b(Args* Pt, int T, const LayerAddr& A, int site, hipStream_t s,
                                  BatchSpace& S, float* mixed_dst = nullptr, bool need_gate = false,
                                  bool* out_has_q8 = nullptr,
                                  float* host_mixed = nullptr,
                                  bool* out_mirrored = nullptr) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)Pt; (void)T; (void)A; (void)site; (void)s; (void)S;
+        (void)mixed_dst; (void)need_gate; (void)host_mixed;
+        if (out_has_q8) *out_has_q8 = false;
+        if (out_mirrored) *out_mirrored = false;
+        return;
+    } else {
     if (out_has_q8) *out_has_q8 = false;
     if (out_mirrored) *out_mirrored = false;
     float* mdst = mixed_dst ? mixed_dst : S.mixed;
     if (!bt_seq_mode() && (bt_new_mask() & 1)) {
+        if (A.hc_down[site] && A.hc_up[site] && T > kMaxT && T <= S.maxt &&
+            !(Pt[0].hc_quant == 0 && Pt[0].i8soa >= 3 && A.hcd8[site].q && A.hcu8[site].q)) {
+            bool all_q8 = true;
+            int off = 0;
+            while (off < T) {
+                const int rem = T - off;
+                const int c = (rem == kMaxT + 1) ? 9 : (rem > kMaxT ? kMaxT : rem);
+                BatchSpace S_sub = S;
+                S_sub.maxt     = c;
+                S_sub.R        = S.R        + (size_t)off * (size_t)kD;
+                S_sub.hc_xn    = S.hc_xn    + (size_t)off * (size_t)kD;
+                S_sub.rs_t     = S.rs_t     + (size_t)off * (size_t)kHc;
+                S_sub.inject   = S.inject   + (size_t)off * (size_t)kHc;
+                S_sub.lo_t     = S.lo_t     + (size_t)off * (size_t)kLR;
+                S_sub.gate_t   = S.gate_t   + (size_t)off * (size_t)kD;
+                S_sub.mixed    = S.mixed    + (size_t)off * (size_t)kEmbd;
+                S_sub.hc_xn_q8 = S.hc_xn_q8
+                                     ? (void*)((gxi::BlockQ8_1*)S.hc_xn_q8 +
+                                               (size_t)off * (size_t)(kD >> 5))
+                                     : nullptr;
+                S_sub.mixed_q8 = S.mixed_q8
+                                     ? (S.mixed_q8 + (size_t)off * (size_t)(kEmbd >> 5))
+                                     : nullptr;
+                bool chunk_q8 = false;
+                tp2_hc_read_b(Pt + off, c, A, site, s, S_sub, mdst + (size_t)off * (size_t)kEmbd,
+                              need_gate, &chunk_q8, nullptr, nullptr);
+                if (!chunk_q8) all_q8 = false;
+                off += c;
+            }
+            if (out_has_q8) *out_has_q8 = all_q8;
+            return;
+        }
         if (Pt[0].hc_quant == 0 && Pt[0].i8soa >= 3 && A.hcd8[site].q && A.hcu8[site].q) {
             const I8Mat& md = A.hcd8[site];
             const I8Mat& mu = A.hcu8[site];
@@ -1594,6 +1684,16 @@ static inline void tp2_hc_read_b(Args* Pt, int T, const LayerAddr& A, int site, 
                 return;
             }
         } else if (A.hc_down[site] && A.hc_up[site] && T >= 2 && T <= kMaxT) {
+            if (!need_gate && Pt[0].hc_quant == 8 && gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitHcRead, T)) {
+                gxi::BlockQ8_1* mq8 = ((w6b_batch::w6b_mask() & 2) && S.mixed_q8) ? S.mixed_q8 : nullptr;
+                if (gx::v04::w2::launch_v04_hc_read_wmma<gx::ActiveSpec>(
+                        S.R, A, site, T, S.hc_xn, mdst, mq8, S.inject, S.rs_t, s, host_mixed)) {
+                    if (out_has_q8 && mq8) *out_has_q8 = true;
+                    if (out_mirrored && host_mixed) *out_mirrored = true;
+                    GXH(hipGetLastError());
+                    return;
+                }
+            }
             if (!need_gate && w6b_batch::launch_hc_read_w6b<gx::ActiveSpec>(Pt, T, A, site, S, mdst, s,
                                                                             out_has_q8, host_mixed, out_mirrored)) {
                 GXH(hipGetLastError());
@@ -1659,9 +1759,11 @@ static inline void tp2_hc_read_b(Args* Pt, int T, const LayerAddr& A, int site, 
     if (mdst != S.mixed)
         GXH(hipMemcpyAsync(mdst, S.mixed, (size_t)T * kEmbd * sizeof(float),
                            hipMemcpyDeviceToDevice, s));
+    }  // else (!kNemoChonk95B)
 }
 
 static inline void tp2_hc_write_b(int T, BatchSpace& S, hipStream_t s) {
+    if (!S.inject || !S.R) return;
     k_hc_write_b<<<dim3(grd(kD, 256), T), 256, 0, s>>>(S.R, S.block_out, S.inject);
     GXH(hipGetLastError());
 }
@@ -1772,13 +1874,62 @@ __global__ void k_gdn_ssm_fused_b(Args P, int T, const float* mixed_t, const flo
 // §47.7 Wave D4A: 0-ULP comb-tree speculative verifier (`TreeWY`, zero extra snapshots).
 #include "kernels/decode_d4_treewy.hip"
 
+} }  // namespace gx::tp2
+#define GX_V045_QSA_LAUNCH_FWD_DECL 1
+namespace gx { namespace v045 {
+struct DynTreeMeta;
+template <typename Spec>
+static inline bool launch_ple_dyntree_v045(const gx::tp2::Args& P0, gx::tp2::BatchSpace& S,
+                                           const DynTreeMeta* d_meta, int B, hipStream_t s);
+template <typename Spec>
+static inline void launch_gdn_dyntree_v045_ex(const gx::tp2::Args& P, const DynTreeMeta* d_meta,
+                                              const float* mixed_in, const float* qkv_in,
+                                              gx::tp2::BatchSpace& S, hipStream_t s,
+                                              gxi::BlockQ8_1* ssmo_q8 = nullptr,
+                                              bool skip_conv_ab = false,
+                                              bool* out_have_soq8 = nullptr);
+template <typename Spec>
+static inline void launch_gdn_dyntree_v045(const gx::tp2::Args& P, const DynTreeMeta* d_meta,
+                                           const float* mixed_in, const float* qkv_in,
+                                           gx::tp2::BatchSpace& S, hipStream_t s,
+                                           gxi::BlockQ8_1* ssmo_q8 = nullptr);
+template <typename Spec>
+static inline bool launch_qsa_dyntree_v045_ex(gx::tp2::Args* Pt, const DynTreeMeta* d_meta, int B,
+                                              const gx::tp2::LayerAddr& A, gx::tp2::BatchSpace& S,
+                                              int L, hipStream_t s,
+                                              __half* tree_idx_pool = nullptr,
+                                              int* phys_pos_buf = nullptr,
+                                              gxi::BlockQ8_1* attn_o_q8 = nullptr,
+                                              const gxi::BlockQ8_1* mq8 = nullptr,
+                                              bool* out_have_aoq8 = nullptr);
+template <typename Spec>
+static inline bool launch_qsa_dyntree_v045(gx::tp2::Args* Pt, const DynTreeMeta* d_meta, int B,
+                                           const gx::tp2::LayerAddr& A, gx::tp2::BatchSpace& S,
+                                           int L, hipStream_t s,
+                                           __half* tree_idx_pool = nullptr,
+                                           int* phys_pos_buf = nullptr,
+                                           gxi::BlockQ8_1* attn_o_q8 = nullptr,
+                                           const gxi::BlockQ8_1* mq8 = nullptr);
+}}  // namespace gx::v045
+namespace gx { namespace tp2 {
+
+template <typename Spec = gx::ActiveSpec>
 static inline void tp2_gdn_b(Args* Pt, int T, const float* mixed_in, const float* qkv_in,
                              BatchSpace& S, hipStream_t s, bool use_b, bool lazy = false,
                              const d4_tree::TreeDesc* tree = nullptr,
                              gxi::BlockQ8_1* ssmo_q8 = nullptr,
                              bool* out_has_ssmo_q8 = nullptr,
                              bool skip_conv = false, bool precomp_ab = false,
-                             const MultiSlotDesc* ms = nullptr, int L = 0) {
+                             const MultiSlotDesc* ms = nullptr, int L = 0,
+                             const gx::v045::DynTreeMeta* d_dyntree = nullptr) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)Pt; (void)T; (void)mixed_in; (void)qkv_in; (void)S; (void)s; (void)use_b;
+        (void)lazy; (void)tree; (void)ssmo_q8; (void)skip_conv; (void)precomp_ab;
+        (void)ms; (void)L; (void)d_dyntree;
+        if (out_has_ssmo_q8) *out_has_ssmo_q8 = false;
+        return;
+    } else {
     if (out_has_ssmo_q8) *out_has_ssmo_q8 = false;
     if (ms != nullptr) {
         static constexpr int kConvBlks = (kGdnQkvLoc + 255) / 256;
@@ -1788,6 +1939,12 @@ static inline void tp2_gdn_b(Args* Pt, int T, const float* mixed_in, const float
             Pt[0], *ms, L, S.z, S.y, S.ssmo, S.block_out, ssmo_q8);
         if (out_has_ssmo_q8) *out_has_ssmo_q8 = (ssmo_q8 != nullptr);
         GXH(hipGetLastError());
+        return;
+    }
+    if (d_dyntree != nullptr && !Pt[0].gdn_i8) {
+        gx::v045::launch_gdn_dyntree_v045_ex<gx::ActiveSpec>(
+            Pt[0], d_dyntree, mixed_in, qkv_in, S, s, ssmo_q8,
+            skip_conv && precomp_ab, out_has_ssmo_q8);
         return;
     }
     if (tree != nullptr && tree->valid() && !Pt[0].gdn_i8) {
@@ -1842,6 +1999,7 @@ static inline void tp2_gdn_b(Args* Pt, int T, const float* mixed_in, const float
         else
             k_gdn_ssm_fused<<<kLocVHeads, 128, 0, s>>>(P);
     }
+    }  // else (!kNemoChonk95B)
 }
 
 // ---------------------------------------------------------------- §44.28 batched QSA
@@ -1854,6 +2012,7 @@ __global__ void k_qsa_prep_fused_b(Args P, float* __restrict__ qg_t, float* __re
     const int t = (int)blockIdx.y;
     const int tid = (int)threadIdx.x;
     const int pos = pos_t[t];
+    const int rpos = pos + g_mrope_dev.delta;
     if (b >= kLocQHeads) {
         const int kvh = b - kLocQHeads;
         float* x  = kv_t + (size_t)t * (2 * kLocKvHeads * kHeadDim) + (size_t)kvh * kHeadDim;
@@ -1869,7 +2028,7 @@ __global__ void k_qsa_prep_fused_b(Args P, float* __restrict__ qg_t, float* __re
         __syncthreads();
         if (tid < 32) {
             const int i = tid;
-            const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+            const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
             const float a = x[i], bb = x[i + 32];
             x[i] = a * cs - bb * sn;
@@ -1907,7 +2066,7 @@ __global__ void k_qsa_prep_fused_b(Args P, float* __restrict__ qg_t, float* __re
     __syncthreads();
     if (tid < 32) {
         const int i = tid;
-        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = qv[i], bb = qv[i + 32];
         qv[i] = a * cs - bb * sn;
@@ -1924,6 +2083,8 @@ k_qsa_prep_fused_ms(Args P, MultiSlotDesc ms, int ql, float* __restrict__ qg_t,
     const int t = (int)blockIdx.y;
     const int tid = (int)threadIdx.x;
     const int pos = pos_t[t];
+    const int sid = ms.slot_t[t];
+    const int rpos = pos + g_mrope_dev.slot_delta[sid];
     if (b >= kLocQHeads) {
         const int kvh = b - kLocQHeads;
         float* x  = kv_t + (size_t)t * (2 * kLocKvHeads * kHeadDim) + (size_t)kvh * kHeadDim;
@@ -1939,14 +2100,13 @@ k_qsa_prep_fused_ms(Args P, MultiSlotDesc ms, int ql, float* __restrict__ qg_t,
         __syncthreads();
         if (tid < 32) {
             const int i = tid;
-            const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+            const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
             const float a = x[i], bb = x[i + 32];
             x[i] = a * cs - bb * sn;
             x[i + 32] = a * sn + bb * cs;
         }
         __syncthreads();
-        const int sid = ms.slot_t[t];
         const SlotDevState& st = ms.slots[sid];
         if (P.kv_i8) {
             const int kh = (kLocKvHeads == 1) ? 0 : kvh;
@@ -1999,7 +2159,7 @@ k_qsa_prep_fused_ms(Args P, MultiSlotDesc ms, int ql, float* __restrict__ qg_t,
     __syncthreads();
     if (tid < 32) {
         const int i = tid;
-        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = qv[i], bb = qv[i + 32];
         qv[i] = a * cs - bb * sn;
@@ -2017,6 +2177,10 @@ __global__ void k_qsa_attn_split_b(Args P, const float* __restrict__ qg_t,
                                    const int* __restrict__ pos_t,
                                    float* __restrict__ qsa_part_b) {
     GX_KACQ();
+    if constexpr (gx::ActiveSpec::kKvLayoutKind != gx::KvLayoutKind::kSplitGqa) {
+        (void)P; (void)qg_t; (void)pos_t; (void)qsa_part_b;
+        return;
+    } else {
     const int h = (int)blockIdx.x;
     const int si = (int)blockIdx.y;
     const int tid = (int)threadIdx.x;
@@ -2393,6 +2557,7 @@ __global__ void k_qsa_attn_split_b(Args P, const float* __restrict__ qg_t,
             if (tid == 0) { part[0] = -1e30f; part[1] = 0.0f; }
         }
     }
+    }
 }
 
 __global__ void k_qsa_attn_merge_b(const float* __restrict__ qsa_part_b,
@@ -2451,7 +2616,7 @@ static inline bool tp2_qsa_paged_p1_b(Args* Pt, int T, const LayerAddr& A, Batch
     if (has_idx) {
         const int qdim = gx::ActiveSpec::kIdxHeads * gx::ActiveSpec::kIdxDim;
         const int kdim = gx::ActiveSpec::kIdxDim;
-        const int isl  = L / gx::ActiveSpec::kQsaInterval;
+        const int isl  = gx::ActiveSpec::global_kv_slot(L);
         float* ktmp_L  = S.idx_ktmp_t + (size_t)isl * (size_t)S.maxt * (size_t)kdim;
 
         const bool use_w6b_idx = (mq8 != nullptr) && ((w6c_idx::w6c_mask() & 4) != 0);
@@ -2481,7 +2646,7 @@ static inline bool tp2_qsa_paged_p1_b(Args* Pt, int T, const LayerAddr& A, Batch
         const int g_sc  = sblk > 0 ? sblk : 1;
 #define GX_P1_IDXSC_CASE(N)                                                                      \
     case N:                                                                                      \
-        if constexpr (kMaxT >= (N)) {                                                            \
+        if constexpr (kMaxT >= (N) && gx::ActiveSpec::kIdxHeads == 4 && gx::ActiveSpec::kIdxDim == 128) { \
             d1_batch::k_idx_score_fast_b<gx::ActiveSpec, N><<<g_sc, 128, 0, s>>>(                \
                 Pt[0].idx_pool, Pt[0].idx_dead, S.idx_q_t, nbmax, S.pos, S.aux_isc);             \
         }                                                                                        \
@@ -2563,23 +2728,27 @@ static inline bool tp2_qsa_paged_p1_b(Args* Pt, int T, const LayerAddr& A, Batch
         if (!s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
                 Pt[0], subT, qg_sl, pos_sl, sel_sl, nsel_sl, has_idx ? 2056 : 0,
                 S.qsa_part_b, ao_f_sl, ao_q8_sl, s)) {
-            if (has_idx) {
-                dim3 sq(kLocQHeads, kQsaSplits, subT);
-                if (w6c_idx::w6c_mask() & 8)
-                    w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), s>>>(
-                        Pt[0], qg_sl, pos_sl, sel_sl, nsel_sl, S.qsa_part_b);
-                else
-                    d1_batch::k_qsa_attn_split_sparse_b<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), s>>>(
-                        Pt[0], qg_sl, pos_sl, sel_sl, nsel_sl, S.qsa_part_b);
-                d1_batch::k_qsa_attn_merge_d1<gx::ActiveSpec><<<dim3(kLocQHeads, subT), kHeadDim, 0, s>>>(
-                    S.qsa_part_b, qg_sl, ao_f_sl, ao_q8_sl);
+            if constexpr (gx::ActiveSpec::kQsaHeadDim == 256) {
+                if (has_idx) {
+                    dim3 sq(kLocQHeads, kQsaSplits, subT);
+                    if (w6c_idx::w6c_mask() & 8)
+                        w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), s>>>(
+                            Pt[0], qg_sl, pos_sl, sel_sl, nsel_sl, S.qsa_part_b);
+                    else
+                        d1_batch::k_qsa_attn_split_sparse_b<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), s>>>(
+                            Pt[0], qg_sl, pos_sl, sel_sl, nsel_sl, S.qsa_part_b);
+                    d1_batch::k_qsa_attn_merge_d1<gx::ActiveSpec><<<dim3(kLocQHeads, subT), kHeadDim, 0, s>>>(
+                        S.qsa_part_b, qg_sl, ao_f_sl, ao_q8_sl);
+                } else {
+                    all_aoq8 = false;
+                    for (int lt = 0; lt < subT; ++lt) {
+                        dim3 sq(kLocQHeads, kQsaSplits);
+                        k_qsa_attn_split<<<sq, 256, kQsaTile * (int)sizeof(float), s>>>(Pt[s0 + lt]);
+                        k_qsa_attn_merge<<<kLocQHeads, 256, 0, s>>>(Pt[s0 + lt]);
+                    }
+                }
             } else {
                 all_aoq8 = false;
-                for (int lt = 0; lt < subT; ++lt) {
-                    dim3 sq(kLocQHeads, kQsaSplits);
-                    k_qsa_attn_split<<<sq, 256, kQsaTile * (int)sizeof(float), s>>>(Pt[s0 + lt]);
-                    k_qsa_attn_merge<<<kLocQHeads, 256, 0, s>>>(Pt[s0 + lt]);
-                }
             }
         }
     }
@@ -2593,21 +2762,22 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
                                   gxi::BlockQ8_1* attn_o_q8 = nullptr,
                                   bool* out_has_attno_q8 = nullptr,
                                   const gxi::BlockQ8_1* mq8 = nullptr,
-                                  const MultiSlotDesc* ms = nullptr) {
+                                  const MultiSlotDesc* ms = nullptr,
+                                  const gx::v045::DynTreeMeta* d_dyntree = nullptr) {
     if (out_has_attno_q8) *out_has_attno_q8 = false;
     if (ms != nullptr) {
-        const int ql = L >> 2;
+        const int ql = gx::ActiveSpec::global_kv_slot(L);
         k_qsa_prep_fused_ms<<<dim3(kLocQHeads + kLocKvHeads, T), 256, 0, s>>>(
             Pt[0], *ms, ql, S.qg, S.kv, S.pos);
         GXH(hipGetLastError());
         if (A.idx_on && Pt[0].idx_pool != nullptr) {
             bool idx_qk_done = false;
-            if (mq8 && (w6c_idx::w6c_mask() & 4) && T >= 2 && T <= kMaxBatchSlots &&
+            if (mq8 && (w6c_idx::w6c_mask() & 4) && T >= 2 && T <= kMaxT &&
                 A.idxq8.q && A.idxk8.q && S.idx_q_t && S.idx_ktmp_t && S.idx_sel_t &&
                 S.idx_nsel_t && S.aux_isc && Pt[0].idx_blocks > 0) {
                 const int qdim = gx::ActiveSpec::kIdxHeads * gx::ActiveSpec::kIdxDim;
                 const int kdim = gx::ActiveSpec::kIdxDim;
-                const int isl = L / gx::ActiveSpec::kQsaInterval;
+                const int isl = gx::ActiveSpec::global_kv_slot(L);
                 float* ktmp_L = S.idx_ktmp_t + (size_t)isl * (size_t)S.maxt * (size_t)kdim;
                 if (w6b_batch::launch_gemv_q8_w6b(A.idxq8, mq8, S.idx_q_t, qdim,
                                                   gx::ActiveSpec::kEmbd, T, qdim, s) &&
@@ -2632,6 +2802,15 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
         return;
     }
     const bool dc_on = dc_box::active_for_qsa(Pt[0], A);
+    if (d_dyntree != nullptr && !dc_on) {
+        bool dy_aoq8 = false;
+        if (gx::v045::launch_qsa_dyntree_v045_ex<gx::ActiveSpec>(Pt, d_dyntree, T, A, S, L, s,
+                                                                 nullptr, nullptr, attn_o_q8, mq8,
+                                                                 &dy_aoq8)) {
+            if (out_has_attno_q8) *out_has_attno_q8 = dy_aoq8;
+            return;
+        }
+    }
     if (tree != nullptr && tree->valid() && !Q_kv_paged(Pt[0]) && !dc_on) {
         if (d4_tree::launch_qsa_tree_b<gx::ActiveSpec>(Pt, *tree, A, S, L, s)) return;
     }
@@ -2660,7 +2839,7 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
                 const void* t_xq8 = mq8 ? (const void*)(mq8 + (size_t)t * (kEmbd >> 5)) : nullptr;
                 tp2_idx_step(Q, A, s, t_xq8);
                 if (A.idx_on && Pt[0].idx_pool != nullptr && S.idx_ktmp_t != nullptr)
-                    GXH(hipMemcpyAsync(S.idx_ktmp_t + ((size_t)(L >> 2) * S.maxt + t) * 128,
+                    GXH(hipMemcpyAsync(S.idx_ktmp_t + ((size_t)gx::ActiveSpec::global_kv_slot(L) * S.maxt + t) * 128,
                                        Q.idx_ktmp, 128 * sizeof(float), hipMemcpyDeviceToDevice, s));
                 gxt3::k_kv_pager_probe<<<1, 256, 0, s>>>(Q.kv_pager, Q.cur_pos, Q.idx_sel, Q.idx_nsel,
                                                          Q.k8, Q.v8, Q.errflag, Q.qsa_layer, 1);
@@ -2670,7 +2849,12 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
             }
             gxi::BlockQ8_1* ao_q8_t =
                 attn_o_q8 ? (attn_o_q8 + (size_t)t * (kQsaOutKLoc >> 5)) : nullptr;
-            if (s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
+            if (gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitQsaAttn, T) &&
+                gx::v04::w2::launch_v04_qsa_wmma<gx::ActiveSpec>(
+                    Q, 1, Q.qg, Q.cur_pos, Q.idx_sel, Q.idx_nsel, 2056, Q.qsa_part, Q.attn_o,
+                    ao_q8_t, s)) {
+                if (t == 0) used_ao_q8 = (ao_q8_t != nullptr);
+            } else if (s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
                     Q, 1, Q.qg, Q.cur_pos, Q.idx_sel, Q.idx_nsel, 2056, Q.qsa_part, Q.attn_o,
                     ao_q8_t, s)) {
                 if (t == 0) used_ao_q8 = (ao_q8_t != nullptr);
@@ -2703,7 +2887,7 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
             } else {
                 tp2_idx_step(Pt[t], A, s);
                 if (A.idx_on && Pt[0].idx_pool != nullptr && S.idx_ktmp_t != nullptr)
-                    GXH(hipMemcpyAsync(S.idx_ktmp_t + ((size_t)(L >> 2) * S.maxt + t) * 128,
+                    GXH(hipMemcpyAsync(S.idx_ktmp_t + ((size_t)gx::ActiveSpec::global_kv_slot(L) * S.maxt + t) * 128,
                                        Pt[t].idx_ktmp, 128 * sizeof(float), hipMemcpyDeviceToDevice, s));
             }
             dim3 sq(kLocQHeads, kQsaSplits);
@@ -2721,6 +2905,14 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
         dc_box::launch_update_batch<gx::ActiveSpec>(Pt[0], Pt[0].qsa_layer, S.pos, T, s);
         dc_box::launch_select_batch<gx::ActiveSpec>(Pt[0], Pt[0].qsa_layer, S.qg, S.pos, T,
                                                     dc_sel_t, dc_nsel_t, dc_box::kSelStride, s);
+        if (gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitQsaAttn, T) &&
+            gx::v04::w2::launch_v04_qsa_wmma<gx::ActiveSpec>(
+                Pt[0], T, S.qg, S.pos, dc_sel_t, dc_nsel_t, dc_box::kSelStride,
+                S.qsa_part_b, S.attn_o, attn_o_q8, s)) {
+            if (out_has_attno_q8) *out_has_attno_q8 = (attn_o_q8 != nullptr);
+            GXH(hipGetLastError());
+            return;
+        }
         if (s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
                 Pt[0], T, S.qg, S.pos, dc_sel_t, dc_nsel_t, dc_box::kSelStride,
                 S.qsa_part_b, S.attn_o, attn_o_q8, s)) {
@@ -2728,15 +2920,20 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
             GXH(hipGetLastError());
             return;
         }
-        const dim3 sq(kLocQHeads, kQsaSplits, T);
-        w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec>
-            <<<sq, 256, kQsaTile * (int)sizeof(float), s>>>(
-                Pt[0], S.qg, S.pos, dc_sel_t, dc_nsel_t, S.qsa_part_b);
-        k_qsa_attn_merge_b<<<dim3(kLocQHeads, T), 256, 0, s>>>(S.qsa_part_b, S.qg, S.attn_o,
-                                                               attn_o_q8);
-        if (out_has_attno_q8) *out_has_attno_q8 = (attn_o_q8 != nullptr);
-        GXH(hipGetLastError());
-        return;
+        if constexpr (gx::ActiveSpec::kQsaHeadDim == 256) {
+            const dim3 sq(kLocQHeads, kQsaSplits, T);
+            w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec>
+                <<<sq, 256, kQsaTile * (int)sizeof(float), s>>>(
+                    Pt[0], S.qg, S.pos, dc_sel_t, dc_nsel_t, S.qsa_part_b);
+            k_qsa_attn_merge_b<<<dim3(kLocQHeads, T), 256, 0, s>>>(S.qsa_part_b, S.qg, S.attn_o,
+                                                                   attn_o_q8);
+            if (out_has_attno_q8) *out_has_attno_q8 = (attn_o_q8 != nullptr);
+            GXH(hipGetLastError());
+            return;
+        } else {
+            if (out_has_attno_q8) *out_has_attno_q8 = false;
+            return;
+        }
     }
     if (A.idx_on && Pt[0].idx_pool != nullptr) {
         bool idx_qk_done = false;
@@ -2746,7 +2943,7 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
             Pt[0].idx_blocks > 0 && (t2_mask() & 32) && w4f_prod::w4f_idx_cd_enabled()) {
             const int qdim = gx::ActiveSpec::kIdxHeads * gx::ActiveSpec::kIdxDim;
             const int kdim = gx::ActiveSpec::kIdxDim;
-            const int isl = L / gx::ActiveSpec::kQsaInterval;
+            const int isl = gx::ActiveSpec::global_kv_slot(L);
             float* ktmp_L = S.idx_ktmp_t + (size_t)isl * (size_t)S.maxt * (size_t)kdim;
             if (w6b_batch::launch_gemv_q8_w6b(A.idxq8, mq8, S.idx_q_t, qdim, gx::ActiveSpec::kEmbd,
                                               T, qdim, s) &&
@@ -2763,7 +2960,7 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
         for (int t = 0; t < T; ++t) {
             tp2_idx_step(Pt[t], A, s);
             if (A.idx_on && Pt[0].idx_pool != nullptr && S.idx_ktmp_t != nullptr)
-                GXH(hipMemcpyAsync(S.idx_ktmp_t + ((size_t)(L >> 2) * S.maxt + t) * 128,
+                GXH(hipMemcpyAsync(S.idx_ktmp_t + ((size_t)gx::ActiveSpec::global_kv_slot(L) * S.maxt + t) * 128,
                                    Pt[t].idx_ktmp, 128 * sizeof(float), hipMemcpyDeviceToDevice, s));
             dim3 sq(kLocQHeads, kQsaSplits);
             k_qsa_attn_split<<<sq, 256, kQsaTile * (int)sizeof(float), s>>>(Pt[t]);
@@ -2773,6 +2970,14 @@ static inline void tp2_qsa_attn_b(Args* Pt, int T, const LayerAddr& A, BatchSpac
         return;
     }
     if (!bt_seq_mode() && T >= 2 && T <= kMaxT) {
+        if (gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitQsaAttn, T) &&
+            gx::v04::w2::launch_v04_qsa_wmma<gx::ActiveSpec>(
+                Pt[0], T, S.qg, S.pos, nullptr, nullptr, 0, S.qsa_part_b, S.attn_o,
+                attn_o_q8, s)) {
+            if (out_has_attno_q8) *out_has_attno_q8 = (attn_o_q8 != nullptr);
+            GXH(hipGetLastError());
+            return;
+        }
         if (s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
                 Pt[0], T, S.qg, S.pos, nullptr, nullptr, 0, S.qsa_part_b, S.attn_o,
                 attn_o_q8, s)) {
@@ -2824,7 +3029,7 @@ __global__ void k_moe_uniq_b(const int* __restrict__ ids, const int* __restrict_
     for (int t = 0; t < T; ++t) {
         const int n = nl[t];
         for (int j = 0; j < n; ++j) {
-            const int li = ids[t * kTopK + j] >> 1;
+            const int li = tp_local_expert(ids[t * kTopK + j]);
             int f = -1;
             for (int q = 0; q < u; ++q)
                 if (uniq_li[q] == li) { f = q; break; }
@@ -3426,26 +3631,96 @@ __global__ void k_moe_down_iqn_b(Args P, const float* __restrict__ hbuf,
     }
 }
 
+static inline bool tp2_v04_w3_t16_eligible(const LayerAddr& A, int T, const BatchSpace& S) {
+    if (!gx::v04::w3::v04_w3_for_t(T) || !S.down_part) return false;
+    // v0.5.1 Track R1/R4: keep FP32-oracle quant types (Q2SoA on 35B nvfp4 -> Track R1 0-ULP 2D;
+    // IQ3_S/IQ2_S -> w7a_iq_nt 0-ULP 2D) off W3 at T <= 16 in default kV04ModeIu8 mode!
+    if (gx::v04::w3::v04_moe_mode() == (int)gx::v04::w3::kV04ModeIu8) {
+        if (!A.ex_gb || A.ex_gt != A.ex_ut) return false;
+        const int gt = (int)A.ex_gt;
+        const int dt = (int)A.ex_dt;
+        if (!gx::v04::w3::v04_wt_iu8_0ulp_eligible(gt) ||
+            !gx::v04::w3::v04_wt_iu8_0ulp_eligible(dt)) {
+            return false;
+        }
+        if constexpr ((kFfn % 256) == 0) {
+            if (gt == (int)gx::kT_Q4_K) return dt == (int)gx::kT_Q4_K || dt == (int)gx::kT_Q5_K || dt == (int)gx::kT_Q6_K;
+            if (gt == (int)gx::kT_Q5_K) return dt == (int)gx::kT_Q5_K || dt == (int)gx::kT_Q6_K;
+            if (gt == (int)gx::kT_Q6_K) return dt == (int)gx::kT_Q6_K || dt == (int)gx::kT_Q8_0;
+            if (gt == (int)gx::kT_Q8_0) return dt == (int)gx::kT_Q8_0;
+            if (gt == (int)gx::kT_IQ4_XS || gt == (int)gx::kT_IQ4_NL) {
+                return dt == gt || dt == (int)gx::kT_Q4_K || dt == (int)gx::kT_Q5_K || dt == (int)gx::kT_Q6_K;
+            }
+            return false;
+        } else {
+            return (gt == (int)gx::kT_Q8_0 && dt == (int)gx::kT_Q8_0) ||
+                   ((gt == (int)gx::kT_IQ4_XS || gt == (int)gx::kT_IQ4_NL) && dt == (int)gx::kT_IQ4_NL);
+        }
+    }
+    return true;
+}
+
 template <int TB>
 static inline bool tp2_routed_moe_tb(Args P, const LayerAddr& A, BatchSpace& S, hipStream_t s,
                                      bool skip_uniq = false, int L_idx = -1,
                                      bool defer_down_fold = false,
                                      const gxi::BlockQ8_1* mq8 = nullptr,
-                                     bool mixed_prewritten = false) {
+                                     bool mixed_prewritten = false,
+                                     int tok_off = 0) {
     const int maxu = TB * kTopK;
+    const bool use_v04_w3 = tp2_v04_w3_t16_eligible(A, TB, S);
     // §44.39 bit0: k_router_tail_uniq_b already built uniq_li/uslot/umask/ucount.
-    if (!skip_uniq)
+    // v0.4.0 W3: descending-count hot-first sort BEFORE CPU-MoE cold-expert peeling.
+    if (use_v04_w3) {
+        gx::v04::w3::launch_v04_moe_uniq_sort<gx::ActiveSpec, TB>(
+            S.local_e, S.nl, S.uniq_li, S.uslot, S.umask, S.ucount, s);
+    } else if (!skip_uniq) {
         k_moe_uniq_b<<<1, 1, 0, s>>>(S.local_e, S.nl, TB, S.uniq_li, S.uslot, S.umask, S.ucount);
+    }
     // §45.2 + §50.4: peel cold experts out of the unique list and ring the 7800X3D pool (zero copy
     // when k_hc_up_mix_q8_w6b already mirrored mixed_buf[L & 1] over PCIe!).
     const bool cpu_moe_on = cpu_moe_layer_on(P, A, L_idx);
     if (cpu_moe_on) {
         gx::cpumoe::k_cpu_moe_dispatch_b<<<1, 256, 0, s>>>(
             P.cpu_moe, TB, S.mixed, S.lw, S.uniq_li, S.umask, S.uslot, S.ucount,
-            A.ex_loc, A.ex_hits, A.ex_miss, L_idx, mixed_prewritten ? 1 : 0);
+            A.ex_loc, A.ex_hits, A.ex_miss, L_idx, mixed_prewritten ? 1 : 0, tok_off);
         GXH(hipGetLastError());  // CKLAUNCH
     }
     bool in_down_part = false;
+    if (use_v04_w3) {
+        const void* const* lay_ovf_ptr =
+            P.lay ? reinterpret_cast<const void* const*>(
+                        reinterpret_cast<const char*>(P.lay) + offsetof(LayerAddr, ex_ovf))
+                  : nullptr;
+        gx::v04::w3::V04ExDesc D{};
+        D.ex_vram    = A.ex_vram;
+        D.ex_ovf     = A.ex_ovf;
+        D.ex_ovf_ptr = lay_ovf_ptr;
+        D.ex_host    = A.ex_host;
+        D.ex_loc     = A.ex_loc;
+        D.ex_hits    = A.ex_hits;
+        D.ex_miss    = A.ex_miss;
+        D.ex_stride  = A.ex_gb + A.ex_ub + A.ex_db;
+        D.ex_gb      = A.ex_gb;
+        D.ex_ub      = A.ex_ub;
+        D.ex_rbg     = A.ex_rbg;
+        D.ex_rbu     = A.ex_rbu;
+        D.ex_rbd     = A.ex_rbd;
+        D.exps       = A.exps;
+        if (gx::v04::w3::launch_v04_moe_pers_wmma<gx::ActiveSpec, TB>(
+                (int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt, D,
+                S.mixed, mq8, S.hbuf, S.down_part,
+                S.uniq_li, S.umask, S.uslot, S.ucount, s)) {
+            if (defer_down_fold) {
+                in_down_part = true;
+            } else {
+                w6b_batch::k_moe_down_fold_w6b<gx::ActiveSpec, TB><<<grd(kEmbd, 256), 256, 0, s>>>(
+                    S.down_part, S.lw, S.nl, S.routed);
+            }
+            GXH(hipGetLastError());
+            return in_down_part;
+        }
+    }
     if (A.ex_gb) {
         const void* const* lay_ovf_ptr =
             P.lay ? reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(P.lay) + offsetof(LayerAddr, ex_ovf))
@@ -3516,7 +3791,7 @@ static inline bool tp2_routed_moe_tb(Args P, const LayerAddr& A, BatchSpace& S, 
             }
         }
     } else {
-        if constexpr (TB <= 8) {
+        if constexpr (TB <= 16) {
             if ((w6b_batch::w6b_mask() & 8) && S.down_part) {
                 w6b_batch::k_moe_gu_q2_w6b<gx::ActiveSpec, TB><<<dim3(kFfn / 16, maxu), 256, 0, s>>>(
                     P, S.mixed, S.hbuf, S.uniq_li, S.umask, S.uslot, S.ucount);
@@ -3528,7 +3803,7 @@ static inline bool tp2_routed_moe_tb(Args P, const LayerAddr& A, BatchSpace& S, 
                     w6b_batch::k_moe_down_fold_w6b<gx::ActiveSpec, TB><<<grd(kEmbd, 256), 256, 0, s>>>(
                         S.down_part, S.lw, S.nl, S.routed);
                 }
-            } else {
+            } else if constexpr (TB <= 8) {
                 k_moe_gu_q2_b<TB><<<dim3((kFfn + 7) / 8, maxu), 256, 0, s>>>(
                     P, S.mixed, S.hbuf, S.uniq_li, S.umask, S.uslot, S.ucount);
                 k_moe_down_q2_b<TB><<<grd(kEmbd, 8), 256, 0, s>>>(
@@ -3540,38 +3815,162 @@ static inline bool tp2_routed_moe_tb(Args P, const LayerAddr& A, BatchSpace& S, 
     return in_down_part;
 }
 
+// v0.6.0-rc2 (F1): Returns true iff a single TB in 9..16 pass executes a 0-ULP fast 2D/persistent
+// MoE kernel (identical FP32 reduction order to TB <= 8 / T = 1). Strictly symmetric across TP ranks!
+static inline bool tp2_t16_moe_0ulp_ok(const LayerAddr& A, int T, const BatchSpace& S) {
+    if (tp2_v04_w3_t16_eligible(A, T, S)) return true;
+    if (!A.ex_gb && (w6b_batch::w6b_mask() & 8) && S.down_part) return true;
+    if (A.ex_gb && S.down_part) {
+        // When s50_fast::moe_2d_s50_ok holds, launch_moe_2d_s50 takes precedence over w7a_iq_nt.
+        // At TB > 8, launch_moe_2d_s50 switches to 32-lane emitq8 ONLY when use_q8_dn is enabled;
+        // default GX_S50_Q8MOE=4 (use_q8_dn=false) runs 0-ULP FP32/persistent kernels for TB=2..16.
+        if (s50_fast::moe_2d_s50_ok<gx::ActiveSpec>((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt)) {
+            return !(s50_fast::s50_q8moe_on<gx::ActiveSpec>() &&
+                     s50_fast::s50_q8down_on<gx::ActiveSpec>());
+        }
+        if (w7a_iq_nt::iq_nt_2d_on() &&
+            w7a_iq_nt::iq_nt_2d_t16_fast_win<gx::ActiveSpec>((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename Spec = gx::ActiveSpec>
 static inline bool tp2_routed_moe_b(Args* Pt, int T, const LayerAddr& A, BatchSpace& S,
                                     hipStream_t s, bool skip_uniq = false, int L_idx = -1,
                                     bool defer_down_fold = false,
                                     const gxi::BlockQ8_1* mq8 = nullptr,
-                                    bool mixed_prewritten = false) {
-    const bool t16_moe_ok = (T <= 8) ||
-        (A.ex_gb && S.down_part &&
-         (s50_fast::moe_2d_s50_ok<gx::ActiveSpec>((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt) ||
-          (w7a_iq_nt::iq_nt_2d_on() &&
-           w7a_iq_nt::iq_nt_2d_t16_fast_win<gx::ActiveSpec>((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt))));
-    if (!bt_seq_mode() && (bt_new_mask() & 4) && T >= 2 && T <= kMaxT && t16_moe_ok) {
+                                    bool mixed_prewritten = false,
+                                    bool* out_cold_consumed = nullptr,
+                                    bool* out_sh_done = nullptr,
+                                    int tok_off = 0) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)Pt; (void)T; (void)A; (void)S; (void)s; (void)skip_uniq; (void)L_idx;
+        (void)defer_down_fold; (void)mq8; (void)mixed_prewritten; (void)tok_off;
+        if (out_cold_consumed) *out_cold_consumed = false;
+        if (out_sh_done) *out_sh_done = false;
+        return false;
+    } else {
+    const bool t16_moe_ok = (T <= 8) || tp2_t16_moe_0ulp_ok(A, T, S);
+    if (!bt_seq_mode() && (bt_new_mask() & 4) && T >= 2 && T <= kMaxT && T <= S.maxt && t16_moe_ok) {
         switch (T) {
-            case 2: return tp2_routed_moe_tb<2>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten);
-            case 3: return tp2_routed_moe_tb<3>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten);
-            case 4: return tp2_routed_moe_tb<4>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten);
-            case 5: return tp2_routed_moe_tb<5>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten);
-            case 6: return tp2_routed_moe_tb<6>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten);
-            case 7: return tp2_routed_moe_tb<7>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten);
-            case 8: return tp2_routed_moe_tb<8>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten);
-            case 9: if constexpr (kMaxT >= 9) { return tp2_routed_moe_tb<9>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten); } break;
-            case 10: if constexpr (kMaxT >= 10) { return tp2_routed_moe_tb<10>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten); } break;
-            case 11: if constexpr (kMaxT >= 11) { return tp2_routed_moe_tb<11>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten); } break;
-            case 12: if constexpr (kMaxT >= 12) { return tp2_routed_moe_tb<12>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten); } break;
-            case 13: if constexpr (kMaxT >= 13) { return tp2_routed_moe_tb<13>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten); } break;
-            case 14: if constexpr (kMaxT >= 14) { return tp2_routed_moe_tb<14>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten); } break;
-            case 15: if constexpr (kMaxT >= 15) { return tp2_routed_moe_tb<15>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten); } break;
-            case 16: if constexpr (kMaxT >= 16) { return tp2_routed_moe_tb<16>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten); } break;
+            case 2: return tp2_routed_moe_tb<2>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off);
+            case 3: return tp2_routed_moe_tb<3>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off);
+            case 4: return tp2_routed_moe_tb<4>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off);
+            case 5: return tp2_routed_moe_tb<5>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off);
+            case 6: return tp2_routed_moe_tb<6>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off);
+            case 7: return tp2_routed_moe_tb<7>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off);
+            case 8: return tp2_routed_moe_tb<8>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off);
+            case 9: if constexpr (kMaxT >= 9) { return tp2_routed_moe_tb<9>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off); } break;
+            case 10: if constexpr (kMaxT >= 10) { return tp2_routed_moe_tb<10>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off); } break;
+            case 11: if constexpr (kMaxT >= 11) { return tp2_routed_moe_tb<11>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off); } break;
+            case 12: if constexpr (kMaxT >= 12) { return tp2_routed_moe_tb<12>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off); } break;
+            case 13: if constexpr (kMaxT >= 13) { return tp2_routed_moe_tb<13>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off); } break;
+            case 14: if constexpr (kMaxT >= 14) { return tp2_routed_moe_tb<14>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off); } break;
+            case 15: if constexpr (kMaxT >= 15) { return tp2_routed_moe_tb<15>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off); } break;
+            case 16: if constexpr (kMaxT >= 16) { return tp2_routed_moe_tb<16>(Pt[0], A, S, s, skip_uniq, L_idx, defer_down_fold, mq8, mixed_prewritten, tok_off); } break;
         }
     }
+    // v0.5.1 Track R4: MultiSlotDesc ragged batch (`T > 16`, `T <= 64`) CSR hot/tail split!
+    // Reuses dead Phase-0 scratch `S.scr` (`0 B` new VRAM before `expert_pool_both()`):
+    //   - Hot experts `[0 .. *csr_nhot)` (`cnt >= min_tok`) -> compacted `iu8` WMMA grid
+    //   - Sparse tail `[*csr_nhot .. *csr_nuniq)` (`1 <= cnt < min_tok`) -> 0-ULP `iu8` 2D sdot4
+    const bool any_cpu_moe = cpu_moe_layer_on(Pt[0], A, L_idx);
+    if (!bt_seq_mode() && (bt_new_mask() & 4) && T > 16 && T <= S.maxt && T <= 64 &&
+        !any_cpu_moe && S.down_part != nullptr && S.scr != nullptr &&
+        gx::v04::w3::v04_w3_for_t(T) && A.ex_gb && A.ex_gt == A.ex_ut &&
+        gx::v04::w3::v04_wt_iu8_0ulp_eligible((int)A.ex_gt) &&
+        gx::v04::w3::v04_wt_iu8_0ulp_eligible((int)A.ex_dt) &&
+        ((kFfn % 256) == 0 || A.ex_dt == gx::kT_Q8_0 || A.ex_dt == gx::kT_IQ4_NL)) {
+        static_assert(gx::ActiveSpec::kGdnQkvLoc >=
+                          2 + 3 * gx::ActiveSpec::kLocExp + 2 * 64 * gx::ActiveSpec::kTopK,
+                      "BatchSpace::scr must hold Track R4 CSR hot/tail plan for T <= 64");
+        int* csr_base  = reinterpret_cast<int*>(S.scr);
+        int* csr_nhot  = csr_base + 0;
+        int* csr_nuniq = csr_base + 1;
+        int* csr_li    = csr_base + 2;
+        int* csr_off   = csr_li   + kLocExp;
+        int* csr_cnt   = csr_off  + kLocExp;
+        int* csr_tok   = csr_cnt  + kLocExp;
+        int* csr_slot  = csr_tok  + 64 * kTopK;
+
+        const void* const* lay_ovf_ptr =
+            Pt[0].lay ? reinterpret_cast<const void* const*>(
+                            reinterpret_cast<const char*>(Pt[0].lay) + offsetof(LayerAddr, ex_ovf))
+                      : nullptr;
+        gx::v04::w3::V04ExDesc D{};
+        D.ex_vram    = A.ex_vram;
+        D.ex_ovf     = A.ex_ovf;
+        D.ex_ovf_ptr = lay_ovf_ptr;
+        D.ex_host    = A.ex_host;
+        D.ex_loc     = A.ex_loc;
+        D.ex_hits    = A.ex_hits;
+        D.ex_miss    = A.ex_miss;
+        D.ex_stride  = A.ex_gb + A.ex_ub + A.ex_db;
+        D.ex_gb      = A.ex_gb;
+        D.ex_ub      = A.ex_ub;
+        D.ex_rbg     = A.ex_rbg;
+        D.ex_rbu     = A.ex_rbu;
+        D.ex_rbd     = A.ex_rbd;
+        D.exps       = A.exps;
+
+        const int min_tok = gx::v04::w3::v04_wmma_min_tok();
+        gx::v04::w3::launch_v04_csr_plan_hot_tail<gx::ActiveSpec, 64>(
+            T, min_tok, S.local_e, S.nl, A.ex_loc, A.ex_hits, A.ex_miss, 0,
+            csr_nhot, csr_nuniq, csr_li, csr_off, csr_cnt, csr_tok, csr_slot, s);
+        if (gx::v04::w3::launch_v04_csr_hot_moe_wmma<gx::ActiveSpec>(
+                (int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt, D,
+                S.mixed, mq8, S.hbuf, S.down_part,
+                csr_li, csr_off, csr_cnt, csr_tok, csr_slot, csr_nhot,
+                T, s, min_tok, /*bypass_w3_toggle=*/true, /*force_iu8=*/true) &&
+            gx::v04::w3::launch_v04_csr_tail_moe_iu8<gx::ActiveSpec>(
+                (int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt, D,
+                S.mixed, mq8, S.hbuf, S.down_part,
+                csr_li, csr_off, csr_cnt, csr_tok, csr_slot, csr_nhot, csr_nuniq,
+                T, s)) {
+            gx::v04::w3::launch_v04_down_fold_gen<gx::ActiveSpec>(
+                S.down_part, S.lw, S.nl, S.routed, T, s);
+            GXH(hipGetLastError());
+            return false;
+        }
+    }
+    // v0.5.5 S1: when T > kMaxT (e.g. B=32 MultiSlotDesc) and W3 CSR Hot/Tail is OFF or ineligible,
+    // chunk into <= kMaxT slices on the fast 0-ULP 2D/persistent path (s50_fast / w7a_iq_nt / w6b)
+    // instead of falling through to 32 sequential T=1 launches!
+    if (!bt_seq_mode() && (bt_new_mask() & 4) && T > kMaxT && T <= S.maxt && !any_cpu_moe &&
+        t16_moe_ok) {
+        int off = 0;
+        while (off < T) {
+            const int rem = T - off;
+            const int c = (rem == kMaxT + 1) ? 9 : (rem > kMaxT ? kMaxT : rem);
+            BatchSpace S_sub = S;
+            S_sub.maxt      = c;
+            S_sub.mixed     = S.mixed     + (size_t)off * (size_t)kEmbd;
+            S_sub.local_e   = S.local_e   + (size_t)off * (size_t)kTopK;
+            S_sub.nl        = S.nl        + off;
+            S_sub.lw        = S.lw        + (size_t)off * (size_t)kTopK;
+            S_sub.hbuf      = S.hbuf      + (size_t)off * (size_t)kTopK * (size_t)kFfn;
+            S_sub.down_part = S.down_part
+                                  ? (S.down_part + (size_t)off * (size_t)kTopK * (size_t)kEmbd)
+                                  : nullptr;
+            S_sub.routed    = S.routed    + (size_t)off * (size_t)kEmbd;
+            const gxi::BlockQ8_1* mq8_sub =
+                mq8 ? (mq8 + (size_t)off * (size_t)(kEmbd >> 5)) : nullptr;
+            (void)tp2_routed_moe_b(Pt + off, c, A, S_sub, s, /*skip_uniq=*/false, L_idx,
+                                   /*defer_down_fold=*/false, mq8_sub, /*mixed_prewritten=*/false,
+                                   nullptr, nullptr);
+            off += c;
+        }
+        return false;
+    }
+    const bool do_sh_inline = any_cpu_moe && (out_sh_done != nullptr);
     for (int t = 0; t < T; ++t) {
         // §45.2: peel the cold slots of this token off to the 7800X3D, then fold their partial
-        // into Pt[t].routed before the shared-expert combine picks it up.
+        // into Pt[t].routed/Pt[t].block_out. When do_sh_inline is set, run the shared expert +
+        // combine BEFORE k_cpu_moe_wait_add_t1 so (routed_hot + sh) + cold matches T=1 0-ULP
+        // and overlaps shared-expert GEMV with the in-flight cold experts.
         const bool cpu_moe_on = cpu_moe_layer_on(Pt[t], A, L_idx);
         if (cpu_moe_on) {
             gx::cpumoe::k_cpu_moe_dispatch_t1<<<1, 256, 0, s>>>(
@@ -3585,6 +3984,21 @@ static inline bool tp2_routed_moe_b(Args* Pt, int T, const LayerAddr& A, BatchSp
         } else {
             k_moe_gu1<<<dim3((kFfn + 7) / 8, kTopK), 256, 0, s>>>(Pt[t]);
             k_moe_down1<<<grd(kEmbd, 8), 256, 0, s>>>(Pt[t]);
+        }
+        if (do_sh_inline) {
+            if (!tq8_swiglu(A.shg8, A.shu8, Pt[t].mixed, Pt[t].sh_h, kFfn, kEmbd, s)) {
+                if (!tq8(A.shg8, Pt[t].mixed, Pt[t].sh_h, kFfn, kEmbd, s, "sh_gate"))
+                    tq(A.t_shg, A.sh_gate, Pt[t].mixed, Pt[t].sh_h, kFfn, kEmbd, s, "sh_gate");
+                if (!tq8(A.shu8, Pt[t].mixed, Pt[t].hbuf, kFfn, kEmbd, s, "sh_up"))
+                    tq(A.t_shu, A.sh_up, Pt[t].mixed, Pt[t].hbuf, kFfn, kEmbd, s, "sh_up");
+                k_sh_mul<<<grd(kFfn, 256), 256, 0, s>>>(Pt[t]);
+            }
+            if (!tq8_comb(A.shd8, Pt[t].sh_h, Pt[t].block_out, Pt[t].routed,
+                          Pt[t].sh_gate, kEmbd, kFfn, s)) {
+                if (!tq8(A.shd8, Pt[t].sh_h, Pt[t].sh_out, kEmbd, kFfn, s, "sh_down"))
+                    tq(A.t_shd, A.sh_down, Pt[t].sh_h, Pt[t].sh_out, kEmbd, kFfn, s, "sh_down");
+                k_moe_combine<<<grd(kEmbd, 256), 256, 0, s>>>(Pt[t]);
+            }
         }
         if (cpu_moe_on) {
             if (nvme_moe_layer_on(Pt[t], L_idx)) {
@@ -3601,7 +4015,10 @@ static inline bool tp2_routed_moe_b(Args* Pt, int T, const LayerAddr& A, BatchSp
             GXH(hipGetLastError());  // CKLAUNCH
         }
     }
+    if (any_cpu_moe && out_cold_consumed) *out_cold_consumed = true;
+    if (do_sh_inline && out_sh_done) *out_sh_done = true;
     return false;
+    }  // else (!kNemoChonk95B)
 }
 
 // ---------------------------------------------------------------- §44.39 bit 0 batched shared-expert helpers
@@ -4377,6 +4794,32 @@ static inline bool tq8_comb_bt(const I8Mat& m, const float* x, float* out, const
 #define GX_V03_MOE_LOOKAHEAD_GPU_BATCH
 #include "kernels/moe_v03_lookahead_ar.hip"
 namespace gx { namespace tp2 {
+#else
+namespace d4_tree {
+struct TreeDesc {
+    int C = 0;
+    int B = 0;
+    __host__ __device__ inline int T() const { return C + B; }
+    __host__ __device__ inline bool valid() const {
+        return C >= 2 && C <= 5 && B >= 1 && B <= 3 && B < C && (C + B) <= kMaxT;
+    }
+    __host__ __device__ inline int par(int t) const {
+        return (t == 0) ? -1 : ((t < C) ? (t - 1) : (t - C));
+    }
+    __host__ __device__ inline int depth(int t) const {
+        return (t < C) ? t : ((t - C) + 1);
+    }
+};
+struct PathDesc {
+    int a = 0;
+    int8_t idx[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    int leaf_src = -1;
+};
+}  // namespace d4_tree
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+static inline void tp2_ar_b(Args& P, int T, hipStream_t s, BatchSpace* S_hcw = nullptr);
+
+template <typename Spec = gx::ActiveSpec>
 static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
                                      const LayerAddr* lay_host, float* conv_base,
                                      float* ssm_base, __half* kc_base, __half* vc_base, int L,
@@ -4384,9 +4827,88 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
                                      StepHook* hook = nullptr, bool lazy = false,
                                      bool fuse_ar = false,
                                      const d4_tree::TreeDesc* tree = nullptr,
-                                     const MultiSlotDesc* ms = nullptr) {
+                                     const MultiSlotDesc* ms = nullptr,
+                                     const gx::v045::DynTreeMeta* d_dyntree = nullptr,
+                                     bool allow_v03_ear = true,
+                                     int tok_off = 0) {
+#if GX_ACTIVE_IS_GLIMMER15
+    (void)lay_dev; (void)conv_base; (void)ssm_base; (void)kc_base; (void)vc_base;
+    (void)hook; (void)lazy; (void)fuse_ar; (void)tree; (void)allow_v03_ear; (void)tok_off;
+    static_assert(kArSlotsB == 16 &&
+                  kArBatchStride == (((kMaxBatchSlots > 16) ? kMaxBatchSlots : 16) * kEmbd),
+                  "Glimmer-1.5 T=1 and batch AR ring strides must stay in exact lockstep");
+    return gx::glimmer15::glimmer15_layer_phase<gx::ActiveSpec>(
+        Pt[0], lay_host[L], gx::glimmer15::g15_card_rt(Pt[0].rank),
+        L, phase, 0, T, S.R, (ms == nullptr) ? S.df2_tap : nullptr,
+        kArSlotsB, kArBatchStride, s, S.pos, d_dyntree);
+}
+static inline void tp2_ar_b(Args& P, int T, hipStream_t s, BatchSpace* S_hcw) {
+    (void)P; (void)T; (void)s; (void)S_hcw;
+}
+template <typename Spec = gx::ActiveSpec>
+static inline void tp2_head_b(Args* Pt, int T, hipStream_t s) {
+    if (bt_skip_mask() & 8) return;
+    auto& RT = gx::glimmer15::g15_card_rt(Pt[0].rank);
+    const int m_loc = RT.vocab_layout.row_count(Pt[0].rank);
+    int off = 0;
+    while (off < T) {
+        const int c = (T - off > kMaxT) ? kMaxT : (T - off);
+        gx::glimmer15::glimmer15_head_forward<gx::ActiveSpec>(
+            Pt[0], RT,
+            Pt[0].R + (size_t)off * (size_t)kEmbd,
+            Pt[0].logits_loc + (size_t)off * (size_t)m_loc,
+            c, s, false);
+        off += c;
+    }
+}
+#elif GX_ACTIVE_IS_HY41
+    (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base; (void)kc_base; (void)vc_base;
+    (void)hook; (void)lazy; (void)fuse_ar; (void)tree; (void)ms; (void)d_dyntree; (void)allow_v03_ear; (void)tok_off;
+    if (phase > 1) return false;
+    auto& RT = gx::hy41::hy41_card_rt(Pt[0].rank);
+    return gx::hy41::hy41_layer_phase<gx::ActiveSpec>(RT, L, phase, 0, T, S.pos, s);
+}
+static inline void tp2_ar_b(Args& P, int T, hipStream_t s, BatchSpace* S_hcw) {
+    (void)P; (void)T; (void)s; (void)S_hcw;
+}
+template <typename Spec = gx::ActiveSpec>
+static inline void tp2_head_b(Args* Pt, int T, hipStream_t s) {
+    if (bt_skip_mask() & 8) return;
+    auto& RT = gx::hy41::hy41_card_rt(Pt[0].rank);
+    const int m_loc = RT.vocab_layout.row_count(Pt[0].rank);
+    int off = 0;
+    while (off < T) {
+        const int c = (T - off > kMaxT) ? kMaxT : (T - off);
+        gx::hy41::hy41_head_forward<gx::ActiveSpec>(
+            RT, c, Pt[0].logits_loc + (size_t)off * (size_t)m_loc, s);
+        off += c;
+    }
+    GXH(hipGetLastError());
+}
+#else
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base;
+        (void)kc_base; (void)vc_base; (void)hook; (void)lazy; (void)fuse_ar;
+        (void)tree; (void)d_dyntree; (void)allow_v03_ear; (void)tok_off;
+        // Universal tp2_layer_phase_b contract (v0.6.0-rc2 Trap 3B):
+        // return true iff AR is already done / not needed (caller calls tp2_ar_b iff false).
+        // nc_forward_phase returns need_ar (true on TP=2 phases needing 3072-AR, false on TP=1/FFN-less).
+        const bool need_ar = gx::nemochonk::nc_forward_phase(
+            Pt[0].rank, L, phase, T, S.pos, 0,
+            S.R, S.mixed, S.block_out,
+            (ms != nullptr) ? ms->slot_t : nullptr,
+            (ms == nullptr) ? S.df2_tap : nullptr,
+            Pt[0].df2_n_taps, Pt[0].df2_tap_entry, s);
+        return !need_ar;
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base;
+        (void)kc_base; (void)vc_base; (void)hook; (void)lazy; (void)fuse_ar;
+        (void)tree; (void)ms; (void)d_dyntree; (void)allow_v03_ear;
+        return gx::dsv41::dsv41_forward_phase(
+            Pt[0].rank, L, phase, T, 0, S.R, S.mixed, S.block_out, s);
+    } else {
     const LayerAddr& A = lay_host[L];
-    const bool is_qsa = ((L % 4) == 3);
+    const bool is_qsa = (gx::ActiveSpec::global_kv_slot(L) >= 0);
     const int bskip = bt_skip_mask();
     if (!S.aux_init && T > 0) {
         Args& Q0 = Pt[0];
@@ -4408,13 +4930,15 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
             Pt[t].ssm_q8 = S.aux_sq8 + (int64_t)L * (int64_t)sq_gdn::SqLayout<gx::ActiveSpec>::kQ8LayerU32;
             Pt[t].ssm_sc = S.aux_ssc + (int64_t)L * (int64_t)sq_gdn::SqLayout<gx::ActiveSpec>::kScLayerU16;
         }
-        Pt[t].qsa_layer = (int)(L / gx::ActiveSpec::kQsaInterval);
-        Pt[t].kc = kc_base + (int64_t)(L >> 2) * kKvSlotElems;
-        Pt[t].vc = vc_base + (int64_t)(L >> 2) * kKvSlotElems;
+        const int gkv_slot = gx::ActiveSpec::global_kv_slot(L);
+        const int64_t ql_l = (gkv_slot >= 0) ? (int64_t)gkv_slot : 0ll;
+        Pt[t].qsa_layer = (int)ql_l;
+        Pt[t].kc = kc_base + ql_l * kKvSlotElems;
+        Pt[t].vc = vc_base + ql_l * kKvSlotElems;
         if (Pt[t].kv_i8 && Q_kv_has_pager(Pt[t])) {
             // 44.57 Phase 4B-2 + §52.1: paged pool layout (null kv_page_slot while unspilled).
             Args& Q = Pt[t];
-            const int64_t ql = (int64_t)(L >> 2);
+            const int64_t ql = ql_l;
             const int64_t kcs = (int64_t)kv_code_stride(Q.kv_i8);
             const int64_t ksh = (int64_t)kv_sc_halves(Q.kv_i8);
             const int64_t pl = ql * (int64_t)Q.kv_pager.vram_pages * 8 * (int64_t)kLocKvHeads;
@@ -4430,8 +4954,8 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
             Q.k8h = nullptr; Q.v8h = nullptr; Q.ksh = nullptr; Q.vsh = nullptr;
         } else if (Pt[t].kv_i8) {
             Args& Q = Pt[t];
-            const int64_t sl = (int64_t)(L >> 2) * (int64_t)Q.kv_res * (int64_t)kLocKvHeads;
-            const int64_t hl = (int64_t)(L >> 2) * (int64_t)(Q.kv_max - Q.kv_res) * (int64_t)kLocKvHeads;
+            const int64_t sl = ql_l * (int64_t)Q.kv_res * (int64_t)kLocKvHeads;
+            const int64_t hl = ql_l * (int64_t)(Q.kv_max - Q.kv_res) * (int64_t)kLocKvHeads;
             const int64_t kcs = (int64_t)kv_code_stride(Q.kv_i8);
             const int64_t ksh = (int64_t)kv_sc_halves(Q.kv_i8);
             Q.k8 = S.aux_k8 + sl * kcs;
@@ -4445,7 +4969,7 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         }
         if (Pt[t].idx_pool != nullptr) {
             Args& Q = Pt[t];
-            const int64_t isl = (int64_t)(L >> 2);
+            const int64_t isl = ql_l;
             Q.idx_pool = S.aux_ip + isl * (int64_t)(Q.idx_blocks + 1) * 128;
             Q.idx_dead = S.aux_id + isl * 128;
             Q.idx_tail = S.aux_it + isl * 3 * 128;
@@ -4468,6 +4992,9 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         if (L == gx::ActiveSpec::kPleLayer) {
             if (ms != nullptr) {
                 (void)d1_batch::launch_ple_ms_b<gx::ActiveSpec>(Pt[0], T, S, *ms, s);
+            } else if (!hook && d_dyntree != nullptr &&
+                       gx::v045::launch_ple_dyntree_v045<gx::ActiveSpec>(Pt[0], S, d_dyntree, T, s)) {
+                // v0.4.5: non-mutating 0-ULP dynamic-tree PLE conv
             } else if (!hook && tree != nullptr && tree->valid() &&
                 d4_tree::launch_ple_tree_b<gx::ActiveSpec>(Pt[0], S, *tree, s)) {
                 // Wave D4A: non-mutating 0-ULP comb-tree PLE conv
@@ -4502,7 +5029,7 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         }
         if (hook) for (int t = 0; t < T; ++t) hook->after_hc_read(Pt[t], L, 0);
         if (!have_mq8 && (w6b_batch::w6b_mask() & 2) && S.mixed_q8 && !bt_seq_mode() &&
-            T >= 2 && T <= kMaxT) {
+            T >= 2 && T <= S.maxt) {
             w6b_batch::k_quant_q8_b<<<dim3(kEmbd >> 5, T), 32, 0, s>>>(
                 mixed_site0, S.mixed_q8, kEmbd, kEmbd);
             have_mq8 = true;
@@ -4515,37 +5042,75 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
             bool have_aoq8 = false;
             gxi::BlockQ8_1* aoq8 = ((w6b_batch::w6b_mask() & 2) && S.attn_o_q8) ? S.attn_o_q8 : nullptr;
             bool p1_paged_done = false;
-            if (gxt3_v03::p1_batch_decode_enabled() && Q_kv_paged(Pt[0]) &&
-                ms == nullptr && (tree == nullptr || !tree->valid()) && !(bskip & 2)) {
+            if (!gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitQsaAttn, T) &&
+                gxt3_v03::p1_batch_decode_enabled() && Q_kv_paged(Pt[0]) &&
+                ms == nullptr && d_dyntree == nullptr && (tree == nullptr || !tree->valid()) && !(bskip & 2)) {
                 p1_paged_done = tp2_qsa_paged_p1_b(Pt, T, A, S, L, s, aoq8, &have_aoq8, mq8);
             }
             if (!p1_paged_done) {
-                int qkv_rc = w6b_batch::launch_qsa_qkv_fused_q8_w6b<gx::ActiveSpec>(
-                    A, T, mq8, S.qg, S.kv, s);
+                const bool w2_qsa_qkv = gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitQsaQkv, T);
+                int qkv_rc = w2_qsa_qkv
+                    ? gx::v04::w2::launch_v04_qsa_qkv_wmma<gx::ActiveSpec>(
+                          A, T, mq8, S.mixed, S.qg, S.kv, s)
+                    : 0;
+                if (qkv_rc == 0)
+                    qkv_rc = w6b_batch::launch_qsa_qkv_fused_q8_w6b<gx::ActiveSpec>(
+                        A, T, mq8, S.qg, S.kv, s);
                 if (qkv_rc == 0)
                     qkv_rc = d1_batch::launch_qsa_qkv_fused_b<gx::ActiveSpec>(Pt[0], A, T, S.mixed,
                                                                               S.qg, S.kv, s);
                 if (qkv_rc == 0) {
                     constexpr int kKvW = kLocKvHeads * kHeadDim;
-                    if (!w6b_batch::launch_gemv_q8_w6b(A.k8, mq8, S.kv + 0, kKvW, kEmbd, T,
+                    if (!(w2_qsa_qkv &&
+                          gx::v04::w2::launch_v04_i8mat_wmma(A.k8, mq8, S.mixed, S.kv + 0, kKvW, kEmbd,
+                                                             2 * kKvW, T, s)) &&
+                        !w6b_batch::launch_gemv_q8_w6b(A.k8, mq8, S.kv + 0, kKvW, kEmbd, T,
                                                        2 * kKvW, s) &&
                         !tq8_b(A.k8, S.mixed, S.kv + 0, kKvW, kEmbd, T, kEmbd, 2 * kKvW, s))
                         for (int t = 0; t < T; ++t)
                             tq8(A.k8, Pt[t].mixed, Pt[t].kv, kKvW, kEmbd, s, "attn_k");
-                    if (!w6b_batch::launch_gemv_q8_w6b(A.v8, mq8, S.kv + kKvW, kKvW, kEmbd, T,
+                    if (!(w2_qsa_qkv &&
+                          gx::v04::w2::launch_v04_i8mat_wmma(A.v8, mq8, S.mixed, S.kv + kKvW, kKvW, kEmbd,
+                                                             2 * kKvW, T, s)) &&
+                        !w6b_batch::launch_gemv_q8_w6b(A.v8, mq8, S.kv + kKvW, kKvW, kEmbd, T,
                                                        2 * kKvW, s) &&
                         !tq8_b(A.v8, S.mixed, S.kv + kKvW, kKvW, kEmbd, T, kEmbd, 2 * kKvW, s))
                         for (int t = 0; t < T; ++t)
                             tq8(A.v8, Pt[t].mixed, Pt[t].kv + kKvW, kKvW, kEmbd, s, "attn_v");
                 }
                 if (qkv_rc < 2) {
-                    if (!w6b_batch::launch_gemv_q8_w6b(A.qg8, mq8, S.qg, kQsaQLoc, kEmbd, T,
+                    if (!(w2_qsa_qkv &&
+                          gx::v04::w2::launch_v04_i8mat_wmma(A.qg8, mq8, S.mixed, S.qg, kQsaQLoc, kEmbd,
+                                                             kQsaQLoc, T, s)) &&
+                        !w6b_batch::launch_gemv_q8_w6b(A.qg8, mq8, S.qg, kQsaQLoc, kEmbd, T,
                                                        kQsaQLoc, s) &&
                         !tq8_b(A.qg8, S.mixed, S.qg, kQsaQLoc, kEmbd, T, kEmbd, kQsaQLoc, s))
                         for (int t = 0; t < T; ++t)
                             tq8(A.qg8, Pt[t].mixed, Pt[t].qg, kQsaQLoc, kEmbd, s, "attn_q");
                 }
-                if (!(bskip & 2)) tp2_qsa_attn_b(Pt, T, A, S, L, s, tree, aoq8, &have_aoq8, mq8, ms);
+                if (!(bskip & 2)) tp2_qsa_attn_b(Pt, T, A, S, L, s, tree, aoq8, &have_aoq8, mq8, ms, d_dyntree);
+            }
+            if (gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitOutProj, T) && !hook) {
+                if (!have_aoq8 && S.attn_o_q8) {
+                    w6b_batch::k_quant_q8_b<<<dim3(kQsaOutKLoc >> 5, T), 32, 0, s>>>(
+                        S.attn_o, S.attn_o_q8, kQsaOutKLoc, kQsaOutKLoc);
+                    have_aoq8 = true;
+                }
+                const int do_hcw = (fuse_ar && bt_hcw_on()) ? 1 : 0;
+                if ((fuse_ar || gx::ActiveSpec::kTP == 1) &&
+                    gx::v04::p2::launch_v04_p2_i8mat_wmma_ar_tail<gx::ActiveSpec>(
+                        Pt[0], A.aout8, have_aoq8 ? S.attn_o_q8 : nullptr, S.attn_o,
+                        S.block_out, do_hcw ? S.R : nullptr, do_hcw ? S.inject : nullptr,
+                        do_hcw, kEmbd, kQsaOutKLoc, T, kArSlotsB, kArBatchStride, s)) {
+                    GXH(hipGetLastError());
+                    return fuse_ar;
+                }
+                if (gx::v04::w2::launch_v04_i8mat_wmma(
+                        A.aout8, have_aoq8 ? S.attn_o_q8 : nullptr, S.attn_o,
+                        S.block_out, kEmbd, kQsaOutKLoc, kEmbd, T, s)) {
+                    GXH(hipGetLastError());
+                    return false;
+                }
             }
             if (fuse_ar && !hook && have_aoq8 &&
                 w6b_batch::launch_out_ar_q8_w6b<gx::ActiveSpec>(Pt[0], A.aout8, S.attn_o_q8, S,
@@ -4563,13 +5128,33 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
                         "attn_output");
         } else {
             float* qkv_dst = S.qkv_t + ((int64_t)L * S.maxt) * kGdnQkvLoc;
-            const bool s50_gdn_ok = (ms == nullptr) && !Pt[0].gdn_i8 && g_bgd_b &&
-                                    w4c_prod::w4c_bgdn_enabled() && !(bskip & 2) &&
-                                    (tree == nullptr || !tree->valid());
-            const bool s50_gdn_fused = s50_gdn_ok &&
+            const bool v04_gdn_fused_ok = (ms == nullptr) && (tree == nullptr || !tree->valid()) &&
+                                          !Pt[0].gdn_i8 && g_bgd_b &&
+                                          w4c_prod::w4c_bgdn_enabled() && !(bskip & 2);
+            const bool s50_gdn_ok = v04_gdn_fused_ok && (d_dyntree == nullptr);
+            bool v04_gdn_qkv = false;
+            bool v04_gdn_conv = false;
+            if (gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitGdnQkv, T)) {
+                if (v04_gdn_fused_ok &&
+                    gx::v04::w2::launch_v04_gdn_qkv_gate_conv_ab_wmma<gx::ActiveSpec>(
+                        Pt[0], A, T, mq8, mixed_site0, qkv_dst, S.y, S.z, S.block_out, s,
+                        d_dyntree, /*update_conv_st=*/(d_dyntree == nullptr))) {
+                    v04_gdn_qkv = true;
+                    v04_gdn_conv = true;
+                } else if (gx::v04::w2::launch_v04_gdn_qkv_gate_wmma<gx::ActiveSpec>(
+                               A, T, mq8, mixed_site0, qkv_dst, S.z, s)) {
+                    v04_gdn_qkv = true;
+                    if (s50_gdn_ok &&
+                        gx::v04::w2::launch_v04_gdn_conv_ab<gx::ActiveSpec>(
+                            Pt[0], T, mixed_site0, qkv_dst, S.y, S.block_out, s)) {
+                        v04_gdn_conv = true;
+                    }
+                }
+            }
+            const bool s50_gdn_fused = !v04_gdn_qkv && s50_gdn_ok &&
                 s50_fast::launch_gdn_qkv_gate_conv_ab_s50<gx::ActiveSpec>(
                     Pt[0], T, A, mq8, mixed_site0, qkv_dst, S.y, S.z, S.block_out, s);
-            if (!s50_gdn_fused &&
+            if (!v04_gdn_qkv && !s50_gdn_fused &&
                 !w6b_batch::launch_gdn_qkv_gate_q8_w6b<gx::ActiveSpec>(A, T, mq8, qkv_dst, S.z, s)) {
                 if (!w6b_batch::launch_gemv_q8_w6b(A.qkv8, mq8, qkv_dst, kGdnQkvLoc, kEmbd, T,
                                                    kGdnQkvLoc, s) &&
@@ -4588,8 +5173,30 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
             gxi::BlockQ8_1* soq8 = ((w6b_batch::w6b_mask() & 2) && S.ssmo_q8) ? S.ssmo_q8 : nullptr;
             if (!(bskip & 2))
                 tp2_gdn_b(Pt, T, mixed_site0, qkv_dst, S, s, g_bgd_b, lazy, tree, soq8, &have_soq8,
-                          s50_gdn_fused, s50_gdn_fused, ms, L);
+                          v04_gdn_conv || s50_gdn_fused, v04_gdn_conv || s50_gdn_fused, ms, L, d_dyntree);
             // §44.28b2: ssm_out reads S.ssmo (kGdnGateLoc stride), the S.y conv buffer is read-only.
+            if (gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitOutProj, T) && !hook) {
+                if (!have_soq8 && S.ssmo_q8) {
+                    w6b_batch::k_quant_q8_b<<<dim3(kGdnGateLoc >> 5, T), 32, 0, s>>>(
+                        S.ssmo, S.ssmo_q8, kGdnGateLoc, kGdnGateLoc);
+                    have_soq8 = true;
+                }
+                const int do_hcw = (fuse_ar && bt_hcw_on()) ? 1 : 0;
+                if ((fuse_ar || gx::ActiveSpec::kTP == 1) &&
+                    gx::v04::p2::launch_v04_p2_i8mat_wmma_ar_tail<gx::ActiveSpec>(
+                        Pt[0], A.ssmout8, have_soq8 ? S.ssmo_q8 : nullptr, S.ssmo,
+                        S.block_out, do_hcw ? S.R : nullptr, do_hcw ? S.inject : nullptr,
+                        do_hcw, kEmbd, kGdnGateLoc, T, kArSlotsB, kArBatchStride, s)) {
+                    GXH(hipGetLastError());
+                    return fuse_ar;
+                }
+                if (gx::v04::w2::launch_v04_i8mat_wmma(
+                        A.ssmout8, have_soq8 ? S.ssmo_q8 : nullptr, S.ssmo,
+                        S.block_out, kEmbd, kGdnGateLoc, kEmbd, T, s)) {
+                    GXH(hipGetLastError());
+                    return false;
+                }
+            }
             if (fuse_ar && !hook && have_soq8 &&
                 w6b_batch::launch_out_ar_q8_w6b<gx::ActiveSpec>(Pt[0], A.ssmout8, S.ssmo_q8, S,
                                                                 kGdnGateLoc, T, s))
@@ -4607,6 +5214,67 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         return false;
     }
     if (phase == 1) {
+        // v0.5.5 S1 + v0.6.0-rc2 (F1): When T > slice_cap (slice_cap = kMaxT when a 0-ULP TB=9..16
+        // 2D/persistent kernel exists, else 8 for QFN kFfn > 512, 35B IQ4_XS/IQ4_NL layers, or
+        // s50_q8down emitq8), slice Phase 1 into <= slice_cap chunks (e.g. 8+4 at B=12, 8+6 at B=14,
+        // 5+4 at T=9, 16+16 at B=32 on 35B Q8_0).
+        // Predicate is strictly symmetric across Card 0 & Card 1 (independent of per-card
+        // cpu_moe_layer_on) so P2P bar_seq stays in 100% lockstep; allow_v03_ear=false prevents
+        // any cross-card cold_out[0] reuse race between consecutive chunks of the same layer L.
+        // Zero new kernel template instantiations; T <= 8 and 35B Q8_0 T <= 16 are untouched!
+        const int slice_cap = tp2_t16_moe_0ulp_ok(A, T, S) ? kMaxT : 8;
+        const bool w3_active = (T <= kMaxT) ? tp2_v04_w3_t16_eligible(A, T, S)
+                                            : gx::v04::w3::v04_w3_for_t(T);
+        if (T > slice_cap && T <= S.maxt && !bt_seq_mode() && (bt_new_mask() & 4) && !hook &&
+            !w3_active) {
+            int off = 0;
+            while (off < T) {
+                const int rem = T - off;
+                const int c = (rem == slice_cap + 1) ? (slice_cap / 2 + 1)
+                                                     : (rem > slice_cap ? slice_cap : rem);
+                BatchSpace S_sub = S;
+                S_sub.maxt      = c;
+                S_sub.R         = S.R         + (size_t)off * (size_t)kD;
+                S_sub.mixed     = S.mixed     + (size_t)off * (size_t)kEmbd;
+                S_sub.block_out = S.block_out + (size_t)off * (size_t)kEmbd;
+                S_sub.sh_out    = S.sh_out    + (size_t)off * (size_t)kEmbd;
+                S_sub.routed    = S.routed    + (size_t)off * (size_t)kEmbd;
+                S_sub.hbuf      = S.hbuf      + (size_t)off * (size_t)kTopK * (size_t)kFfn;
+                S_sub.sh_h      = S.sh_h      + (size_t)off * (size_t)kFfn;
+                S_sub.rlogits   = S.rlogits   + (size_t)off * (size_t)kExperts;
+                S_sub.inject    = S.inject    + (size_t)off * (size_t)kHc;
+                S_sub.ids       = S.ids       + (size_t)off * (size_t)kTopK;
+                S_sub.local_e   = S.local_e   + (size_t)off * (size_t)kTopK;
+                S_sub.nl        = S.nl        + off;
+                S_sub.rw        = S.rw        + (size_t)off * (size_t)kTopK;
+                S_sub.lw        = S.lw        + (size_t)off * (size_t)kTopK;
+                S_sub.shg       = S.shg       + off;
+                S_sub.xn_t      = S.xn_t      + (size_t)off * (size_t)kD;
+                S_sub.hc_xn     = S.hc_xn     + (size_t)off * (size_t)kD;
+                S_sub.rs_t      = S.rs_t      + (size_t)off * (size_t)kHc;
+                S_sub.lo_t      = S.lo_t      + (size_t)off * (size_t)kLR;
+                S_sub.gate_t    = S.gate_t    + (size_t)off * (size_t)kD;
+                S_sub.hc_xn_q8  = S.hc_xn_q8
+                                      ? (void*)((gxi::BlockQ8_1*)S.hc_xn_q8 +
+                                                (size_t)off * (size_t)(kD >> 5))
+                                      : nullptr;
+                S_sub.mixed_q8  = S.mixed_q8
+                                      ? (S.mixed_q8 + (size_t)off * (size_t)(kEmbd >> 5))
+                                      : nullptr;
+                S_sub.down_part = S.down_part
+                                      ? (S.down_part + (size_t)off * (size_t)kTopK * (size_t)kEmbd)
+                                      : nullptr;
+                const bool c_ar1 = tp2_layer_phase_b(Pt + off, c, lay_dev, lay_host, conv_base,
+                                                     ssm_base, kc_base, vc_base, L, 1, s, S_sub,
+                                                     nullptr, lazy, fuse_ar, tree, ms, d_dyntree,
+                                                     /*allow_v03_ear=*/false, tok_off + off);
+                if (fuse_ar && !c_ar1) {
+                    tp2_ar_b(Pt[off], c, s, &S_sub);
+                }
+                off += c;
+            }
+            return fuse_ar;
+        }
         if (!(bskip & 1) && !bt_hcw_on()) tp2_hc_write_b(T, S, s);
         const bool cpu_moe_on = cpu_moe_layer_on(Pt[0], A, L);
         float* host_mixed = (cpu_moe_on && !hook && !(bskip & 4) &&
@@ -4623,7 +5291,7 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
             hook->after_moe_input(Pt[t], L);
         }
         if (!have_mq8 && (w6b_batch::w6b_mask() & 6) && S.mixed_q8 && !bt_seq_mode() &&
-            T >= 2 && T <= kMaxT) {
+            T >= 2 && T <= S.maxt) {
             w6b_batch::k_quant_q8_b<<<dim3(kEmbd >> 5, T), 32, 0, s>>>(
                 S.mixed, S.mixed_q8, kEmbd, kEmbd);
             have_mq8 = true;
@@ -4632,27 +5300,48 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         bool ar1_done = false;
         bool cold_consumed = false;
         if (!(bskip & 4)) {
-            const bool v03_ear = gx::v03_moe::early_ar_eligible_b<gx::ActiveSpec>(Pt[0], A, T, fuse_ar, hook != nullptr, bskip, L);
+            const bool v03_ear = allow_v03_ear &&
+                gx::v03_moe::early_ar_eligible_b<gx::ActiveSpec>(Pt[0], A, T, fuse_ar, hook != nullptr, bskip, L);
             const bool v03_2d = v03_ear && w6b_batch::comb_ar_2d_s50_can_cold<gx::ActiveSpec>(A.shd8, kFfn, T);
             const bool s5b0 = (gx::s5_mask() & 1) && T >= 2 && T <= kMaxT;
             const bool s50_can_cold = cpu_moe_on && !v03_ear &&
                 w6b_batch::comb_ar_2d_s50_can_cold<gx::ActiveSpec>(A.shd8, kFfn, T);
+            // Only defer fold + hcw_delta_only=1 on TP=1 when T=1 also fuses hcw via launch_moe_t1_s50
+            // (35B TP=1: kFfn==512, kEmbd==2048). On Qfn_TP1_Spec (kFfn==1280), T=1 runs hcw_delta_only=0
+            // so deferring here splits R += (hot+sh+cold)*2*sc into 2 FP32 rounds and regresses 23%.
+            const bool tp1_s50_hcw = (gx::ActiveSpec::kTP == 1) && (gx::ActiveSpec::kFfn == 512) &&
+                (gx::ActiveSpec::kEmbd == 2048) &&
+                s50_fast::moe_2d_s50_ok<gx::ActiveSpec>((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt);
+            const bool v04_w2_on = gx::v04::w2::v04_w2_sub_for_t(gx::v04::w2::kW2BitMoeDense, T);
+            const bool v04_w2_rtr = v04_w2_on && gx::v04::w2::v04_w2_router_wmma_on(T);
+            const int do_hcw_shd = (fuse_ar && bt_hcw_on()) ? 1 : 0;
+            const bool v04_p2_shd_ok = v04_w2_on &&
+                (fuse_ar || gx::ActiveSpec::kTP == 1) && !hook && !v03_ear &&
+                A.shg8.q && A.shu8.q &&
+                gx::v04::w2::v04_dm16_supported(A.shg8.dm16, kEmbd) &&
+                gx::v04::w2::v04_dm16_supported(A.shu8.dm16, kEmbd) &&
+                gx::v04::p2::can_launch_v04_p2_shd_comb_wmma_ar_tail<gx::ActiveSpec>(
+                    Pt[0], A.shd8, reinterpret_cast<const gxi::BlockQ8_1*>(S.hbuf), S.sh_h,
+                    S.down_part, S.lw, S.nl, S.shg, S.routed,
+                    S.block_out, do_hcw_shd ? S.R : nullptr, do_hcw_shd ? S.inject : nullptr,
+                    do_hcw_shd, kEmbd, kFfn, T, kArBatchStride);
             const bool can_defer_fold = s5b0 && fuse_ar && !hook && (!v03_ear || v03_2d) &&
-                (!cpu_moe_on || gx::ActiveSpec::kTP == 1 || s50_can_cold || v03_2d) &&
+                (!cpu_moe_on || tp1_s50_hcw || s50_can_cold || v03_2d || v04_p2_shd_ok) &&
                 d1_batch::d1_fused_ar_allowed<gx::ActiveSpec>() && !std::getenv("GX_NOFUSESHEXP") &&
                 A.shd8.q && A.shd8.dm && A.shd8.dm16 != 12 && (kFfn & 63) == 0 &&
                 A.shg8.q && A.shu8.q && A.shg8.dm16 != 12 && A.shu8.dm16 != 12;
-            const bool allow_sh_rtr = can_defer_fold && A.ex_gb && S.down_part &&
+            const bool allow_sh_rtr = !v04_p2_shd_ok && can_defer_fold && A.ex_gb && S.down_part &&
                 s50_fast::moe_2d_s50_ok<gx::ActiveSpec>((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt);
             bool uniq_done = false;
             int sh_mode = 0;
             if (A.router8.q) {
-                if (s5b0 && w4j_batch::accept_moe_mode() == 0 &&
+                if (!v04_w2_rtr && s5b0 && w4j_batch::accept_moe_mode() == 0 &&
                     w6b_batch::launch_router_fused_w6b<gx::ActiveSpec>(
                         Pt[0], T, A, S, mq8, s, allow_sh_rtr, &sh_mode)) {
                     uniq_done = true;
                 } else {
-                    if (!w6b_batch::launch_gemv_q8_w6b(A.router8, mq8, S.rlogits, gx::ActiveSpec::kNExperts, kEmbd, T, gx::ActiveSpec::kNExperts, s) &&
+                    if (!(v04_w2_rtr && gx::v04::w2::launch_v04_i8mat_wmma(A.router8, mq8, S.mixed, S.rlogits, gx::ActiveSpec::kNExperts, kEmbd, gx::ActiveSpec::kNExperts, T, s)) &&
+                        !w6b_batch::launch_gemv_q8_w6b(A.router8, mq8, S.rlogits, gx::ActiveSpec::kNExperts, kEmbd, T, gx::ActiveSpec::kNExperts, s) &&
                         !tq8_b(A.router8, S.mixed, S.rlogits, kExperts, kEmbd, T, kEmbd, kExperts, s))
                         for (int t = 0; t < T; ++t)
                             gxi::gemv_i8soa(A.router8.q, A.router8.dm16, 1, Pt[t].mixed,
@@ -4679,10 +5368,109 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
             } else {
                 for (int t = 0; t < T; ++t) k_router_fused<<<grd(kExperts, 8), 256, 0, s>>>(Pt[t]);
             }
+            // Fold-In 2.3b (`GX_V04_P2_MASK & 8`): overlap shared-expert WMMA on an existing idle
+            // stream (<= 4 streams/card, GUARDRAILS §3.16; auto-skipped during graph capture).
+            // Uses disjoint S.sh_h + S.attn_o_q8 (Phase-0 scratch dead in Phase 1) + S.sh_out.
+            bool sh_ovl_launched = false;
+            if (v04_w2_on && !can_defer_fold && !hook && S.attn_o_q8 != nullptr &&
+                gx::v04::p2::sh_overlap_can_use(Pt[0].rank, s)) {
+                static_assert(gx::ActiveSpec::kQsaOutKLoc >= gx::ActiveSpec::kFfn,
+                              "S.attn_o_q8 must hold >= kFfn/32 BlockQ8_1 blocks");
+                hipStream_t sh_st = gx::v04::p2::sh_overlap_fork(Pt[0].rank, s);
+                if (gx::v04::w2::launch_v04_sh_gu_swiglu_q8_wmma<gx::ActiveSpec>(
+                        A.shg8, A.shu8, mq8, S.mixed, S.sh_h, S.attn_o_q8,
+                        kFfn, kFfn, T, sh_st) &&
+                    gx::v04::w2::launch_v04_i8mat_wmma(
+                        A.shd8, S.attn_o_q8, S.sh_h, S.sh_out,
+                        kEmbd, kFfn, kEmbd, T, sh_st)) {
+                    sh_ovl_launched = true;
+                } else {
+                    // Cleanly join fork if shared-expert launch declined
+                    gx::v04::p2::sh_overlap_join(Pt[0].rank, s);
+                }
+            }
+            bool sh_done_from_routed = false;
             const bool routed_in_dp =
-                tp2_routed_moe_b(Pt, T, A, S, s, uniq_done, L, can_defer_fold, mq8, mixed_mirrored);
-            bool sh_done = false;
-            if (s5b0) {
+                tp2_routed_moe_b(Pt, T, A, S, s, uniq_done, L, can_defer_fold, mq8, mixed_mirrored,
+                                 &cold_consumed, sh_ovl_launched ? nullptr : &sh_done_from_routed,
+                                 tok_off);
+            bool sh_done = sh_done_from_routed;
+            if (sh_ovl_launched) {
+                gx::v04::p2::sh_overlap_join(Pt[0].rank, s);
+                if (!routed_in_dp) {
+                    k_moe_combine_b<<<dim3(grd(kEmbd, 256), T), 256, 0, s>>>(
+                        S.block_out, S.routed, S.sh_out, S.shg, T);
+                    GXH(hipGetLastError());
+                    sh_done = true;
+                }
+            }
+            // v0.5.1 Track R2/R3: 2-launch fused Shared WMMA (`sh_gu_swiglu` + `shd8+down_fold+cold+16-grp P2.2 AR+HCW`).
+            // Preserves QFN cold-tier Early AR (`v03_ear`) cleanly via `v04_p2_shd_ok` (`!v03_ear`).
+            // Note: `sh_mode == 2` is TP-sharded half-width (`s50_shard_sh_on`) and is excluded via `!v04_p2_shd_ok` on `allow_sh_rtr`.
+            if (!sh_done && v04_p2_shd_ok && sh_mode != 2) {
+                const gxi::BlockQ8_1* sh_q8_ptr = nullptr;
+                bool sh_gu_ok = false;
+                if (sh_mode == 3) {
+                    sh_q8_ptr = reinterpret_cast<const gxi::BlockQ8_1*>(S.sh_out);
+                    sh_gu_ok = true;
+                } else if (sh_mode == 1) {
+                    w6b_batch::k_quant_q8_b<<<dim3(kFfn >> 5, T), 32, 0, s>>>(
+                        S.sh_h, reinterpret_cast<gxi::BlockQ8_1*>(S.hbuf), kFfn, kFfn);
+                    sh_q8_ptr = reinterpret_cast<const gxi::BlockQ8_1*>(S.hbuf);
+                    sh_gu_ok = true;
+                } else if (gx::v04::w2::launch_v04_sh_gu_swiglu_q8_wmma<gx::ActiveSpec>(
+                               A.shg8, A.shu8, mq8, S.mixed, S.sh_h,
+                               reinterpret_cast<gxi::BlockQ8_1*>(S.hbuf), kFfn, kFfn, T, s)) {
+                    sh_q8_ptr = reinterpret_cast<const gxi::BlockQ8_1*>(S.hbuf);
+                    sh_gu_ok = true;
+                }
+                const float* dp_ptr = routed_in_dp ? S.down_part : nullptr;
+                if (sh_gu_ok &&
+                    gx::v04::p2::can_launch_v04_p2_shd_comb_wmma_ar_tail<gx::ActiveSpec>(
+                        Pt[0], A.shd8, sh_q8_ptr, S.sh_h, dp_ptr, S.lw, S.nl, S.shg, S.routed,
+                        S.block_out, do_hcw_shd ? S.R : nullptr, do_hcw_shd ? S.inject : nullptr,
+                        do_hcw_shd, kEmbd, kFfn, T, kArBatchStride)) {
+                    const float* cold_ptr = nullptr;
+                    const uint32_t* cold_ep_ptr = nullptr;
+                    if (cpu_moe_on && !cold_consumed) {
+                        gx::cpumoe::k_cpu_moe_wait_only<<<1, 32, 0, s>>>(Pt[0].cpu_moe, Pt[0].errflag);
+                        GXH(hipGetLastError());
+                        if (nvme_moe_layer_on(Pt[0], L)) {
+                            auto* cr = Pt[0].cpu_moe.ring;
+                            gx::nvmemoe::launch_t4_moe((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt,
+                                                       cr->t4_ring, cr->t4_vram_uc, cr->t4_hbuf, cr->t4_cap,
+                                                       Pt[0].cpu_moe.pending_ep, S.mixed, cr->cold_out[0], T, s);
+                            GXH(hipGetLastError());
+                        }
+                        cold_ptr    = Pt[0].cpu_moe.ring->cold_out[0];
+                        cold_ep_ptr = Pt[0].cpu_moe.pending_ep;
+                    }
+                    if (gx::v04::p2::launch_v04_p2_shd_comb_wmma_ar_tail<gx::ActiveSpec>(
+                            Pt[0], A.shd8, sh_q8_ptr, S.sh_h, dp_ptr, S.lw, S.nl, S.shg, S.routed,
+                            S.block_out, do_hcw_shd ? S.R : nullptr, do_hcw_shd ? S.inject : nullptr,
+                            do_hcw_shd, kEmbd, kFfn, T, kArSlotsB, kArBatchStride, s,
+                            cold_ptr, cold_ep_ptr)) {
+                        sh_done = true;
+                        ar1_done = fuse_ar;
+                        if (cold_ptr != nullptr) cold_consumed = true;
+                        GXH(hipGetLastError());
+                    }
+                }
+            }
+            if (!sh_done && v04_w2_on && !routed_in_dp &&
+                gx::v04::w2::launch_v04_sh_gu_swiglu_q8_wmma<gx::ActiveSpec>(
+                    A.shg8, A.shu8, mq8, S.mixed, S.sh_h, (gxi::BlockQ8_1*)S.hbuf,
+                    kFfn, kFfn, T, s)) {
+                if (gx::v04::w2::launch_v04_i8mat_wmma(
+                        A.shd8, (const gxi::BlockQ8_1*)S.hbuf, S.sh_h, S.sh_out,
+                        kEmbd, kFfn, kEmbd, T, s)) {
+                    k_moe_combine_b<<<dim3(grd(kEmbd, 256), T), 256, 0, s>>>(
+                        S.block_out, S.routed, S.sh_out, S.shg, T);
+                    GXH(hipGetLastError());
+                    sh_done = true;
+                }
+            }
+            if (!sh_done && s5b0) {
                 bool have_h = (sh_mode > 0);
                 if (!have_h)
                     have_h = w6b_batch::launch_swiglu_q8_w6b(A.shg8, A.shu8, mq8, S.sh_h,
@@ -4720,7 +5508,7 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
                             ar1_done = true;
                             cold_consumed = true;
                         }
-                    } else if (routed_in_dp && (!cpu_moe_on || gx::ActiveSpec::kTP == 1) && !v03_ear &&
+                    } else if (routed_in_dp && (!cpu_moe_on || tp1_s50_hcw) && !v03_ear &&
                         w6b_batch::launch_comb_ar_2d_w6b<gx::ActiveSpec>(
                             Pt[0], A.shd8, S.sh_h, S, kFfn, T, kFfn, s, sh_q8_in, true)) {
                         sh_done = true;
@@ -4795,7 +5583,8 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
         }
         // §45.2: fold the 7800X3D cold partials into routed/block_out, then let the caller hand
         // the finished block_out to tp2_ar_b.
-        if (!cold_consumed && !ar1_done && gx::v03_moe::early_ar_eligible_b<gx::ActiveSpec>(Pt[0], A, T, fuse_ar, hook != nullptr, bskip, L)) {
+        if (!cold_consumed && !ar1_done && allow_v03_ear &&
+            gx::v03_moe::early_ar_eligible_b<gx::ActiveSpec>(Pt[0], A, T, fuse_ar, hook != nullptr, bskip, L)) {
             ar1_done = gx::v03_moe::run_early_ar_and_lookahead_b<gx::ActiveSpec>(Pt[0], A, S, mq8, T, L, cpu_moe_on, bt_hcw_on(), s);
             cold_consumed = true;
         }
@@ -4831,6 +5620,7 @@ static inline bool tp2_layer_phase_b(Args* Pt, int T, const LayerAddr* lay_dev,
     }
     if (!(bskip & 1) && !bt_hcw_on()) tp2_hc_write_b(T, S, s);
     return false;
+    }  // else (!kNemoChonk95B)
 }
 
 // ---------------------------------------------------------------- batched cross-card all-reduce
@@ -4847,10 +5637,11 @@ __global__ void k_ar_b(Args P, const float* mine, float* out, int T, int hcw = 0
         const int chunk = (nq + nb - 1) / nb;
         const int u0 = bid * chunk;
         const int u1 = (u0 + chunk < nq) ? (u0 + chunk) : nq;
-        __shared__ float sh_sc[kMaxT][kHc];
-        if (hcw && (int)threadIdx.x < T * kHc) {
-            const int ti = (int)threadIdx.x;
-            sh_sc[ti >> 2][ti & 3] = sigm_f(inj_t[ti] * 0.25f);
+        __shared__ float sh_sc[kArMaxT][kHc];
+        if (hcw) {
+            for (int ti = (int)threadIdx.x; ti < T * kHc; ti += (int)blockDim.x) {
+                sh_sc[ti >> 2][ti & 3] = sigm_f(inj_t[ti] * 0.25f);
+            }
         }
         __syncthreads();
         const int q_per_tok = kEmbd >> 2;
@@ -4884,10 +5675,11 @@ __global__ void k_ar_b(Args P, const float* mine, float* out, int T, int hcw = 0
     const int u0 = bid * chunk;
     const int u1 = (u0 + chunk < nq) ? (u0 + chunk) : nq;
 
-    __shared__ float sh_sc[kMaxT][kHc];
-    if (hcw && (int)threadIdx.x < T * kHc) {
-        const int ti = (int)threadIdx.x;
-        sh_sc[ti >> 2][ti & 3] = sigm_f(inj_t[ti] * 0.25f);
+    __shared__ float sh_sc[kArMaxT][kHc];
+    if (hcw) {
+        for (int ti = (int)threadIdx.x; ti < T * kHc; ti += (int)blockDim.x) {
+            sh_sc[ti >> 2][ti & 3] = sigm_f(inj_t[ti] * 0.25f);
+        }
     }
     float4* sb4 = (float4*)(P.binbox_self + (size_t)slot * kArBatchStride);
     for (int u = u0 + (int)threadIdx.x; u < u1; u += (int)blockDim.x)
@@ -4950,9 +5742,12 @@ __global__ void k_ar_b(Args P, const float* mine, float* out, int T, int hcw = 0
     if (threadIdx.x == 0) P.bar_seq[bid] = seq;
 }
 
-static inline void tp2_ar_b(Args& P, int T, hipStream_t s, BatchSpace* S_hcw = nullptr) {
+static inline void tp2_ar_b(Args& P, int T, hipStream_t s, BatchSpace* S_hcw) {
     if (bt_skip_mask() & 16) return;
-    const bool do_hcw = (S_hcw != nullptr && bt_hcw_on());
+    // v0.6.0-rc2 Issue #3: slim BatchSpace families (NemoChonk, Glimmer-1.5, Hy4.1) have
+    // S_hcw->inject == nullptr and handle residual post-write outside k_ar_b.
+    const bool do_hcw =
+        (S_hcw != nullptr && S_hcw->inject != nullptr && S_hcw->R != nullptr && bt_hcw_on());
     if constexpr (gx::ActiveSpec::kTP == 1) {
         if (!do_hcw) return;
     }
@@ -5170,6 +5965,19 @@ static inline bool tp2_head_tb(const Args& P0, hipStream_t s) {
     const int blocks = grd(kHeadRowsLoc, 8);
     const size_t smem = (size_t)TB * 256u * sizeof(float);
     const uint8_t* W = (const uint8_t*)P0.head_rows;
+    if (P0.head_type == gx::kT_Q6_K && P0.gate != nullptr &&
+        gx::v04::p2::launch_v04_p2_q6k_dpp_head(
+            P0.head_type, W, P0.mixed, (gxi::BlockQ8_1*)P0.gate, P0.logits_loc,
+            kHeadRowsLoc, kEmbd, TB, s)) {
+        GXH(hipGetLastError());
+        return true;
+    }
+    if (P0.gate != nullptr &&
+        gx::v04::w1::launch_v04_head_wmma_spec<gx::ActiveSpec>(
+            P0.head_type, W, P0.mixed, (gxi::BlockQ8_1*)P0.gate, P0.logits_loc, TB, s)) {
+        GXH(hipGetLastError());
+        return true;
+    }
     switch (P0.head_type) {
         case gx::kT_Q5_K:
             k_head_fast_b<gx::kT_Q5_K, TB><<<blocks, 256, smem, s>>>(
@@ -5218,19 +6026,72 @@ static inline bool tp2_head_tb(const Args& P0, hipStream_t s) {
     return true;
 }
 
+template <typename Spec = gx::ActiveSpec>
 static inline void tp2_head_b(Args* Pt, int T, hipStream_t s) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        if (bt_skip_mask() & 8) return;
+        gx::nemochonk::nc_head_collapse(Pt[0].rank, Pt[0].R, Pt[0].mixed, T, s);
+        const auto& NC = gx::nemochonk::nc_ctx(Pt[0].rank).h_dev;
+        const int rows_loc = (NC.head_row_cnt > 0) ? NC.head_row_cnt : (int)kHeadRowsLoc;
+        gxi::BlockQ8_1* q8s = reinterpret_cast<gxi::BlockQ8_1*>(NC.x_q8_buf ? NC.x_q8_buf : Pt[0].x_q8);
+        const bool head_ok =
+            (Pt[0].head_type == gx::kT_BF16)
+                ? gx::nemochonk::launch_nc_bf16_gemm(Pt[0].head_rows, Pt[0].mixed, Pt[0].logits_loc,
+                                                     rows_loc, kEmbd, T, 0, s)
+                : gx::v04::w1::launch_v04_head_wmma(
+                      Pt[0].head_type, Pt[0].head_rows, Pt[0].mixed, q8s, Pt[0].logits_loc,
+                      rows_loc, kEmbd, T, s);
+        if (!head_ok) {
+            for (int t = 0; t < T; ++t) {
+                tq(Pt[0].head_type, Pt[0].head_rows, Pt[0].mixed + (size_t)t * kEmbd,
+                   Pt[0].logits_loc + (size_t)t * rows_loc, rows_loc, kEmbd, s, "head");
+            }
+        }
+        GXH(hipGetLastError());
+        return;
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        if (bt_skip_mask() & 8) return;
+        const auto& D = gx::dsv41::g_dsv41_host[Pt[0].rank & 1];
+        if (D.hc_coeffs && D.output_norm) {
+            gx::hc4::k_hc4_read_mix_rms<gx::hc4::Hc4Mode::kSinglePassMHC, kEmbd><<<T, 256, 0, s>>>(
+                Pt[0].R, D.hc_coeffs, D.output_norm, gx::dsv41::kDsv41RmsEps, T, Pt[0].mixed);
+        }
+        for (int t = 0; t < T; ++t) {
+            tq(Pt[t].head_type, Pt[t].head_rows, Pt[t].mixed, Pt[t].logits_loc, (int)kHeadRowsLoc, kEmbd, s, "head");
+        }
+        GXH(hipGetLastError());
+        return;
+    } else {
     if (bt_skip_mask() & 8) return;
+    if (!bt_seq_mode() && (bt_new_mask() & 16) && T > kMaxT && !fast_off("head") &&
+        !tq_tag_hit(1, "head")) {
+        int off = 0;
+        while (off < T) {
+            const int rem = T - off;
+            const int c = (rem == kMaxT + 1) ? 9 : (rem > kMaxT ? kMaxT : rem);
+            tp2_head_b(Pt + off, c, s);
+            off += c;
+        }
+        return;
+    }
     if (!bt_seq_mode() && (bt_new_mask() & 16) && T >= 2 && T <= kMaxT && !fast_off("head") &&
         !tq_tag_hit(1, "head")) {
         if (T > 8) {
             if constexpr (kEmbd == 2048) {
+                const bool v04_p2_q6k_gt8 =
+                    (Pt[0].head_type == gx::kT_Q6_K && gx::v04::p2::v04_p2_q6k_dpp_enabled() &&
+                     Pt[0].gate != nullptr);
+                const bool v04_hd_gt8 =
+                    (gx::v04::w1::v04_w1_enabled() &&
+                     gx::v04::w1::v04_head_type_supported(Pt[0].head_type) &&
+                     Pt[0].gate != nullptr);
                 const bool s50_q6k_gt8 =
                     (Pt[0].head_type == gx::kT_Q6_K && (s50_fast::s50_mask<gx::ActiveSpec>() & 8) &&
                      s50_fast::s50_q8head_on<gx::ActiveSpec>() && Pt[0].gate != nullptr);
                 const bool s50_q8_gt8 =
                     (Pt[0].head_type == gx::kT_Q8_0 && (s50_fast::s50_mask<gx::ActiveSpec>() & 8) &&
                      s50_fast::s50_head_on());
-                if (s50_q6k_gt8 || s50_q8_gt8) {
+                if (v04_p2_q6k_gt8 || v04_hd_gt8 || s50_q6k_gt8 || s50_q8_gt8) {
                     auto run_ohc = [&](const Args& Pa, int nb) {
                         k_hc_rms_b<<<dim3(kHc, nb), 256, 0, s>>>(Pa.R, (const float*)Pa.o_hc_norm, Pa.xn, Pa.rs);
                         auto ohc_body = [&](auto tag) {
@@ -5255,7 +6116,18 @@ static inline void tp2_head_b(Args* Pt, int T, hipStream_t s) {
                     run_ohc(Pt[0], 8);
                     run_ohc(Pt[8], T - 8);
                     bool ok_hd = false;
-                    if (s50_q6k_gt8) {
+                    if (v04_p2_q6k_gt8) {
+                        ok_hd = gx::v04::p2::launch_v04_p2_q6k_dpp_head(
+                            Pt[0].head_type, Pt[0].head_rows, Pt[0].mixed,
+                            (gxi::BlockQ8_1*)Pt[0].gate, Pt[0].logits_loc,
+                            kHeadRowsLoc, kEmbd, T, s);
+                    }
+                    if (!ok_hd && v04_hd_gt8) {
+                        ok_hd = gx::v04::w1::launch_v04_head_wmma_spec<gx::ActiveSpec>(
+                            Pt[0].head_type, Pt[0].head_rows, Pt[0].mixed,
+                            (gxi::BlockQ8_1*)Pt[0].gate, Pt[0].logits_loc, T, s);
+                    }
+                    if (!ok_hd && s50_q6k_gt8) {
                         switch (T) {
                             case 9:  ok_hd = s50_fast::launch_head_q6k_q8_s50<gx::ActiveSpec, 9>(Pt[0].head_rows, Pt[0].mixed, (gxi::BlockQ8_1*)Pt[0].gate, Pt[0].logits_loc, kHeadRowsLoc, s); break;
                             case 10: ok_hd = s50_fast::launch_head_q6k_q8_s50<gx::ActiveSpec, 10>(Pt[0].head_rows, Pt[0].mixed, (gxi::BlockQ8_1*)Pt[0].gate, Pt[0].logits_loc, kHeadRowsLoc, s); break;
@@ -5267,7 +6139,7 @@ static inline void tp2_head_b(Args* Pt, int T, hipStream_t s) {
                             case 16: ok_hd = s50_fast::launch_head_q6k_q8_s50<gx::ActiveSpec, 16>(Pt[0].head_rows, Pt[0].mixed, (gxi::BlockQ8_1*)Pt[0].gate, Pt[0].logits_loc, kHeadRowsLoc, s); break;
                             default: break;
                         }
-                    } else {
+                    } else if (!ok_hd && s50_q8_gt8) {
                         switch (T) {
                             case 9:  ok_hd = s50_fast::launch_head_q8_f32_s50<gx::ActiveSpec, 9>(Pt[0].head_rows, Pt[0].mixed, Pt[0].logits_loc, kHeadRowsLoc, s); break;
                             case 10: ok_hd = s50_fast::launch_head_q8_f32_s50<gx::ActiveSpec, 10>(Pt[0].head_rows, Pt[0].mixed, Pt[0].logits_loc, kHeadRowsLoc, s); break;
@@ -5306,6 +6178,7 @@ static inline void tp2_head_b(Args* Pt, int T, hipStream_t s) {
         k_q8k_roundtrip<<<(kEmbd + 255) / 256, 256, 0, s>>>(P.mixed, kEmbd);
         tq(P.head_type, P.head_rows, P.mixed, P.logits_loc, kHeadRowsLoc, kEmbd, s, "head");
     }
+    }  // else (!kNemoChonk95B)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5320,6 +6193,7 @@ __global__ void k_ple_ring_push(Args P, const float* xnt) {
         h[kPleHist - 1] = xnt[c];
     }
 }
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 
 struct BatchSnap {
     float* ssm = nullptr;        // kLayers * kLocVHeads*128*128
@@ -5332,6 +6206,10 @@ struct BatchSnap {
 };
 
 inline bool batch_snap_alloc(BatchSnap& S, bool with_ssm = true, bool gdn_i8 = false) {
+#if GX_ACTIVE_IS_GLIMMER15 || GX_ACTIVE_IS_HY41
+    (void)S; (void)with_ssm; (void)gdn_i8;
+    return true;  // 0 B GDN/PLE/Indexer snapshot on Glimmer-1.5 and Hy4.1-Flash!
+#else
     if (with_ssm && gdn_i8) {
         S.ssm = nullptr;
         const size_t nq8 = (size_t)gx::ActiveSpec::kLayers * sq_gdn::SqLayout<gx::ActiveSpec>::kQ8LayerU32;
@@ -5348,6 +6226,7 @@ inline bool batch_snap_alloc(BatchSnap& S, bool with_ssm = true, bool gdn_i8 = f
     S.idx_tail = bs_arr((size_t)kQsaSlots * 3 * 128, "snap.idx_tail");
     S.idx_dead = bs_arr((size_t)kQsaSlots * 128, "snap.idx_dead");
     return true;
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 }
 
 inline void batch_snap_free(BatchSnap& S) {
@@ -5390,6 +6269,11 @@ inline void batch_snap_copy(BatchSnap& S, float* ssm_base, float* conv_base, flo
                             bool take, hipStream_t s, float* idx_tail_base = nullptr,
                             float* idx_dead_base = nullptr, uint32_t* ssm_q8_base = nullptr,
                             uint16_t* ssm_sc_base = nullptr) {
+#if GX_ACTIVE_IS_GLIMMER15 || GX_ACTIVE_IS_HY41
+    (void)S; (void)ssm_base; (void)conv_base; (void)ple_hist; (void)take; (void)s;
+    (void)idx_tail_base; (void)idx_dead_base; (void)ssm_q8_base; (void)ssm_sc_base;
+    return;
+#else
     const size_t ns = (size_t)kLayers * kLocVHeads * 128 * 128;
     const size_t nc = (size_t)kLayers * kGdnQkvLoc * 4;
     const size_t np = (size_t)kD * kPleHist;
@@ -5433,10 +6317,12 @@ inline void batch_snap_copy(BatchSnap& S, float* ssm_base, float* conv_base, flo
         GXH(hipMemcpyAsync(d_id, s_id, (size_t)kQsaSlots * 128 * sizeof(float),
                            hipMemcpyDeviceToDevice, s));
     }
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 }
 
 #include "kernels/decode_d3_rollback.hip"
 
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 inline void tp2_gdn_state_only(Args A, const float* ysrc, float* ydst, hipStream_t s) {
     GXH(hipMemcpyAsync(ydst, ysrc, (size_t)kGdnQkvLoc * sizeof(float), hipMemcpyDeviceToDevice, s));
     A.y = ydst;
@@ -5444,8 +6330,17 @@ inline void tp2_gdn_state_only(Args A, const float* ysrc, float* ydst, hipStream
     k_gdn_ssm_fused<<<kLocVHeads, 128, 0, s>>>(A);
 }
 
+template <typename Spec = gx::ActiveSpec>
 inline bool tp2_rollback_b(Args* Pt, int a, const LayerAddr* lay_dev, const LayerAddr* lay_host,
                            float* conv_base, float* ssm_base, BatchSpace& S, hipStream_t s) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base; (void)S;
+        gx::nemochonk::nc_rollback_single(Pt[0].rank, a, s);
+        return true;
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base; (void)S;
+        return gx::dsv41::dsv41_rollback_single(Pt[0].rank, a, s);
+    } else {
     // §44.28b: layer-major replay.  One k_gdn_conv_b + one k_gdn_ssm_fused_b cover all `a`
     // accepted tokens (they loop over t internally and walk the conv ring / SSM state in order),
     // which collapses 36 * a * 3 eager launches into 36 * 2 and makes the whole rollback
@@ -5467,7 +6362,7 @@ inline bool tp2_rollback_b(Args* Pt, int a, const LayerAddr* lay_dev, const Laye
                 k_ple_ring_push<<<grd(kD, 256), 256, 0, s>>>(P, S.xn_t + (int64_t)t * kD);
         }
         if ((L % 4) == 3) {
-            const int isl = L >> 2;
+            const int isl = gx::ActiveSpec::global_kv_slot(L);
             if (Pt[0].idx_pool != nullptr && lay_host[L].idx_on && S.aux_init &&
                 S.idx_ktmp_t != nullptr) {
                 __half* pool_L = (__half*)(S.aux_ip + (int64_t)isl * (Pt[0].idx_blocks + 1) * 128);
@@ -5500,10 +6395,29 @@ inline bool tp2_rollback_b(Args* Pt, int a, const LayerAddr* lay_dev, const Laye
         GXH(hipGetLastError());
     }
     return true;
+    }  // else (!kNemoChonk95B)
 }
 
 // Stage 4 (v0.2.0): Lossless 0-ULP Exact Burst Verifier (`T = kMaxT+1 .. 128`).
 #include "kernels/burst_exact.hip"
+#else
+inline void tp2_gdn_state_only(Args A, const float* ysrc, float* ydst, hipStream_t s) {
+    (void)A; (void)ysrc; (void)ydst; (void)s;
+}
+inline bool tp2_rollback_b(Args* Pt, int a, const LayerAddr* lay_dev, const LayerAddr* lay_host,
+                           float* conv_base, float* ssm_base, BatchSpace& S, hipStream_t s) {
+    (void)Pt; (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base; (void)S; (void)s;
+#if GX_ACTIVE_IS_HY41
+    return (a >= 1 && a <= kMaxT); // SWA-512 ring + global MLA KV are 0-ULP rollback-invariant!
+#else
+    (void)a;
+    return true;
+#endif
+}
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 
 }  // namespace tp2
 }  // namespace gx
+
+// v0.4.5 Stage T2: 0-ULP Single-Graph Dynamic TreeWY Verifier & 1-Launch PathDesc32 Commit.
+#include "kernels/decode_v045_treewy_dyn.hip"

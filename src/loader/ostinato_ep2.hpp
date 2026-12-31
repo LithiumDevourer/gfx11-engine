@@ -29,7 +29,7 @@ static constexpr uint32_t kCalMagic   = 0x314C4345u;  // "ECL1"
 static constexpr uint32_t kStrpMagic  = 0x50525453u;  // "STRP" (Stage 3C offline expert-ranking profile)
 static constexpr uint32_t kCalFpMagic = 0x31305046u;  // "FP01" (optional backwards-compatible GGUF fingerprint footer)
 static constexpr uint32_t kCalVersion = 1u;
-static constexpr int      kMaxLayers  = gx::ActiveSpec::kLayers;
+static constexpr int      kMaxLayers  = gx::ActiveSpec::kIsMoe ? gx::ActiveSpec::kLayers : 1;
 static constexpr int      kNExperts   = gx::ActiveSpec::kNExperts;
 static constexpr int      kLocExp     = gx::ActiveSpec::kLocExp;
 static constexpr int      kTopK       = gx::ActiveSpec::kTopK;
@@ -67,8 +67,38 @@ static inline uint64_t cal_fnv1a_u64(uint64_t h, uint64_t v) {
     return cal_fnv1a_bytes(h, b, 8);
 }
 
+// C17: Backwards-compatible multi-family "FP01" GGUF fingerprint header seed.
+//   - Qwen4 (`kFamily == ModelFamily::kQwen4`, all 4 Qfn/35B TP1/TP2 specs): preserves the EXACT
+//     legacy v0.3.x..v0.5.5 hash stream ("GXCALFP1" + kLayers..nlayers) so 100% of existing rig
+//     `.cal` files (`35b_udq4kxl_corpus.cal`, `35b_q8_corpus.cal`, QFN `.cal`) match bit-for-bit!
+//   - Non-Qwen4 families (`Hy41Flash`, `NemoChonk95B`, `Glm53Flash`, `DeepSeekV41Flash`, etc.):
+//     uses domain tag `"GXCALFP2"` and folds `(uint32_t)Spec::kFamily`, `Spec::kMoeInputDim`,
+//     and `Spec::kMoeLayers` (still 100% TP-independent!) so 512-expert `.cal` files across
+//     QFN (`2560`), Hy4.1 (`1536`), and NemoChonk (`768`) can NEVER cross-validate or collide.
+template <typename Spec = gx::ActiveSpec>
+static inline uint64_t cal_fnv1a_spec_header(int nlayers) {
+    uint64_t h = cal_fnv1a_init();
+    if constexpr (Spec::kFamily == gx::ModelFamily::kQwen4) {
+        h = cal_fnv1a_bytes(h, "GXCALFP1", 8);
+    } else {
+        h = cal_fnv1a_bytes(h, "GXCALFP2", 8);
+        h = cal_fnv1a_u64(h, (uint64_t)static_cast<uint32_t>(Spec::kFamily));
+        h = cal_fnv1a_u64(h, (uint64_t)Spec::kMoeInputDim);
+        h = cal_fnv1a_u64(h, (uint64_t)Spec::kMoeLayers);
+    }
+    h = cal_fnv1a_u64(h, (uint64_t)Spec::kLayers);
+    h = cal_fnv1a_u64(h, (uint64_t)Spec::kEmbd);
+    h = cal_fnv1a_u64(h, (uint64_t)Spec::kFfn);
+    h = cal_fnv1a_u64(h, (uint64_t)Spec::kNExperts);
+    h = cal_fnv1a_u64(h, (uint64_t)Spec::kTopK);
+    h = cal_fnv1a_u64(h, (uint64_t)Spec::kVocab);
+    h = cal_fnv1a_u64(h, (uint64_t)nlayers);
+    return h;
+}
+
 struct CalStats {
     int nlayers = kMaxLayers;
+    int tokens_layer = -1;
     uint64_t tokens = 0;
     std::vector<uint64_t> hits;   // [nlayers * kNExperts]
     std::vector<uint32_t> coact;  // [nlayers * kNExperts * kNExperts]
@@ -78,6 +108,7 @@ struct CalStats {
 
     void init(int nl = kMaxLayers) {
         nlayers = nl;
+        tokens_layer = -1;
         tokens = 0;
         hits.assign((size_t)nlayers * kNExperts, 0ull);
         coact.assign((size_t)nlayers * kNExperts * kNExperts, 0u);
@@ -116,7 +147,8 @@ struct CalStats {
                 }
             }
         }
-        if (L == 0) tokens += (uint64_t)nt;
+        if (tokens_layer < 0) tokens_layer = L;
+        if (L == tokens_layer) tokens += (uint64_t)nt;
     }
 
     bool save(const std::string& path) const {
@@ -619,6 +651,7 @@ static inline OstinatoPoolPlan solve_ostinato_pool(int rank, int nlayers,
     const int floor_k = std::min(min_per_layer, unif_nres);
     if (floor_k > 0) {
         for (int L = 0; L < nlayers; ++L) {
+            if (lstride[(size_t)L] <= 0) continue;
             int ord[kLocExp];
             for (int li = 0; li < kLocExp; ++li) ord[li] = li;
             std::sort(ord, ord + kLocExp, [&](int a, int b) {
@@ -647,6 +680,7 @@ static inline OstinatoPoolPlan solve_ostinato_pool(int rank, int nlayers,
         std::vector<double> rem_host_mass((size_t)nlayers, 0.0);
         std::vector<double> mass_pow((size_t)nlayers, 1.0);
         for (int L = 0; L < nlayers; ++L) {
+            if (lstride[(size_t)L] <= 0) continue;
             auto& v = stk[(size_t)L];
             v.reserve((size_t)kLocExp);
             double rm = 0.0;
@@ -672,7 +706,7 @@ static inline OstinatoPoolPlan solve_ostinato_pool(int rank, int nlayers,
             for (int L = 0; L < nlayers; ++L) {
                 if (ptr[(size_t)L] >= stk[(size_t)L].size()) continue;
                 const int64_t st = lstride[(size_t)L];
-                if (st > rem) continue;
+                if (st <= 0 || st > rem) continue;
                 const int li = stk[(size_t)L][ptr[(size_t)L]];
                 const uint64_t h = loc_hits[(size_t)L * kLocExp + li];
                 const double sc = ((double)h / (double)st) * mass_pow[(size_t)L];
@@ -706,6 +740,7 @@ static inline OstinatoPoolPlan solve_ostinato_pool(int rank, int nlayers,
         std::vector<Item> items;
         items.reserve((size_t)nlayers * kLocExp);
         for (int L = 0; L < nlayers; ++L) {
+            if (lstride[(size_t)L] <= 0) continue;
             const double inv_sz = 1.0 / (double)lstride[(size_t)L];
             for (int li = 0; li < kLocExp; ++li) {
                 if (is_res[(size_t)L * kLocExp + li]) continue;
@@ -735,9 +770,17 @@ static inline OstinatoPoolPlan solve_ostinato_pool(int rank, int nlayers,
     O.nres_max = 0;
     O.nres_total = 0;
     O.nhost_total = 0;
+    bool any_moe = false;
     for (int L = 0; L < nlayers; ++L) {
         O.vram_off[L] = v_off;
         O.host_off[L] = h_off;
+        if (lstride[(size_t)L] <= 0) {
+            O.nres_l[L] = 0;
+            O.nhost_l[L] = 0;
+            for (int li = 0; li < kLocExp; ++li) O.init_loc[(size_t)L * kLocExp + li] = li;
+            continue;
+        }
+        any_moe = true;
         int nr = 0, nh = 0;
         for (int li = 0; li < kLocExp; ++li) {
             const size_t idx = (size_t)L * kLocExp + li;
@@ -757,6 +800,7 @@ static inline OstinatoPoolPlan solve_ostinato_pool(int rank, int nlayers,
         if (nr < O.nres_min) O.nres_min = nr;
         if (nr > O.nres_max) O.nres_max = nr;
     }
+    if (!any_moe) O.nres_min = 0;
     O.vram_bytes = v_off;
     O.host_bytes = h_off;
     O.uniform_cal_hit_pct = total_hits ? (100.0 * (double)unif_hits / (double)total_hits) : 100.0;

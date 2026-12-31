@@ -19,11 +19,18 @@
 #include "common/iq_tables.hpp"
 #include "common/quant_all.hpp"
 #include "kernels/kacq_s50.cuh"
+#include "kernels/mxfp4_rdna3.cuh"
 
 namespace gx {
 namespace iqmoe {
 
 __device__ __forceinline__ float iq_h2f(uint16_t h) { return __half2float(*(const __half*)&h); }
+
+__device__ __forceinline__ uint16_t iq_ld_u16_unaligned(const uint8_t* p) {
+    uint16_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
 
 __device__ __forceinline__ uint32_t iq_ld_u32_unaligned(const uint8_t* p) {
     uint32_t v;
@@ -333,6 +340,94 @@ __device__ __forceinline__ float dot32_t(const uint8_t* __restrict__ row, int64_
             const int qv = (q4 | (hi << 4)) - 32;
             acc = fmaf(((j < 16) ? d0 : d1) * (float)qv, xv[j], acc);
         }
+    } else if constexpr (TYPE == (int)kT_MXFP4) {
+        // 32 values / 17 B (17 % 4 == 1): unaligned-safe v_perm_b32 lut4 + UE8M0 half-scale.
+        return gx::mxfp4::dot32_mxfp4_f32(row + sb * 17, xv);
+    } else if constexpr (TYPE == (int)kT_Q2_K) {
+        // 256 values / 84 B: scales[16], qs[64], d(2), dmin(2) (strictly distinct from Q2_0 = 42!)
+        const uint8_t* blk = row + (sb >> 3) * 84;
+        const int ib = (int)(sb & 7);
+        const int n  = ib >> 2;
+        const int jj = ib & 3;
+        const int shift = 2 * jj;
+        const float d    = iq_h2f(iq_ld_u16_unaligned(blk + 80));
+        const float dmin = iq_h2f(iq_ld_u16_unaligned(blk + 82));
+        const uint8_t sc0 = blk[2 * ib];
+        const uint8_t sc1 = blk[2 * ib + 1];
+        const float dl0 = d * (float)(sc0 & 0x0Fu);
+        const float ml0 = dmin * (float)(sc0 >> 4);
+        const float dl1 = d * (float)(sc1 & 0x0Fu);
+        const float ml1 = dmin * (float)(sc1 >> 4);
+        const uint8_t* q = blk + 16 + n * 32;
+#pragma unroll 4
+        for (int l = 0; l < 16; ++l) {
+            const float q0 = (float)((q[l] >> shift) & 3u);
+            const float q1 = (float)((q[l + 16] >> shift) & 3u);
+            acc = fmaf(fmaf(dl0, q0, -ml0), xv[l], acc);
+            acc = fmaf(fmaf(dl1, q1, -ml1), xv[l + 16], acc);
+        }
+    } else if constexpr (TYPE == (int)kT_IQ2_XXS) {
+        // 256 values / 66 B (66 % 4 == 2, GUARDRAILS §1.10 unaligned-safe!)
+        const uint8_t* blk = row + (sb >> 3) * 66;
+        const int ib = (int)(sb & 7);
+        const float d = iq_h2f(iq_ld_u16_unaligned(blk));
+        const uint32_t aux0 = iq_ld_u32_unaligned(blk + 2 + 8 * ib);
+        const uint32_t aux1 = iq_ld_u32_unaligned(blk + 6 + 8 * ib);
+        const float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = gxiq::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+            const uint8_t sg = gxiq::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            const float* xx = xv + 8 * l;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float w = (float)(int)((g >> (8 * j)) & 0xFFull);
+                const float s = (sg & (1u << j)) ? -1.0f : 1.0f;
+                acc = fmaf(db * (w * s), xx[j], acc);
+            }
+        }
+    } else if constexpr (TYPE == (int)kT_IQ2_XS) {
+        // 256 values / 74 B (74 % 4 == 2, unaligned-safe!)
+        const uint8_t* blk = row + (sb >> 3) * 74;
+        const int ib = (int)(sb & 7);
+        const float d = iq_h2f(iq_ld_u16_unaligned(blk));
+        const uint8_t sc = blk[66 + ib];
+        const float db0 = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float dl = (l < 2) ? db0 : db1;
+            const uint16_t q16 = iq_ld_u16_unaligned(blk + 2 + 2 * (4 * ib + l));
+            const uint64_t g = gxiq::iq2xs_grid[q16 & 511u];
+            const uint8_t sg = gxiq::ksigns_iq2xs[q16 >> 9];
+            const float* xx = xv + 8 * l;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float w = (float)(int)((g >> (8 * j)) & 0xFFull);
+                const float s = (sg & (1u << j)) ? -1.0f : 1.0f;
+                acc = fmaf(dl * (w * s), xx[j], acc);
+            }
+        }
+    } else if constexpr (TYPE == (int)kT_IQ1_S) {
+        // 256 values / 50 B (50 % 4 == 2, unaligned-safe!)
+        const uint8_t* blk = row + (sb >> 3) * 50;
+        const int ib = (int)(sb & 7);
+        const float d = iq_h2f(iq_ld_u16_unaligned(blk));
+        const uint16_t qhi = iq_ld_u16_unaligned(blk + 34 + 2 * ib);
+        const float dl = d * (float)(2u * ((qhi >> 12) & 7u) + 1u);
+        const float delta = (qhi & 0x8000u) ? -0.125f : 0.125f;
+        const uint8_t* qs = blk + 2 + 4 * ib;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t gi = (uint32_t)qs[l] | (((uint32_t)(qhi >> (3 * l)) & 7u) << 8);
+            const uint16_t g16 = gxiq::iq1s_grid16[gi & 2047u];
+            const float* xx = xv + 8 * l;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float gv = (float)((int)((g16 >> (2 * j)) & 3u) - 1);
+                acc = fmaf(dl * (gv + delta), xx[j], acc);
+            }
+        }
     } else {
         // Unknown expert format: never fall through silently (a zeroed dot would look like a
         // numerically small result). NaN propagates into the routed sum and fails the gates.
@@ -352,11 +447,16 @@ __device__ __forceinline__ float dot32(const uint8_t* row, int64_t sb, int type,
         case (int)kT_Q5_0:    return dot32_t<(int)kT_Q5_0>(row, sb, x);
         case (int)kT_Q5_1:    return dot32_t<(int)kT_Q5_1>(row, sb, x);
         case (int)kT_Q2_0:    return dot32_t<(int)kT_Q2_0>(row, sb, x);
+        case (int)kT_Q2_K:    return dot32_t<(int)kT_Q2_K>(row, sb, x);
         case (int)kT_Q4_0:    return dot32_t<(int)kT_Q4_0>(row, sb, x);
         case (int)kT_Q8_0:    return dot32_t<(int)kT_Q8_0>(row, sb, x);
         case (int)kT_Q4_K:    return dot32_t<(int)kT_Q4_K>(row, sb, x);
         case (int)kT_Q5_K:    return dot32_t<(int)kT_Q5_K>(row, sb, x);
         case (int)kT_Q6_K:    return dot32_t<(int)kT_Q6_K>(row, sb, x);
+        case (int)kT_IQ2_XXS: return dot32_t<(int)kT_IQ2_XXS>(row, sb, x);
+        case (int)kT_IQ2_XS:  return dot32_t<(int)kT_IQ2_XS>(row, sb, x);
+        case (int)kT_IQ1_S:   return dot32_t<(int)kT_IQ1_S>(row, sb, x);
+        case (int)kT_MXFP4:   return dot32_t<(int)kT_MXFP4>(row, sb, x);
         default:              return __int_as_float(0x7fc00000);
     }
 }

@@ -30,7 +30,7 @@ static inline int s50_mask() {
     static const int v = []() {
         const char* e = std::getenv("GX_S50_MASK");
         if (e && *e) return std::atoi(e);
-        return (Spec::kEmbd <= 2048) ? 63 : 0;
+        return Spec::kUseS50Fast35BPath ? 63 : 0;
     }();
     return v;
 }
@@ -40,7 +40,7 @@ static inline bool s50_f32hc_on() {
     static const int v = []() {
         const char* e = std::getenv("GX_S50_F32HC");
         if (e) return std::atoi(e);
-        return (Spec::kEmbd <= 2048) ? 1 : 0;
+        return Spec::kUseS50Fast35BPath ? 1 : 0;
     }();
     return v != 0;
 }
@@ -50,7 +50,7 @@ static inline bool s50_rtr_sh_on() {
     static const int v = []() {
         const char* e = std::getenv("GX_S50_RTR_SH");
         if (e) return std::atoi(e);
-        return (Spec::kEmbd <= 2048) ? 1 : 0;
+        return Spec::kUseS50Fast35BPath ? 1 : 0;
     }();
     return v != 0;
 }
@@ -58,7 +58,7 @@ static inline bool s50_rtr_sh_on() {
 template <typename Spec>
 static inline bool s50_a8hc_on() {
     static const bool on = []() {
-        if constexpr (Spec::kEmbd > 2048) return false;
+        if constexpr (!Spec::kUseS50Fast35BPath) return false;
         const char* e = std::getenv("GX_S50_A8HC");
         return (e && e[0] == '1');
     }();
@@ -68,7 +68,7 @@ static inline bool s50_a8hc_on() {
 template <typename Spec>
 static inline int s50_q8moe_mask() {
     static const int m = []() {
-        if constexpr (Spec::kEmbd > 2048) return 0;
+        if constexpr (!Spec::kUseS50Fast35BPath) return 0;
         const char* e = std::getenv("GX_S50_Q8MOE");
         if (!e || !*e) return 4;  // Pass 3 rev4 final: 0-ULP FP32 40L + Q8_HEAD (4.85e-5 128-tok KLD!)
         return std::atoi(e);
@@ -3582,9 +3582,9 @@ struct S50ExDesc {
 __device__ __forceinline__ const uint8_t* s50_ex_base(const S50ExDesc& D, int li) {
     if (D.ex_loc) {
         const int slot = D.ex_loc[li];
-        if (slot >= 256) {
+        if (slot >= gx::kExOvfBase) {
             const void* ovf = D.ex_ovf_ptr ? *D.ex_ovf_ptr : D.ex_ovf;
-            return ovf ? ((const uint8_t*)ovf + (int64_t)(slot - 256) * D.ex_stride) : nullptr;
+            return ovf ? ((const uint8_t*)ovf + (int64_t)(slot - gx::kExOvfBase) * D.ex_stride) : nullptr;
         }
         if (slot >= 0)
             return D.ex_vram ? ((const uint8_t*)D.ex_vram + (int64_t)slot * D.ex_stride) : nullptr;
@@ -4087,7 +4087,7 @@ static __device__ S50MoeCtr g_s50_moe_ctr;
 template <typename Spec>
 static inline bool s50_moe_pers_on() {
     static const bool on = []() {
-        if constexpr (Spec::kEmbd > 2048) return false;
+        if constexpr (!Spec::kUseS50Fast35BPath) return false;
         const char* e = std::getenv("GX_S50_MOE_PERS");
         return (e == nullptr) || (e[0] != '0');
     }();

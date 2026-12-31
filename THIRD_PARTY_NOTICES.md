@@ -50,6 +50,9 @@ This project implements its own inference engine. Its model loaders, quantizatio
 ## Papers and technical references
 
 - **Ostinato** — *Low-Latency CPU–GPU MoE Inference for Local Agents.* arXiv:2611.11533. https://arxiv.org/abs/2611.11533
+- **DDTree** — Liran Ringel, Yaniv Romano. *Accelerating Speculative Decoding with Block Diffusion Draft Trees.* arXiv:2604.12989. https://arxiv.org/abs/2604.12989 · https://github.com/liranringel/ddtree (MIT)
+- **DForkTree** — Zheng et al. *Accelerating Speculative Decoding with Fork-Aware Block Diffusion Draft Trees.* arXiv:2611.12356. https://arxiv.org/abs/2611.12356 · https://github.com/Perseus037/DForkTree (Apache-2.0)
+- **Sarathi-Serve** — Amey Agrawal et al. *Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve.* OSDI 2024. https://arxiv.org/abs/2403.02310
 - **Self-Sampling Guess-Verify-Refine (`GVR`)** — Cheng et al. *Self-Sampling Guess-Verify-Refine: Fast and Exact Top-K Selection for Long-Context Sparse Attention.* arXiv:2612.38217. https://arxiv.org/abs/2612.38217
 - **Early Reduction for Multi-GPU TP Hybrid Inference** — Samuel. *Hiding the MoE All-Reduce Behind the CPU Experts: Early Reduction for Multi-GPU Tensor-Parallel Hybrid Inference.* arXiv:2612.28329. https://arxiv.org/abs/2612.28329
 - **DC-Box** — *Dual-Channel Exact Bounding-Box KV Indexing for Sparse Long-Context Attention.* arXiv:2612.17084. https://arxiv.org/abs/2612.17084

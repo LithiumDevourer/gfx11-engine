@@ -33,11 +33,34 @@
 #include "kernels/kacq_s50.cuh"
 #include "kernels/gemv_ref.hip"          // gx::gemv_quant for native rows (bf16 / Q5_K)
 #include "loader/tp2_q2_loader.hpp"      // geometry constants + SoA layout helpers
+#if !GX_ACTIVE_IS_GLIMMER15
 #include "kernels/iq_moe_dot.hip"
 #include "kernels/moe_t4_p2p.hip"        // Stage 6.5: Tier-4 NVMe-to-VRAM HipFile P2P MoE
 #include "kernels/cpu_moe_avx512.hpp"   // §45.2 plain-CPU-RAM cold experts (7800X3D AVX-512)
+#else
+namespace gx {
+namespace cpumoe {
+struct CpuMoeRingStub { float* mixed_buf[2][1]; int active; int cpu_busy; };
+using CpuMoeRing = CpuMoeRingStub;
+static constexpr int kMaxT = 16;
+static constexpr int kMaxLayers = 64;
+static constexpr int kTopK = 1;
+struct CpuMoeDev { CpuMoeRingStub* ring; void* pad[3]; };
+static_assert(sizeof(CpuMoeDev) == 32, "CpuMoeDev stub must stay 32 B for sizeof(Args)==1120");
+}  // namespace cpumoe
+namespace nvmemoe {
+static inline bool nvme_dyn_spec_active() { return false; }
+static inline int nvme_dyn_spec_cap_k(int k, int, const float*, int, double) { return k; }
+static inline void nvme_dyn_spec_observe(int, int) {}
+}  // namespace nvmemoe
+}  // namespace gx
+#endif
 #include "kernels/decode_w7a_bp4_lmhead.hip"
 #include "kernels/kv_nvfp4.hip"          // Roadmap v4 Wave 7B (§49.3): NVFP4 E2M1+UE4M3 G=16 KV
+#include "vision/vis_types.hpp"          // v0.3.5: 3D Interleaved M-RoPE + Vision shared contract
+#if GX_ACTIVE_IS_HY41
+#include "kernels/hy41_forward.hip"      // v0.6.0 Wave H1: Hy4.1-Flash runtime (outside gx::tp2::Args!)
+#endif
 
 namespace gx {
 namespace tp2 {
@@ -70,6 +93,26 @@ static constexpr float kRmsEps = 1e-6f;
 static const int kNrot = 64;
 static const float kRopeBase = 1e7f;
 static const int kPleHist = 9;
+
+// v0.3.5: Per-device 3D Interleaved M-RoPE state (kept strictly outside `Args` so
+// `sizeof(Args) == 1120` and captured HIP graphs remain byte-invariant).
+__device__ gx::vis::MropeDevState g_mrope_dev = {
+    0,
+    gx::vis::kInactiveOpenGrp,
+    {0, 0, 0, 0, 0, 0, 0, 0},
+    {
+        gx::vis::kInactiveOpenGrp, gx::vis::kInactiveOpenGrp,
+        gx::vis::kInactiveOpenGrp, gx::vis::kInactiveOpenGrp,
+        gx::vis::kInactiveOpenGrp, gx::vis::kInactiveOpenGrp,
+        gx::vis::kInactiveOpenGrp, gx::vis::kInactiveOpenGrp
+    }
+};
+
+inline void mrope_upload_dev(int dev, hipStream_t st, const gx::vis::MropeDevState& h_state) {
+    (void)hipSetDevice(dev);
+    (void)hipMemcpyToSymbolAsync(HIP_SYMBOL(gx::tp2::g_mrope_dev), &h_state, sizeof(h_state),
+                                 0, hipMemcpyHostToDevice, st);
+}
 
 // ---------------------------------------------------------------- primitives
 GXK float bf2f(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
@@ -282,7 +325,8 @@ __global__ void k_idx_q(float* q, const float* gamma, const int* posp) {
     __syncthreads();
     if (t < (kNrot >> 1)) {
         const int i = t, j = t + (kNrot >> 1);
-        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const int rpos = pos + g_mrope_dev.delta;
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = sm[i], b = sm[j];
         sm[i] = a * cs - b * sn;
@@ -316,7 +360,10 @@ __global__ void k_idx_k_append(const float* kraw, const float* gamma, __half* po
     __syncthreads();
     if (t < (kNrot >> 1)) {
         const int i = t, j = t + (kNrot >> 1);
-        const int rp = (pos == 0) ? 0 : (4 * (pos >> 2));
+        const int rp = (pos == 0)
+                           ? 0
+                           : gx::vis::mrope_idx_grp_pos(pos >> 2, i, g_mrope_dev.delta,
+                                                        g_mrope_dev.open_grp);
         const float th = (float)rp * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = sm[i], b = sm[j];
@@ -534,6 +581,14 @@ struct LayerAddr {
     const void* idx_qn;      // f32 128
     const void* idx_kn;      // f32 128
     I8Mat hcd8[2], hcu8[2];   // HC down/up per site: bf16 -> Q8_0 codes (bits == 8)
+    // v0.6.0 Wave G1 (Muse-Glimmer-1.5 dense 30B — strictly outside gx::tp2::Args!)
+    const void* post_attn_norm;   // F32[kEmbd] post_attention_norm.weight (eps=1e-8)
+    const void* post_ffn_norm;    // F32[kEmbd] post_ffw_norm.weight (eps=1e-8)
+    const void* attn_gate;        // native attn_gate.weight [kLocQDim, kEmbd]
+    uint32_t    t_attn_gate;
+    int         swa_slot;         // 0..38 on SWA layers, -1 on Global NoPE layers
+    I8Mat       attn_gate8;       // packed I8Mat (DM16 in {2,4,6,10,11,...}) for attn_gate
+    float       nvfp4_w_scale[8]; // F32[1] *.scale for q,k,v,gate,o,ffn_g,ffn_u,ffn_d
 };
 
 #include "serve/kv_tier3_pager.hpp"
@@ -693,10 +748,12 @@ struct Args {
 static_assert(sizeof(Args) == 1120 && alignof(Args) == 8,
               "v0.3.0 Wave-A invariant: sizeof(Args) must remain byte-identical to v0.2.1");
 
-// Roadmap v6 Phase 4 (§54, v0.2.1): Multi-slot state descriptor for continuous batching
-// (--max-batch B, 1 <= B <= 8). Kept strictly outside `Args` so sizeof(Args) and all B==1 /
+// Roadmap v6 Phase 4 (§54, v0.2.1 -> v0.5.0): Multi-slot state descriptor for continuous batching
+// (--max-batch B, 1 <= B <= 32). Kept strictly outside `Args` so sizeof(Args) and all B==1 /
 // speculative kernel kernargs/ISA remain 100% byte-identical.
-static constexpr int kMaxBatchSlots = 8;
+static constexpr int kMaxBatchSlots = 32;
+static_assert(gx::vis::kMaxMropeSlots == kMaxBatchSlots,
+              "v0.3.5 invariant: kMaxMropeSlots must match kMaxBatchSlots");
 
 struct SlotDevState {
     float*    conv_base;   // [kLayers * kGdnQkvLoc * 4]
@@ -726,12 +783,22 @@ struct MultiSlotDesc {
 
 static_assert(gx::ActiveSpec::kLayers <= 64, "cpu_moe_layer_mask requires kLayers <= 64");
 static inline bool cpu_moe_layer_on(const Args& P, const LayerAddr& A, int L_idx) {
+#if GX_ACTIVE_IS_GLIMMER15
+    (void)P; (void)A; (void)L_idx;
+    return false;
+#else
     return P.cpu_moe.ring != nullptr && A.ex_gb != 0 &&
            L_idx >= 0 && L_idx < 64 && (((P.cpu_moe_layer_mask >> L_idx) & 1ull) != 0ull);
+#endif
 }
 static inline bool nvme_moe_layer_on(const Args& P, int L_idx) {
+#if GX_ACTIVE_IS_GLIMMER15
+    (void)P; (void)L_idx;
+    return false;
+#else
     return P.cpu_moe.ring != nullptr && P.cpu_moe.ring->t4_ring != nullptr &&
            L_idx >= 0 && L_idx < 64 && (((P.cpu_moe.ring->t4_layer_mask >> L_idx) & 1ull) != 0ull);
+#endif
 }
 
 // Wave 6C.2 (§48.3b) + Stage 3C: float4-vectorized 5-layer raw-R HC-mean tap kernels (0-ULP, 0 LDS, 0 spills).
@@ -813,13 +880,13 @@ __device__ __host__ __forceinline__ int tp_local_expert(int m) {
 }
 GXK int kv_local_head(int qh) {
     if constexpr (kLocKvHeads == 1) return 0;
-    return qh / gx::ActiveSpec::kGqaRatio;
+    else return qh / gx::ActiveSpec::kGqaRatio;
 }
 // Wave 7B (§49.3): NVFP4 KV (`kv_i8 == 2`, E2M1+UE4M3 G=16) is restricted strictly to
 // Qwen4-35B (`kEmbd <= 2048`); QFN keeps `--kv int8` as its hard floor with 0 ISA change.
 // Layout per 256-dim vector: `k8/v8` = 128 B packed nibbles; `ks/vs` = 10 x __half (20 B =
 // 16 x UE4M3 block scales at bytes 0..15 + 4-byte aligned FP32 `cell_sc` at bytes 16..19).
-static constexpr bool kAllowNvfp4Kv = (gx::ActiveSpec::kEmbd <= 2048);
+static constexpr bool kAllowNvfp4Kv = gx::ActiveSpec::kAllowNvfp4Kv;
 static __host__ __device__ __forceinline__ size_t kv_code_stride(int kv_i8) {
     if constexpr (kAllowNvfp4Kv) return (kv_i8 == 2) ? (size_t)(kHeadDim >> 1) : (size_t)kHeadDim;
     (void)kv_i8;
@@ -1237,8 +1304,8 @@ __global__ void k_router_fused(Args P) {
     for (int i = t; i < 512; i += nthr) lg[i] = P.router_logits[i];
     __syncthreads();
     if (t < 32) {
-        int ids[kTopK];
-        float pw[kTopK];
+        int ids[kTopK > 0 ? kTopK : 1];
+        float pw[kTopK > 0 ? kTopK : 1];
 #pragma unroll
         for (int k = 0; k < kTopK; ++k) {
             float bv = -3.402823466e+38f;
@@ -1258,7 +1325,7 @@ __global__ void k_router_fused(Args P) {
         }
         if (t == 0) {
             const float mx = pw[0];
-            float w[kTopK];
+            float w[kTopK > 0 ? kTopK : 1];
             float s = 0.0f;
 #pragma unroll
             for (int k = 0; k < kTopK; ++k) { w[k] = expf(pw[k] - mx); s += w[k]; }
@@ -1313,8 +1380,8 @@ __global__ void k_router_tail(Args P) {
     for (int i = t; i < 512; i += nthr) lg[i] = P.router_logits[i];
     __syncthreads();
     if (t < 32) {
-        int ids[kTopK];
-        float pw[kTopK];
+        int ids[kTopK > 0 ? kTopK : 1];
+        float pw[kTopK > 0 ? kTopK : 1];
 #pragma unroll
         for (int k = 0; k < kTopK; ++k) {
             float bv = -3.402823466e+38f;
@@ -1334,7 +1401,7 @@ __global__ void k_router_tail(Args P) {
         }
         if (t == 0) {
             const float mx = pw[0];
-            float w[kTopK];
+            float w[kTopK > 0 ? kTopK : 1];
             float s = 0.0f;
 #pragma unroll
             for (int k = 0; k < kTopK; ++k) { w[k] = expf(pw[k] - mx); s += w[k]; }
@@ -2242,6 +2309,7 @@ __global__ void k_gdn_ab(Args P) {
     }
 }
 
+#if !GX_ACTIVE_IS_GLIMMER15
 __global__ void k_gdn_step(Args P) {
     GX_KACQ();
     const int lv = blockIdx.x;
@@ -2377,6 +2445,7 @@ __global__ void k_qsa_prep_fused(Args P) {
     const int b = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
     const int pos = *P.cur_pos;
+    const int rpos = pos + g_mrope_dev.delta;
     if (b >= kLocQHeads) {                      // ---- kv head(s): k norm+rope, then k+v append
         const int kvh = b - kLocQHeads;
         float* x  = P.kv + (size_t)kvh * kHeadDim;
@@ -2392,7 +2461,7 @@ __global__ void k_qsa_prep_fused(Args P) {
         __syncthreads();
         if (tid < 32) {
             const int i = tid;
-            const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+            const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
             const float a = x[i], bb = x[i + 32];
             x[i] = a * cs - bb * sn;
@@ -2430,7 +2499,7 @@ __global__ void k_qsa_prep_fused(Args P) {
     __syncthreads();
     if (tid < 32) {
         const int i = tid;
-        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = qv[i], bb = qv[i + 32];
         qv[i] = a * cs - bb * sn;
@@ -2634,8 +2703,8 @@ __global__ void k_router_top10(Args P) {
     for (int i = t; i < 512; i += nthr) lg[i] = P.router_logits[i];
     __syncthreads();
     if (t < 32) {
-        int ids[kTopK];
-        float pw[kTopK];
+        int ids[kTopK > 0 ? kTopK : 1];
+        float pw[kTopK > 0 ? kTopK : 1];
 #pragma unroll
         for (int k = 0; k < kTopK; ++k) {
             float bv = -3.402823466e+38f;
@@ -2655,7 +2724,7 @@ __global__ void k_router_top10(Args P) {
         }
         if (t == 0) {
             const float mx = pw[0];
-            float w[kTopK];
+            float w[kTopK > 0 ? kTopK : 1];
             float s = 0.0f;
 #pragma unroll
             for (int k = 0; k < kTopK; ++k) { w[k] = expf(pw[k] - mx); s += w[k]; }
@@ -2686,11 +2755,11 @@ __global__ void k_router_top10(Args P) {
 // inline by gx::iqmoe::dot32, so an expert that lives in mapped host memory only pays the PCIe
 // read on the miss path -- no repack, no staging copy, no graph break (Design A).
 __device__ __forceinline__ const uint8_t* tp2_ex_range(const LayerAddr& L, int j) {
-    static_assert(gx::ActiveSpec::kLocExp <= 256,
-                  "Wave D0 ex_ovf sentinel 256 requires ActiveSpec::kLocExp <= 256");
+    static_assert(gx::ActiveSpec::kLocExp <= gx::kExOvfBase,
+                  "Wave D0 ex_ovf sentinel requires ActiveSpec::kLocExp <= kExOvfBase");
     const int s = L.ex_loc ? L.ex_loc[j] : j;
     const int64_t stride = L.ex_gb + L.ex_ub + L.ex_db;
-    if (s >= 256) return (const uint8_t*)L.ex_ovf + (int64_t)(s - 256) * stride;
+    if (s >= gx::kExOvfBase) return (const uint8_t*)L.ex_ovf + (int64_t)(s - gx::kExOvfBase) * stride;
     return (s >= 0) ? ((const uint8_t*)L.ex_vram + (int64_t)s * stride)
                     : ((const uint8_t*)L.ex_host + (int64_t)(-s - 1) * stride);
 }
@@ -3452,6 +3521,7 @@ __global__ void k_hc_mixed_full(Args P) {
         P.mixed[d] = 0.25f * (P.gated[d] + P.gated[kEmbd + d] +
                               P.gated[2 * kEmbd + d] + P.gated[3 * kEmbd + d]);
 }
+#endif  // !GX_ACTIVE_IS_GLIMMER15
 
 // Q8_K round-trip, exactly like the oracle/ggml: ONE 256-element block per blockIdx,
 // signed extreme of the block (not |max|), iscale = -128/mx, clamp [-128,127].

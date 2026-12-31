@@ -238,7 +238,7 @@ GXK void k3_cpu_moe_dispatch_inline(const Args& P, int tid, int L_idx) {
         for (int j = 0; j < nl; ++j) {
             const int le = P.local_e[j];
             const int li = (Spec::kTP > 1) ? (le >> 1) : le;
-            if (rec_tok && j < gx::cpumoe::kTopK) R->tok_li[0][L_idx][j] = (uint8_t)li;
+            if (rec_tok && j < gx::cpumoe::kTopK) R->tok_li[0][L_idx][j] = (gx::cpumoe::CpuMoeRing::TokLiT)li;
             const int s = L.ex_loc ? L.ex_loc[li] : li;
             if (s >= 0) {
                 P.local_e[nhot] = le;
@@ -810,6 +810,10 @@ k_moe_k3(Args P, bool fuse_ar, int L_idx) {
 template <typename Spec>
 static inline bool launch_moe_k3(const LayerAddr& A, const Args& P, hipStream_t s,
                                  bool fuse_ar, int L_idx) {
+    if constexpr (Spec::kFamily != gx::ModelFamily::kQwen4) {
+        (void)A; (void)P; (void)s; (void)fuse_ar; (void)L_idx;
+        return false;
+    } else {
     const int mode = w4b_moe_mode();
     if (mode <= 0) return false;
     if (!(P.s1_mask & 4)) return false;
@@ -839,6 +843,7 @@ static inline bool launch_moe_k3(const LayerAddr& A, const Args& P, hipStream_t 
     K3_CASE(Q4_K, IQ4_NL)
 #undef K3_CASE
     return false;
+    }
 }
 
 }  // namespace k3_moe

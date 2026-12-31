@@ -43,10 +43,21 @@
 
 namespace ple {
 
+template <typename S>
+consteval int ple_head_dim_of() {
+    if constexpr (S::kHasPle && requires { S::kPleHeadDim; }) return S::kPleHeadDim;
+    else return 160;
+}
+template <typename S>
+consteval int ple_heads_of() {
+    if constexpr (S::kHasPle && requires { S::kPleHeads; }) return S::kPleHeads;
+    else return 16;
+}
+
 // §49.1 Wave 7A.1: PLE geometry is now per-model (QFN 160-dim, Qwen4-35B 128-dim)
 // instead of hardcoded 2560/16/160.
-static constexpr int kHeadDim = gx::ActiveSpec::kPleHeadDim;  // 160 QFN / 128 Qwen4-35B
-static constexpr int kHeads = gx::ActiveSpec::kPleHeads;      // 16
+static constexpr int kHeadDim = ple_head_dim_of<gx::ActiveSpec>();  // 160 QFN / 128 Qwen4-35B
+static constexpr int kHeads   = ple_heads_of<gx::ActiveSpec>();     // 16
 static constexpr int kRowBytes = (kHeadDim / 32) * 18;        // one IQ4_NL row
 static constexpr int kNgram = 3;
 static constexpr int kHeadsPerNgram = 8;

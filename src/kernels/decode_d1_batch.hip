@@ -1417,7 +1417,28 @@ static inline void launch_ple_ms_tb(const Args& P0, BatchSpace& S, const MultiSl
 template <typename Spec>
 static inline bool launch_ple_ms_b(const Args& P0, int T, BatchSpace& S, const MultiSlotDesc& ms,
                                    hipStream_t s) {
-    if (T < 2 || T > kMaxBatchSlots) return false;
+    if (T < 2 || T > S.maxt || T > kMaxBatchSlots) return false;
+    if (T > kMaxT) {
+        int off = 0;
+        while (off < T) {
+            const int rem = T - off;
+            const int c = (rem == kMaxT + 1) ? 9 : (rem > kMaxT ? kMaxT : rem);
+            BatchSpace S_sub = S;
+            S_sub.maxt    = c;
+            S_sub.ple_emb = S.ple_emb + (size_t)off * (size_t)Spec::kEmbd;
+            S_sub.hc_xn   = S.hc_xn   + (size_t)off * (size_t)Spec::kD;
+            S_sub.mixed   = S.mixed   + (size_t)off * (size_t)Spec::kEmbd;
+            S_sub.R       = S.R       + (size_t)off * (size_t)Spec::kD;
+            S_sub.rs_t    = S.rs_t    + (size_t)off * (size_t)Spec::kHc;
+            S_sub.gate_t  = S.gate_t  + (size_t)off * (size_t)Spec::kD;
+            S_sub.xn_t    = S.xn_t    + (size_t)off * (size_t)Spec::kD;
+            MultiSlotDesc ms_sub = ms;
+            ms_sub.slot_t = ms.slot_t + off;
+            if (!launch_ple_ms_b<Spec>(P0, c, S_sub, ms_sub, s)) return false;
+            off += c;
+        }
+        return true;
+    }
     switch (T) {
         case 2: launch_ple_ms_tb<Spec, 2>(P0, S, ms, s); return true;
         case 3: launch_ple_ms_tb<Spec, 3>(P0, S, ms, s); return true;
@@ -1426,8 +1447,17 @@ static inline bool launch_ple_ms_b(const Args& P0, int T, BatchSpace& S, const M
         case 6: launch_ple_ms_tb<Spec, 6>(P0, S, ms, s); return true;
         case 7: launch_ple_ms_tb<Spec, 7>(P0, S, ms, s); return true;
         case 8: launch_ple_ms_tb<Spec, 8>(P0, S, ms, s); return true;
+        case 9: if constexpr (kMaxT >= 9) { launch_ple_ms_tb<Spec, 9>(P0, S, ms, s); return true; } break;
+        case 10: if constexpr (kMaxT >= 10) { launch_ple_ms_tb<Spec, 10>(P0, S, ms, s); return true; } break;
+        case 11: if constexpr (kMaxT >= 11) { launch_ple_ms_tb<Spec, 11>(P0, S, ms, s); return true; } break;
+        case 12: if constexpr (kMaxT >= 12) { launch_ple_ms_tb<Spec, 12>(P0, S, ms, s); return true; } break;
+        case 13: if constexpr (kMaxT >= 13) { launch_ple_ms_tb<Spec, 13>(P0, S, ms, s); return true; } break;
+        case 14: if constexpr (kMaxT >= 14) { launch_ple_ms_tb<Spec, 14>(P0, S, ms, s); return true; } break;
+        case 15: if constexpr (kMaxT >= 15) { launch_ple_ms_tb<Spec, 15>(P0, S, ms, s); return true; } break;
+        case 16: if constexpr (kMaxT >= 16) { launch_ple_ms_tb<Spec, 16>(P0, S, ms, s); return true; } break;
         default: return false;
     }
+    return false;
 }
 
 // ============================================================================
@@ -1454,7 +1484,8 @@ __global__ void k_idx_q_b(float* __restrict__ q_t, const float* __restrict__ gam
     __syncthreads();
     if (t < (kNrot >> 1)) {
         const int i = t, j = t + (kNrot >> 1);
-        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const int rpos = pos + g_mrope_dev.delta;
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = sm[i], b = sm[j];
         sm[i] = a * cs - b * sn;
@@ -1495,7 +1526,10 @@ __global__ void k_idx_k_append_b(int T, const float* __restrict__ ktmp_t,
         __syncthreads();
         if (t < (kNrot >> 1)) {
             const int i = t, j = t + (kNrot >> 1);
-            const int rp = (pos == 0) ? 0 : (4 * (pos >> 2));
+            const int rp = (pos == 0)
+                               ? 0
+                               : gx::vis::mrope_idx_grp_pos(pos >> 2, i, g_mrope_dev.delta,
+                                                            g_mrope_dev.open_grp);
             const float th = (float)rp * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
             const float a = sm[i], b = sm[j];
@@ -1700,6 +1734,10 @@ template <typename Spec>
 static inline bool launch_qsa_idx_b(Args* Pt, int T, const LayerAddr& A, BatchSpace& S, int L,
                                     hipStream_t s, gxi::BlockQ8_1* attn_o_q8 = nullptr,
                                     bool skip_qk_gemv = false) {
+    if constexpr (Spec::kQsaHeadDim != 256 || Spec::kIdxHeads != 4 || Spec::kIdxDim != 128) {
+        (void)Pt; (void)T; (void)A; (void)S; (void)L; (void)s; (void)attn_o_q8; (void)skip_qk_gemv;
+        return false;
+    } else {
     if (!(d1_mask() & 32) || bt_seq_mode() || T < 2 || T > kMaxT) return false;
     if (!A.idxq8.q || !A.idxk8.q) return false;
     if (Pt[0].idx_qsave != nullptr) return false;
@@ -1709,7 +1747,7 @@ static inline bool launch_qsa_idx_b(Args* Pt, int T, const LayerAddr& A, BatchSp
 
     const int qdim = Spec::kIdxHeads * Spec::kIdxDim;
     const int kdim = Spec::kIdxDim;
-    const int isl = L / Spec::kQsaInterval;
+    const int isl = Spec::global_kv_slot(L);
     float* ktmp_L = S.idx_ktmp_t + (size_t)isl * (size_t)S.maxt * (size_t)kdim;
 
     if (!skip_qk_gemv) {
@@ -1729,7 +1767,7 @@ static inline bool launch_qsa_idx_b(Args* Pt, int T, const LayerAddr& A, BatchSp
     const int g_sc = sblk > 0 ? sblk : 1;
 #define GX_D1_IDXSC_CASE(N)                                                                      \
     case N:                                                                                      \
-        if constexpr (kMaxT >= (N)) {                                                            \
+        if constexpr (kMaxT >= (N) && Spec::kIdxHeads == 4 && Spec::kIdxDim == 128) {            \
             k_idx_score_fast_b<Spec, N><<<g_sc, 128, 0, s>>>(                                    \
                 Pt[0].idx_pool, Pt[0].idx_dead, S.idx_q_t, nbmax, S.pos, S.aux_isc);             \
         }                                                                                        \
@@ -1763,6 +1801,13 @@ static inline bool launch_qsa_idx_b(Args* Pt, int T, const LayerAddr& A, BatchSp
         }
     }
 
+    if (gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitQsaAttn) &&
+        gx::v04::w2::launch_v04_qsa_wmma<Spec>(
+            Pt[0], T, S.qg, S.pos, sel_base, S.idx_nsel_t, 2056, S.qsa_part_b, S.attn_o,
+            attn_o_q8, s)) {
+        GXH(hipGetLastError());
+        return true;
+    }
     if (s50_fast::launch_qsa_attn_gqa8_s50<Spec>(
             Pt[0], T, S.qg, S.pos, sel_base, S.idx_nsel_t, 2056, S.qsa_part_b, S.attn_o,
             attn_o_q8, s)) {
@@ -1780,9 +1825,44 @@ static inline bool launch_qsa_idx_b(Args* Pt, int T, const LayerAddr& A, BatchSp
         S.qsa_part_b, S.qg, S.attn_o, attn_o_q8);
     GXH(hipGetLastError());
     return true;
+    }
 }
 
-// Roadmap v6 Phase 4 (§54, v0.2.1): Multi-slot QSA block-4 ReLU indexer kernels (0 spills).
+// Roadmap v6 Phase 4 (§54, v0.2.1) + v0.3.5 M-RoPE: Multi-slot QSA block-4 ReLU indexer kernels (0 spills).
+template <typename Spec>
+__global__ void __launch_bounds__(128, 4)
+k_idx_q_ms(MultiSlotDesc ms, float* __restrict__ q_t, const float* __restrict__ gamma,
+           const int* __restrict__ pos_t) {
+    GX_KACQ();
+    static constexpr int kH = Spec::kIdxHeads;
+    static constexpr int kD = Spec::kIdxDim;
+    const int h = (int)blockIdx.x;
+    const int tok = (int)blockIdx.y;
+    const int t = (int)threadIdx.x;
+    const int pos = pos_t[tok];
+    const int sid = ms.slot_t[tok];
+    const int rpos = pos + g_mrope_dev.slot_delta[sid];
+    float* row = q_t + ((size_t)tok * kH + h) * kD;
+    __shared__ float sm[kD];
+    const float x = row[t];
+    sm[t] = x * x;
+    __syncthreads();
+    for (int s = kD >> 1; s > 0; s >>= 1) { if (t < s) sm[t] += sm[t + s]; __syncthreads(); }
+    const float r = rsqrtf(sm[0] * (1.0f / (float)kD) + kRmsEps);
+    sm[t] = x * r * gamma[t];
+    __syncthreads();
+    if (t < (kNrot >> 1)) {
+        const int i = t, j = t + (kNrot >> 1);
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const float cs = __cosf(th), sn = __sinf(th);
+        const float a = sm[i], b = sm[j];
+        sm[i] = a * cs - b * sn;
+        sm[j] = a * sn + b * cs;
+    }
+    __syncthreads();
+    row[t] = sm[t];
+}
+
 template <typename Spec>
 __global__ void __launch_bounds__(128, 4)
 k_idx_k_append_ms(MultiSlotDesc ms, int isl, int idx_blocks, const float* __restrict__ ktmp_t,
@@ -1818,7 +1898,10 @@ k_idx_k_append_ms(MultiSlotDesc ms, int isl, int idx_blocks, const float* __rest
     __syncthreads();
     if (t < (kNrot >> 1)) {
         const int i = t, j = t + (kNrot >> 1);
-        const int rp = (pos == 0) ? 0 : (4 * (pos >> 2));
+        const int rp = (pos == 0)
+                           ? 0
+                           : gx::vis::mrope_idx_grp_pos(pos >> 2, i, g_mrope_dev.slot_delta[sid],
+                                                        g_mrope_dev.slot_open[sid]);
         const float th = (float)rp * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = sm[i], b = sm[j];
@@ -1902,14 +1985,18 @@ static inline bool launch_qsa_idx_ms_b(Args* Pt, int T, const LayerAddr& A, Batc
                                        const MultiSlotDesc& ms, int L, hipStream_t s,
                                        gxi::BlockQ8_1* attn_o_q8 = nullptr,
                                        bool skip_qk_gemv = false) {
-    if (T < 2 || T > kMaxBatchSlots) return false;
+    if constexpr (Spec::kQsaHeadDim != 256 || Spec::kIdxHeads != 4 || Spec::kIdxDim != 128) {
+        (void)Pt; (void)T; (void)A; (void)S; (void)ms; (void)L; (void)s; (void)attn_o_q8; (void)skip_qk_gemv;
+        return false;
+    } else {
+    if (T < 2 || T > S.maxt || T > kMaxBatchSlots) return false;
     if (!A.idxq8.q || !A.idxk8.q) return false;
     if (!S.idx_q_t || !S.idx_ktmp_t || !S.idx_sel_t || !S.idx_nsel_t || !S.aux_isc) return false;
     if (Pt[0].idx_blocks <= 0) return false;
 
     const int qdim = Spec::kIdxHeads * Spec::kIdxDim;
     const int kdim = Spec::kIdxDim;
-    const int isl = L / Spec::kQsaInterval;
+    const int isl = Spec::global_kv_slot(L);
     float* ktmp_L = S.idx_ktmp_t + (size_t)isl * (size_t)S.maxt * (size_t)kdim;
 
     if (!skip_qk_gemv) {
@@ -1919,8 +2006,8 @@ static inline bool launch_qsa_idx_ms_b(Args* Pt, int T, const LayerAddr& A, Batc
             return false;
     }
 
-    k_idx_q_b<Spec><<<dim3(Spec::kIdxHeads, T), Spec::kIdxDim, 0, s>>>(
-        S.idx_q_t, (const float*)A.idx_qn, S.pos);
+    k_idx_q_ms<Spec><<<dim3(Spec::kIdxHeads, T), Spec::kIdxDim, 0, s>>>(
+        ms, S.idx_q_t, (const float*)A.idx_qn, S.pos);
     k_idx_k_append_ms<Spec><<<T, Spec::kIdxDim, 0, s>>>(
         ms, isl, Pt[0].idx_blocks, ktmp_L, (const float*)A.idx_kn, S.pos);
 
@@ -1947,6 +2034,7 @@ static inline bool launch_qsa_idx_ms_b(Args* Pt, int T, const LayerAddr& A, Batc
         return true;
     }
     return false;
+    }
 }
 
 }  // namespace d1_batch

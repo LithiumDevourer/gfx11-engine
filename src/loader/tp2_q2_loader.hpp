@@ -43,35 +43,52 @@
 #include "common/quant_q2_0.hpp"        // gx::float_to_half_bits
 #include "common/iq_decode.hpp"
 #include "common/model_spec.hpp"
+#include "kernels/nemochonk_spec.hpp"
+#include "kernels/glimmer15_spec.hpp"
+#include "kernels/dsv41_spec.hpp"
 
 namespace gx {
 namespace tp2 {
+
+namespace detail {
+template <typename S> constexpr int opt_gdn_qk_heads() { if constexpr (requires { S::kGdnQkHeads; }) return S::kGdnQkHeads; else return 0; }
+template <typename S> constexpr int opt_gdn_v_heads()  { if constexpr (requires { S::kGdnVHeads; }) return S::kGdnVHeads; else return 0; }
+template <typename S> constexpr int opt_gdn_head_dim() { if constexpr (requires { S::kGdnHeadDim; }) return S::kGdnHeadDim; else return 0; }
+template <typename S> constexpr int opt_loc_qk_heads() { if constexpr (requires { S::kLocQkHeads; }) return S::kLocQkHeads; else return 0; }
+template <typename S> constexpr int opt_sh_loc()       { if constexpr (requires { S::kShLoc; }) return S::kShLoc; else return S::kSharedFfn / S::kTP; }
+template <typename S> constexpr int opt_gdn_qkv_loc()  { if constexpr (requires { S::kGdnQkvLoc; }) return S::kGdnQkvLoc; else return 0; }
+template <typename S> constexpr int opt_gdn_gate_loc() { if constexpr (requires { S::kGdnGateLoc; }) return S::kGdnGateLoc; else return 0; }
+template <typename S> constexpr int opt_qsa_q_loc()    { if constexpr (requires { S::kQsaQLoc; }) return S::kQsaQLoc; else return S::kLocQHeads * S::kQsaHeadDim; }
+template <typename S> constexpr int opt_qsa_out_kloc() { if constexpr (requires { S::kQsaOutKLoc; }) return S::kQsaOutKLoc; else return S::kLocQHeads * S::kQsaHeadDim; }
+template <typename S> constexpr int opt_ex_mat_q2()    { if constexpr (requires { S::kExpertMatBytesQ2; }) return S::kExpertMatBytesQ2; else return 0; }
+template <typename S> constexpr int opt_ex_bytes_q2()  { if constexpr (requires { S::kExpertBytesQ2; }) return S::kExpertBytesQ2; else return 0; }
+}  // namespace detail
 
 // ---------------------------------------------------------------- geometry (aliased to gx::ActiveSpec)
 static constexpr int kLayers = gx::ActiveSpec::kLayers;
 static constexpr int kEmbd = gx::ActiveSpec::kEmbd;
 static constexpr int kHc = gx::ActiveSpec::kHc;
-static constexpr int kD = gx::ActiveSpec::kD;                    // 10240 (concatenated HC width)
-static constexpr int kLR = gx::ActiveSpec::kLR;                  // HC low rank
+static constexpr int kD = gx::ActiveSpec::kD;                    // 10240 (QFN) / 9216 (NemoChonk)
+static constexpr int kLR = gx::ActiveSpec::kLR;                  // HC low rank (0 on WideResidual3)
 static constexpr int kQHeads = gx::ActiveSpec::kQsaQHeads;
 static constexpr int kKvHeads = gx::ActiveSpec::kQsaKvHeads;
 static constexpr int kHeadDim = gx::ActiveSpec::kQsaHeadDim;
-static constexpr int kQkHeads = gx::ActiveSpec::kGdnQkHeads;     // GDN q/k heads
-static constexpr int kVHeads = gx::ActiveSpec::kGdnVHeads;       // GDN v heads
-static constexpr int kSsmState = gx::ActiveSpec::kGdnHeadDim;
+static constexpr int kQkHeads = detail::opt_gdn_qk_heads<gx::ActiveSpec>();
+static constexpr int kVHeads = detail::opt_gdn_v_heads<gx::ActiveSpec>();
+static constexpr int kSsmState = detail::opt_gdn_head_dim<gx::ActiveSpec>();
 static constexpr int kExperts = gx::ActiveSpec::kNExperts;
 static constexpr int kLocExp = gx::ActiveSpec::kLocExp;          // experts per rank
 static constexpr int kTopK = gx::ActiveSpec::kTopK;
 static constexpr int kFfn = gx::ActiveSpec::kFfn;
-static constexpr int kShLoc = gx::ActiveSpec::kShLoc;            // shared-expert ff half width
+static constexpr int kShLoc = detail::opt_sh_loc<gx::ActiveSpec>();
 static constexpr int kNVocab = gx::ActiveSpec::kVocab;
-static constexpr int kHeadRowsLoc = gx::ActiveSpec::kHeadRowsLoc;// 124160
-static constexpr int kGdnQkvLoc = gx::ActiveSpec::kGdnQkvLoc;    // 1024 q + 1024 k + 3072 v
-static constexpr int kGdnGateLoc = gx::ActiveSpec::kGdnGateLoc;  // 24 v heads x 128
-static constexpr int kQsaQLoc = gx::ActiveSpec::kQsaQLoc;        // 12 q heads x 512
-static constexpr int kQsaOutKLoc = gx::ActiveSpec::kQsaOutKLoc;  // 12 q heads x 256
-static constexpr int kExpertMatBytes = gx::ActiveSpec::kExpertMatBytesQ2;
-static constexpr int kExpertBytes = gx::ActiveSpec::kExpertBytesQ2;
+static constexpr int kHeadRowsLoc = gx::ActiveSpec::kHeadRowsLoc;
+static constexpr int kGdnQkvLoc = detail::opt_gdn_qkv_loc<gx::ActiveSpec>();
+static constexpr int kGdnGateLoc = detail::opt_gdn_gate_loc<gx::ActiveSpec>();
+static constexpr int kQsaQLoc = detail::opt_qsa_q_loc<gx::ActiveSpec>();
+static constexpr int kQsaOutKLoc = detail::opt_qsa_out_kloc<gx::ActiveSpec>();
+static constexpr int kExpertMatBytes = detail::opt_ex_mat_q2<gx::ActiveSpec>();
+static constexpr int kExpertBytes = detail::opt_ex_bytes_q2<gx::ActiveSpec>();
 
 // ---------------------------------------------------------------- byte sizes
 inline size_t q4soa_bytes(int64_t rows, int64_t cols) {
@@ -103,25 +120,33 @@ inline void parallel_for(int64_t n, int nthreads, Fn fn) {
 //   local [2048,5120) v, local v index lv = g*8 + j  ->  global head 16*g + 8*rank + j
 // local v index lv (0..kLocVHeads-1) -> global v head (0..kVHeads-1)
 GX_HD inline int gdn_vhead(int rank, int lv) {
-    if constexpr (gx::ActiveSpec::kTP == 1) return lv;
-    constexpr int kLQ = gx::ActiveSpec::kLocQkHeads;
-    return kQkHeads * (lv / kLQ) + kLQ * rank + (lv % kLQ);
+    if constexpr (gx::ActiveSpec::kTP == 1 || !gx::ActiveSpec::kHasGdn) return lv;
+    else {
+        constexpr int kLQ = detail::opt_loc_qk_heads<gx::ActiveSpec>();
+        return kQkHeads * (lv / kLQ) + kLQ * rank + (lv % kLQ);
+    }
 }
 inline int64_t gdn_qkv_row(int rank, int64_t lrow) {
-    constexpr int64_t kQSpan = (int64_t)gx::ActiveSpec::kLocQkHeads * kSsmState;
-    constexpr int64_t kGlobalQSpan = (int64_t)kQkHeads * kSsmState;
-    if (lrow < kQSpan) {
-        const int j = (int)(lrow / kSsmState);
-        return (int64_t)(rank * gx::ActiveSpec::kLocQkHeads + j) * kSsmState + (lrow % kSsmState);
+    if constexpr (!gx::ActiveSpec::kHasGdn) {
+        (void)rank;
+        return lrow;
+    } else {
+        constexpr int kLQ = detail::opt_loc_qk_heads<gx::ActiveSpec>();
+        constexpr int64_t kQSpan = (int64_t)kLQ * kSsmState;
+        constexpr int64_t kGlobalQSpan = (int64_t)kQkHeads * kSsmState;
+        if (lrow < kQSpan) {
+            const int j = (int)(lrow / kSsmState);
+            return (int64_t)(rank * kLQ + j) * kSsmState + (lrow % kSsmState);
+        }
+        if (lrow < 2 * kQSpan) {
+            const int64_t t = lrow - kQSpan;
+            const int j = (int)(t / kSsmState);
+            return kGlobalQSpan + (int64_t)(rank * kLQ + j) * kSsmState + (t % kSsmState);
+        }
+        const int64_t t = lrow - 2 * kQSpan;
+        const int lv = (int)(t / kSsmState);
+        return 2 * kGlobalQSpan + (int64_t)gdn_vhead(rank, lv) * kSsmState + (t % kSsmState);
     }
-    if (lrow < 2 * kQSpan) {
-        const int64_t t = lrow - kQSpan;
-        const int j = (int)(t / kSsmState);
-        return kGlobalQSpan + (int64_t)(rank * gx::ActiveSpec::kLocQkHeads + j) * kSsmState + (t % kSsmState);
-    }
-    const int64_t t = lrow - 2 * kQSpan;
-    const int lv = (int)(t / kSsmState);
-    return 2 * kGlobalQSpan + (int64_t)gdn_vhead(rank, lv) * kSsmState + (t % kSsmState);
 }
 
 // ---------------------------------------------------------------- requantisers
@@ -434,7 +459,14 @@ inline bool ref_row_to_f32(const Ref& r, int64_t row, float* dst) {
         case gx::kT_Q5_K:
         case gx::kT_Q4_K:
         case gx::kT_Q3_K:
+        case gx::kT_Q2_K:
+        case gx::kT_IQ2_XXS:
+        case gx::kT_IQ2_XS:
+        case gx::kT_IQ1_S:
         case gx::kT_IQ4_NL:
+        case gx::kT_IQ4_XS:
+        case gx::kT_MXFP4:
+        case gx::kT_NVFP4:
             return gx::dequant_row(r.type, p, dst, ne0);  // block-correct walk
         default: return false;
     }
@@ -681,6 +713,52 @@ struct LayerBlob {
              t_shg = 0, t_shu = 0, t_shd = 0;
     int is_qsa = 0;
     int ple = 0;
+    // v0.6.0 Wave N1: Mistral 5 Nano (NemoChonk-Nano-95B) WideResidual3 / GDP / NoPE DSA MQA / LatentMoE / MTP
+    std::vector<uint8_t> nc_attn_norm, nc_ffn_norm, nc_pre_exp_norm;             // f32 [3072]
+    std::vector<uint8_t> nc_hc_attn_read, nc_hc_attn_write, nc_hc_attn_mix;      // f32 [3], [3], [9]
+    std::vector<uint8_t> nc_hc_ffn_read,  nc_hc_ffn_write,  nc_hc_ffn_mix;       // f32 [3], [3], [9]
+    std::vector<uint8_t> nc_hc_moe_read;                                         // f32 [3]
+    std::vector<uint8_t> nc_gdp_q, nc_gdp_k, nc_gdp_v;                           // native rows (step-major k/v)
+    std::vector<uint8_t> nc_idx_qb, nc_idx_kb, nc_idx_proj;                      // f32 [3072]/[128], bf16 [4x3072]
+    std::vector<uint8_t> nc_dense_up, nc_dense_down;                             // native dense FFN (no gate)
+    std::vector<uint8_t> nc_exp_probs_b;                                         // f32 [512]
+    std::vector<uint8_t> nc_latent_down, nc_latent_up, nc_routed_norm;           // native [768,3072]/[3072,768] + f32 [768]
+    std::vector<uint8_t> nc_mtp_eh_proj, nc_mtp_enorm, nc_mtp_hnorm, nc_mtp_sh_norm;
+    std::vector<uint8_t> nc_gdp_q8, nc_gdp_k8, nc_gdp_v8;                        // repacked I8Mat staging
+    std::vector<uint8_t> nc_alpha8, nc_beta8, nc_idx_proj8;
+    std::vector<uint8_t> nc_dense_up8, nc_dense_down8;
+    std::vector<uint8_t> nc_lat_dn8, nc_lat_up8, nc_mtp_eh8;
+    uint32_t t_nc_gdp_q = 0, t_nc_gdp_k = 0, t_nc_gdp_v = 0;
+    uint32_t t_nc_dense_up = 0, t_nc_dense_down = 0;
+    uint32_t t_nc_lat_dn = 0, t_nc_lat_up = 0, t_nc_mtp_eh = 0;
+    int dm_nc_gdp_q = 0, dm_nc_gdp_k = 0, dm_nc_gdp_v = 0;
+    int dm_nc_alpha = 0, dm_nc_beta = 0, dm_nc_idx_proj = 0;
+    int dm_nc_dense_up = 0, dm_nc_dense_down = 0;
+    int dm_nc_lat_dn = 0, dm_nc_lat_up = 0, dm_nc_mtp_eh = 0;
+    int nc_ffn_kind = 0;  // 0=none, 1=dense relu2_clamp, 2=latent_moe relu2_clamp
+    int nc_is_mtp = 0;
+    // v0.6.0 Wave G1 (Muse-Glimmer-1.5 dense 30B): post-sublayer norms (eps=1e-8), gated attn, NVFP4 scales.
+    std::vector<uint8_t> post_attn_norm, post_ffn_norm;
+    std::vector<uint8_t> attn_gate_g15, attn_gate8_g15;
+    uint32_t t_attn_gate_g15 = 0;
+    int dm_attn_gate_g15 = 0;
+    int swa_slot = -1;
+    float nvfp4_w_scale[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    // v0.6.0 Wave D1: DeepSeek-V4.1-Flash-1214 (40L CSA2 + Single-Pass mHC + Engram [1,14] + MoE 384/6+1)
+    std::vector<uint8_t> ds_attn_norm, ds_attn_sinks, ds_q_a_norm, ds_kv_a_norm, ds_ffn_norm;
+    std::vector<uint8_t> ds_q_a, ds_q_b, ds_kv, ds_out_a, ds_out_b;
+    std::vector<uint8_t> ds_hc_attn_fn, ds_hc_attn_base, ds_hc_attn_scale;
+    std::vector<uint8_t> ds_hc_ffn_fn,  ds_hc_ffn_base,  ds_hc_ffn_scale;
+    std::vector<uint8_t> ds_exp_probs_b, ds_exp_probs_b_vl;
+    std::vector<uint8_t> ds_comp_kv, ds_comp_gate, ds_comp_norm;
+    std::vector<uint8_t> ds_idx_proj;
+    std::vector<uint8_t> ds_engram_kv, ds_engram_gate;
+    uint32_t t_ds_q_a = 0, t_ds_q_b = 0, t_ds_kv = 0, t_ds_out_a = 0, t_ds_out_b = 0;
+    uint32_t t_ds_comp_kv = 0, t_ds_comp_gate = 0, t_ds_idx_proj = 0, t_ds_engram_kv = 0;
+    int ds_compress_ratio = 0;
+    int ds_is_kv_owner    = 0;
+    int ds_is_idx_owner   = 0;
+    int ds_is_engram      = 0;
 
     uint64_t total_bytes() const {
         uint64_t n = 0;
@@ -690,7 +768,24 @@ struct LayerBlob {
             &ssm_norm, &qg, &k, &v, &aout, &q_norm, &k_norm, &router, &idxq, &idxk, &idx_qn, &idx_kn, &sh_inp, &sh_gate, &sh_up,
             &sh_down, &exps, &qkv_q4, &agate_q4, &ssmout_q4, &qg_q4, &aout_q4,
             &qkv8, &agate8, &ssmout8, &qg8, &k8, &v8, &aout8, &shg8, &shu8, &shd8,
-            &hcd8[0], &hcd8[1], &hcu8[0], &hcu8[1], &router8, &idxq, &idxk, &idx_qn, &idx_kn, &idxq8, &idxk8};
+            &hcd8[0], &hcd8[1], &hcu8[0], &hcu8[1], &router8, &idxq, &idxk, &idx_qn, &idx_kn, &idxq8, &idxk8,
+            &nc_attn_norm, &nc_ffn_norm, &nc_pre_exp_norm,
+            &nc_hc_attn_read, &nc_hc_attn_write, &nc_hc_attn_mix,
+            &nc_hc_ffn_read, &nc_hc_ffn_write, &nc_hc_ffn_mix, &nc_hc_moe_read,
+            &nc_gdp_q, &nc_gdp_k, &nc_gdp_v, &nc_idx_qb, &nc_idx_kb, &nc_idx_proj,
+            &nc_dense_up, &nc_dense_down, &nc_exp_probs_b,
+            &nc_latent_down, &nc_latent_up, &nc_routed_norm,
+            &nc_mtp_eh_proj, &nc_mtp_enorm, &nc_mtp_hnorm, &nc_mtp_sh_norm,
+            &nc_gdp_q8, &nc_gdp_k8, &nc_gdp_v8, &nc_alpha8, &nc_beta8, &nc_idx_proj8,
+            &nc_dense_up8, &nc_dense_down8, &nc_lat_dn8, &nc_lat_up8, &nc_mtp_eh8,
+            &post_attn_norm, &post_ffn_norm, &attn_gate_g15, &attn_gate8_g15,
+            &ds_attn_norm, &ds_attn_sinks, &ds_q_a_norm, &ds_kv_a_norm, &ds_ffn_norm,
+            &ds_q_a, &ds_q_b, &ds_kv, &ds_out_a, &ds_out_b,
+            &ds_hc_attn_fn, &ds_hc_attn_base, &ds_hc_attn_scale,
+            &ds_hc_ffn_fn,  &ds_hc_ffn_base,  &ds_hc_ffn_scale,
+            &ds_exp_probs_b, &ds_exp_probs_b_vl,
+            &ds_comp_kv, &ds_comp_gate, &ds_comp_norm, &ds_idx_proj,
+            &ds_engram_kv, &ds_engram_gate};
         for (const auto* p : vecs) n += p->size();
         return n;
     }
@@ -705,7 +800,24 @@ struct LayerBlob {
             &ssm_norm, &qg, &k, &v, &aout, &q_norm, &k_norm, &router, &idxq, &idxk, &idx_qn, &idx_kn, &sh_inp, &sh_gate, &sh_up,
             &sh_down, &exps, &qkv_q4, &agate_q4, &ssmout_q4, &qg_q4, &aout_q4,
             &qkv8, &agate8, &ssmout8, &qg8, &k8, &v8, &aout8, &shg8, &shu8, &shd8,
-            &hcd8[0], &hcd8[1], &hcu8[0], &hcu8[1], &router8, &idxq, &idxk, &idx_qn, &idx_kn, &idxq8, &idxk8};
+            &hcd8[0], &hcd8[1], &hcu8[0], &hcu8[1], &router8, &idxq, &idxk, &idx_qn, &idx_kn, &idxq8, &idxk8,
+            &nc_attn_norm, &nc_ffn_norm, &nc_pre_exp_norm,
+            &nc_hc_attn_read, &nc_hc_attn_write, &nc_hc_attn_mix,
+            &nc_hc_ffn_read, &nc_hc_ffn_write, &nc_hc_ffn_mix, &nc_hc_moe_read,
+            &nc_gdp_q, &nc_gdp_k, &nc_gdp_v, &nc_idx_qb, &nc_idx_kb, &nc_idx_proj,
+            &nc_dense_up, &nc_dense_down, &nc_exp_probs_b,
+            &nc_latent_down, &nc_latent_up, &nc_routed_norm,
+            &nc_mtp_eh_proj, &nc_mtp_enorm, &nc_mtp_hnorm, &nc_mtp_sh_norm,
+            &nc_gdp_q8, &nc_gdp_k8, &nc_gdp_v8, &nc_alpha8, &nc_beta8, &nc_idx_proj8,
+            &nc_dense_up8, &nc_dense_down8, &nc_lat_dn8, &nc_lat_up8, &nc_mtp_eh8,
+            &post_attn_norm, &post_ffn_norm, &attn_gate_g15, &attn_gate8_g15,
+            &ds_attn_norm, &ds_attn_sinks, &ds_q_a_norm, &ds_kv_a_norm, &ds_ffn_norm,
+            &ds_q_a, &ds_q_b, &ds_kv, &ds_out_a, &ds_out_b,
+            &ds_hc_attn_fn, &ds_hc_attn_base, &ds_hc_attn_scale,
+            &ds_hc_ffn_fn,  &ds_hc_ffn_base,  &ds_hc_ffn_scale,
+            &ds_exp_probs_b, &ds_exp_probs_b_vl,
+            &ds_comp_kv, &ds_comp_gate, &ds_comp_norm, &ds_idx_proj,
+            &ds_engram_kv, &ds_engram_gate};
         for (auto* p : vecs) { std::vector<uint8_t>().swap(*p); }
     }
 };
@@ -723,11 +835,511 @@ struct PleBlob {
     }
 };
 
+// v0.6.0 Wave N1: NemoChonk-Nano-95B layer & blk.40 MTP loader (supports TP=1 & TP=2).
+inline bool load_nemochonk_layer(const ShardSet& ss, int L, int rank, LayerBlob& b,
+                                 std::string& err, bool is_mtp = false) {
+    constexpr int kTP = gx::ActiveSpec::kTP;
+    constexpr int kH  = gx::nemochonk::SpecTP2::kEmbd;            // 3072
+    constexpr int kS  = gx::nemochonk::SpecTP2::kHc;              // 3
+    constexpr int kLD = gx::nemochonk::SpecTP2::kLatentDim;       // 768
+    constexpr int kEF = gx::nemochonk::SpecTP2::kMoeFfn;          // 4096
+    constexpr int kDF = gx::nemochonk::SpecTP2::kDenseFfn;        // 12288
+    constexpr int kE  = gx::nemochonk::SpecTP2::kNExperts;        // 512
+    constexpr int kGH = gx::nemochonk::SpecTP2::kGdpHeads;        // 24
+    constexpr int kGR = gx::nemochonk::SpecTP2::kGdpHouseholder;  // 3
+    constexpr int kGK = gx::nemochonk::SpecTP2::kGdpQkHeadDim;    // 128
+    constexpr int kGV = gx::nemochonk::SpecTP2::kGdpVHeadDim;     // 64
+    constexpr int kGHLoc = kGH / kTP;                             // 12 (TP2) / 24 (TP1)
+    constexpr int kMQ = gx::nemochonk::SpecTP2::kQsaQHeads * gx::nemochonk::SpecTP2::kQsaHeadDim;  // 4096
+    constexpr int kMQLoc = kMQ / kTP;                             // 2048 (TP2) / 4096 (TP1)
+    constexpr int kMKV = gx::nemochonk::SpecTP2::kQsaKvHeads * gx::nemochonk::SpecTP2::kQsaHeadDim; // 256
+
+    char nm[96];
+    auto A = [&](const char* suffix) -> Ref {
+        std::snprintf(nm, sizeof nm, "blk.%d.%s", L, suffix);
+        return ref(ss, nm, &err);
+    };
+    auto A_opt = [&](const char* suffix) -> Ref {
+        std::snprintf(nm, sizeof nm, "blk.%d.%s", L, suffix);
+        return ref(ss, nm, nullptr);
+    };
+
+    b = LayerBlob{};
+    b.nc_is_mtp = is_mtp ? 1 : 0;
+    const bool mqa     = is_mtp || gx::nemochonk::is_mqa(L);
+    const bool ffnless = !is_mtp && gx::nemochonk::is_ffnless(L);
+    const bool dense   = !is_mtp && gx::nemochonk::is_dense(L);
+    const bool is_moe  = is_mtp || gx::nemochonk::is_moe(L);
+    b.is_qsa = mqa ? 1 : 0;
+    b.nc_ffn_kind = ffnless ? 0 : (dense ? 1 : 2);
+
+    if (is_mtp) {
+        Ref reh = A("nextn.eh_proj.weight");
+        Ref ren = A("nextn.enorm.weight");
+        Ref rhn = A("nextn.hnorm.weight");
+        Ref rsn = A("nextn.shared_head_norm.weight");
+        if (!reh.ok() || !ren.ok() || !rhn.ok() || !rsn.ok()) return false;
+        b.nc_mtp_eh_proj = gather_rows_native(reh, nullptr, kH, &err);
+        if (b.nc_mtp_eh_proj.empty()) return false;
+        b.t_nc_mtp_eh = reh.type;
+        b.nc_mtp_enorm   = elems_f32(ren, 0, kH);
+        b.nc_mtp_hnorm   = elems_f32(rhn, 0, kH);
+        b.nc_mtp_sh_norm = elems_f32(rsn, 0, kH);
+    }
+
+    // 1. Pre-attention norm + WideResidual3 (single-stream on blk.40 MTP -> no hc_*!)
+    {
+        Ref ran = A("attn_norm.weight");
+        if (!ran.ok()) return false;
+        b.nc_attn_norm = elems_f32(ran, 0, kH);
+        if (!is_mtp) {
+            Ref hr = A("hc_attn_read.weight");
+            Ref hw = A("hc_attn_write.weight");
+            Ref hm = A("hc_attn_mix.weight");
+            if (!hr.ok() || !hw.ok() || !hm.ok()) return false;
+            b.nc_hc_attn_read  = elems_f32(hr, 0, kS);
+            b.nc_hc_attn_write = elems_f32(hw, 0, kS);
+            b.nc_hc_attn_mix   = elems_f32(hm, 0, kS * kS);
+        }
+    }
+
+    std::vector<int64_t> map;
+    if (!mqa) {
+        // 2A. 3-Householder GDP (24H -> kGHLoc/card, step-major [R=3][H][D])
+        const int64_t h0 = (int64_t)rank * kGHLoc;
+        Ref rq = A("attn_q.weight");
+        Ref rk = A("attn_k.weight");
+        Ref rv = A("attn_v.weight");
+        Ref rg = A("attn_gate.weight");
+        Ref ro = A("attn_output.weight");
+        if (!rq.ok() || !rk.ok() || !rv.ok() || !rg.ok() || !ro.ok()) return false;
+
+        map.resize((size_t)kGHLoc * kGK);
+        for (int64_t h = 0; h < kGHLoc; ++h)
+            for (int64_t d = 0; d < kGK; ++d)
+                map[(size_t)(h * kGK + d)] = (h0 + h) * kGK + d;
+        b.nc_gdp_q = gather_rows_native(rq, map.data(), kGHLoc * kGK, &err);
+        if (b.nc_gdp_q.empty()) return false;
+        b.t_nc_gdp_q = rq.type;
+
+        map.resize((size_t)kGR * kGHLoc * kGK);
+        for (int64_t r = 0; r < kGR; ++r)
+            for (int64_t h = 0; h < kGHLoc; ++h)
+                for (int64_t d = 0; d < kGK; ++d)
+                    map[(size_t)((r * kGHLoc + h) * kGK + d)] = (r * kGH + h0 + h) * kGK + d;
+        b.nc_gdp_k = gather_rows_native(rk, map.data(), kGR * kGHLoc * kGK, &err);
+        if (b.nc_gdp_k.empty()) return false;
+        b.t_nc_gdp_k = rk.type;
+
+        map.resize((size_t)kGR * kGHLoc * kGV);
+        for (int64_t r = 0; r < kGR; ++r)
+            for (int64_t h = 0; h < kGHLoc; ++h)
+                for (int64_t d = 0; d < kGV; ++d)
+                    map[(size_t)((r * kGHLoc + h) * kGV + d)] = (r * kGH + h0 + h) * kGV + d;
+        b.nc_gdp_v = gather_rows_native(rv, map.data(), kGR * kGHLoc * kGV, &err);
+        if (b.nc_gdp_v.empty()) return false;
+        b.t_nc_gdp_v = rv.type;
+
+        map.resize((size_t)kGHLoc * kGV);
+        for (int64_t h = 0; h < kGHLoc; ++h)
+            for (int64_t d = 0; d < kGV; ++d)
+                map[(size_t)(h * kGV + d)] = (h0 + h) * kGV + d;
+        b.agate = gather_rows_native(rg, map.data(), kGHLoc * kGV, &err);
+        if (b.agate.empty()) return false;
+        b.t_agate = rg.type;
+
+        {
+            const int64_t win[1] = {h0 * kGV};
+            b.ssm_out = gather_rows_wins(ro, nullptr, kH, win, 1, kGHLoc * kGV, &err);
+            if (b.ssm_out.empty()) return false;
+            b.t_ssmout = ro.type;
+        }
+
+        // Step-major conv1d [4, C_conv]: local Q + local K[3][H_loc] + local V[3][H_loc]
+        Ref rc = A("ssm_conv1d.weight");
+        if (!rc.ok()) return false;
+        const int64_t c_loc = (int64_t)kGHLoc * (kGK + kGR * (kGK + kGV));
+        map.resize((size_t)c_loc);
+        int64_t ci = 0;
+        const int64_t g_koff = (int64_t)kGH * kGK;
+        const int64_t g_voff = (int64_t)kGH * kGK * (1 + kGR);
+        for (int64_t h = 0; h < kGHLoc; ++h)
+            for (int64_t d = 0; d < kGK; ++d)
+                map[(size_t)ci++] = (h0 + h) * kGK + d;
+        for (int64_t r = 0; r < kGR; ++r)
+            for (int64_t h = 0; h < kGHLoc; ++h)
+                for (int64_t d = 0; d < kGK; ++d)
+                    map[(size_t)ci++] = g_koff + (r * kGH + h0 + h) * kGK + d;
+        for (int64_t r = 0; r < kGR; ++r)
+            for (int64_t h = 0; h < kGHLoc; ++h)
+                for (int64_t d = 0; d < kGV; ++d)
+                    map[(size_t)ci++] = g_voff + (r * kGH + h0 + h) * kGV + d;
+        b.conv = gather_conv(rc, map.data(), c_loc, false);
+
+        Ref ra = A("ssm_alpha.weight");
+        Ref rb = A("ssm_beta.weight");
+        // NemoChonk GGUF stores `blk.%d.ssm_a.weight` (fallback to bare `ssm_a`).
+        Ref rA = A_opt("ssm_a.weight");
+        if (!rA.ok()) rA = A("ssm_a");
+        Ref rD = A("ssm_dt.bias");
+        Ref rn = A("ssm_norm.weight");
+        if (!ra.ok() || !rb.ok() || !rA.ok() || !rD.ok() || !rn.ok()) return false;
+
+        map.resize((size_t)kGHLoc);
+        for (int64_t h = 0; h < kGHLoc; ++h) map[(size_t)h] = h0 + h;
+        b.alpha = rows_bf16(ra, map.data(), kGHLoc);
+
+        map.resize((size_t)kGR * kGHLoc);
+        for (int64_t r = 0; r < kGR; ++r)
+            for (int64_t h = 0; h < kGHLoc; ++h)
+                map[(size_t)(r * kGHLoc + h)] = r * kGH + h0 + h;
+        b.beta = rows_bf16(rb, map.data(), kGR * kGHLoc);
+
+        b.ssm_a    = elems_f32(rA, h0, kGHLoc);
+        b.dt       = elems_f32(rD, h0, kGHLoc);
+        b.ssm_norm = elems_f32(rn, h0 * kGV, kGHLoc * kGV);
+    } else {
+        // 2B. NoPE DSA MQA (16Q/1KV -> kMQLoc/card, 1 KV head REPLICATED, 4x128 indexer)
+        Ref rq = A("attn_q.weight");
+        Ref rk = A("attn_k.weight");
+        Ref rv = A("attn_v.weight");
+        Ref ro = A("attn_output.weight");
+        if (!rq.ok() || !rk.ok() || !rv.ok() || !ro.ok()) return false;
+
+        map.resize((size_t)kMQLoc);
+        for (int64_t i = 0; i < kMQLoc; ++i) map[(size_t)i] = (int64_t)rank * kMQLoc + i;
+        b.qg = gather_rows_native(rq, map.data(), kMQLoc, &err);
+        if (b.qg.empty()) return false;
+        b.t_qg = rq.type;
+
+        b.k = gather_rows_native(rk, nullptr, kMKV, &err);
+        b.v = gather_rows_native(rv, nullptr, kMKV, &err);
+        if (b.k.empty() || b.v.empty()) return false;
+        b.t_k = rk.type;
+        b.t_v = rv.type;
+
+        {
+            const int64_t win[1] = {(int64_t)rank * kMQLoc};
+            b.aout = gather_rows_wins(ro, nullptr, kH, win, 1, kMQLoc, &err);
+            if (b.aout.empty()) return false;
+            b.t_aout = ro.type;
+        }
+
+        // Replicated DSA indexer (standard LayerNorm weight+bias on q_norm[3072] & k_norm[128])
+        Ref riqn  = A("indexer.q_norm.weight");
+        Ref riqb  = A("indexer.q_norm.bias");
+        Ref rikn  = A("indexer.k_norm.weight");
+        Ref rikb  = A("indexer.k_norm.bias");
+        Ref riq   = A("indexer.attn_q_b.weight");
+        Ref rik   = A("indexer.attn_k.weight");
+        Ref riprj = A("indexer.proj.weight");
+        if (!riqn.ok() || !riqb.ok() || !rikn.ok() || !rikb.ok() ||
+            !riq.ok() || !rik.ok() || !riprj.ok()) return false;
+        b.idx_qn      = elems_f32(riqn, 0, kH);
+        b.nc_idx_qb   = elems_f32(riqb, 0, kH);
+        b.idx_kn      = elems_f32(rikn, 0, 128);
+        b.nc_idx_kb   = elems_f32(rikb, 0, 128);
+        b.idxq        = gather_rows_native(riq, nullptr, 512, &err);
+        b.idxk        = gather_rows_native(rik, nullptr, 128, &err);
+        b.nc_idx_proj = rows_bf16(riprj, nullptr, 4);
+        if (b.idxq.empty() || b.idxk.empty() || b.nc_idx_proj.empty()) return false;
+        b.t_idxq = riq.type;
+        b.t_idxk = rik.type;
+    }
+
+    if (ffnless) return err.empty();
+
+    // 3. FFN norm + WideResidual3 (skip hc_ffn_* on blk.40 MTP)
+    {
+        Ref rfn = A("ffn_norm.weight");
+        if (!rfn.ok()) return false;
+        b.nc_ffn_norm = elems_f32(rfn, 0, kH);
+        if (!is_mtp) {
+            Ref hr = A("hc_ffn_read.weight");
+            Ref hw = A("hc_ffn_write.weight");
+            Ref hm = A("hc_ffn_mix.weight");
+            if (!hr.ok() || !hw.ok() || !hm.ok()) return false;
+            b.nc_hc_ffn_read  = elems_f32(hr, 0, kS);
+            b.nc_hc_ffn_write = elems_f32(hw, 0, kS);
+            b.nc_hc_ffn_mix   = elems_f32(hm, 0, kS * kS);
+        }
+    }
+
+    if (dense) {
+        // 3A. Non-gated Dense Clamped ReLU^2 FFN (blk.{0,1,38,39}, NO ffn_gate!)
+        constexpr int64_t kDfLoc = kDF / kTP;
+        Ref ru = A("ffn_up.weight");
+        Ref rd = A("ffn_down.weight");
+        if (!ru.ok() || !rd.ok()) return false;
+        map.resize((size_t)kDfLoc);
+        for (int64_t i = 0; i < kDfLoc; ++i) map[(size_t)i] = (int64_t)rank * kDfLoc + i;
+        b.nc_dense_up = gather_rows_native(ru, map.data(), kDfLoc, &err);
+        const int64_t win[1] = {(int64_t)rank * kDfLoc};
+        b.nc_dense_down = gather_rows_wins(rd, nullptr, kH, win, 1, kDfLoc, &err);
+        if (b.nc_dense_up.empty() || b.nc_dense_down.empty()) return false;
+        b.t_nc_dense_up   = ru.type;
+        b.t_nc_dense_down = rd.type;
+        return err.empty();
+    }
+
+    if (is_moe) {
+        // 3B. Latent Shortcut MoE (512/10+1, latent=768, inter=4096, NO ffn_gate_exps / NO ffn_gate_shexp!)
+        if (!is_mtp) {
+            Ref hmr = A("hc_moe_read.weight");
+            if (!hmr.ok()) return false;
+            b.nc_hc_moe_read = elems_f32(hmr, 0, kS);
+        }
+        Ref rpen = A("ffn_pre_exp_norm.weight");
+        Ref rr   = A("ffn_gate_inp.weight");
+        Ref rpb  = A("exp_probs_b.bias");
+        Ref rld  = A("ffn_latent_down.weight");
+        Ref rlu  = A("ffn_latent_up.weight");
+        Ref rrn  = A("ffn_routed_norm.weight");
+        if (!rpen.ok() || !rr.ok() || !rpb.ok() || !rld.ok() || !rlu.ok() || !rrn.ok()) return false;
+
+        b.nc_pre_exp_norm = elems_f32(rpen, 0, kH);
+        b.router          = rows_bf16(rr, nullptr, kE);
+        b.nc_exp_probs_b  = elems_f32(rpb, 0, kE);
+        b.nc_latent_down  = gather_rows_native(rld, nullptr, kLD, &err);
+        b.nc_latent_up    = gather_rows_native(rlu, nullptr, kH, &err);
+        b.nc_routed_norm  = elems_f32(rrn, 0, kLD);
+        if (b.router.empty() || b.nc_latent_down.empty() || b.nc_latent_up.empty()) return false;
+        b.t_nc_lat_dn = rld.type;
+        b.t_nc_lat_up = rlu.type;
+
+        // Shared expert (non-gated relu2_clamp, TP-split: 4096/TP rows up, K-window down)
+        constexpr int64_t kShEfLoc = kEF / kTP;
+        Ref rsu = A("ffn_up_shexp.weight");
+        Ref rsd = A("ffn_down_shexp.weight");
+        if (!rsu.ok() || !rsd.ok()) return false;
+        map.resize((size_t)kShEfLoc);
+        for (int64_t i = 0; i < kShEfLoc; ++i) map[(size_t)i] = (int64_t)rank * kShEfLoc + i;
+        b.sh_up = gather_rows_native(rsu, map.data(), kShEfLoc, &err);
+        const int64_t swin[1] = {(int64_t)rank * kShEfLoc};
+        b.sh_down = gather_rows_wins(rsd, nullptr, kH, swin, 1, kShEfLoc, &err);
+        if (b.sh_up.empty() || b.sh_down.empty()) return false;
+        b.t_shu = rsu.type;
+        b.t_shd = rsd.type;
+
+        // Routed experts: native MXFP4 (or IQ3_XXS / Q3_K / etc.), strictly NO ffn_gate_exps!
+        Ref rue = A("ffn_up_exps.weight");
+        Ref rde = A("ffn_down_exps.weight");
+        if (!rue.ok() || !rde.ok()) return false;
+        if (rue.ne0 != kLD || rue.ne1 != kEF || rde.ne0 != kEF || rde.ne1 != kLD) {
+            err = "nemochonk routed experts: unexpected shape";
+            return false;
+        }
+        b.ex_native = 1;
+        b.ex_gt  = 0;
+        b.ex_ut  = rue.type;
+        b.ex_dt  = rde.type;
+        b.ex_rbg = 0;
+        b.ex_rbu = gx::iq_row_bytes(rue.type, kLD);
+        b.ex_rbd = gx::iq_row_bytes(rde.type, kEF);
+        if (b.ex_rbu <= 0 || b.ex_rbd <= 0) {
+            err = "nemochonk routed experts: unsupported quant type";
+            return false;
+        }
+        b.ex_gb = 0;
+        b.ex_ub = (int64_t)kEF * b.ex_rbu;
+        b.ex_db = (int64_t)kLD * b.ex_rbd;
+    }
+    return err.empty();
+}
+
+// v0.6.0 Wave D1: DeepSeek-V4.1-Flash-1214 (`"deepseek41"`) 40L layer loader (TP=1 & TP=2).
+// Skips all 298 vision tensors (`0 B` VRAM) and keeps `per_layer_token_embd.weight` 100% lazy on NVMe!
+inline bool load_dsv41_layer(const ShardSet& ss, int L, int rank, LayerBlob& b, std::string& err) {
+    using DSpec = gx::dsv41::Dsv41_TP2_Spec;
+    constexpr int kTP    = gx::ActiveSpec::kTP;
+    constexpr int64_t kH = DSpec::kEmbd;                          // 5120
+    constexpr int64_t kD = DSpec::kD;                             // 20480
+    constexpr int64_t kQ = DSpec::kQHeads;                        // 64
+    constexpr int64_t kQLoc = kQ / kTP;                           // 32 (TP2) / 64 (TP1)
+    constexpr int64_t kHD = DSpec::kHeadDim;                      // 512
+    constexpr int64_t kQLo = DSpec::kQLoraRank;                   // 1280
+    constexpr int64_t kOG = DSpec::kOGroupCount;                  // 8
+    constexpr int64_t kOGLoc = kOG / kTP;                         // 4 (TP2) / 8 (TP1)
+    constexpr int64_t kOR = DSpec::kOLoraRank;                    // 1024
+    constexpr int64_t kE  = DSpec::kNExperts;                     // 384
+    constexpr int64_t kEF = DSpec::kFfn;                          // 2304
+    constexpr int64_t kShLoc = kEF / kTP;                         // 1152 (TP2) / 2304 (TP1)
+
+    char nm[96];
+    auto A = [&](const char* suffix) -> Ref {
+        std::snprintf(nm, sizeof nm, "blk.%d.%s", L, suffix);
+        return ref(ss, nm, &err);
+    };
+
+    b = LayerBlob{};
+    b.ds_compress_ratio = DSpec::compress_ratio(L);
+    b.ds_is_kv_owner    = DSpec::is_kv_owner(L) ? 1 : 0;
+    b.ds_is_idx_owner   = DSpec::is_idx_owner(L) ? 1 : 0;
+    b.ds_is_engram      = DSpec::is_engram_layer(L) ? 1 : 0;
+    b.is_qsa            = (L >= 2) ? 1 : 0;
+
+    // 1. Base CSA2 Attention (9 tensors on all 40 layers)
+    {
+        Ref ran  = A("attn_norm.weight");
+        Ref rsnk = A("attn_sinks.weight");
+        Ref rqa  = A("attn_q_a.weight");
+        Ref rqan = A("attn_q_a_norm.weight");
+        Ref rqb  = A("attn_q_b.weight");
+        Ref rkv  = A("attn_kv.weight");
+        Ref rkvn = A("attn_kv_a_norm.weight");
+        Ref roa  = A("attn_output_a.weight");
+        Ref rob  = A("attn_output_b.weight");
+        if (!ran.ok() || !rsnk.ok() || !rqa.ok() || !rqan.ok() || !rqb.ok() ||
+            !rkv.ok() || !rkvn.ok() || !roa.ok() || !rob.ok()) return false;
+
+        b.ds_attn_norm  = elems_f32(ran, 0, kH);
+        b.ds_attn_sinks = elems_f32(rsnk, (int64_t)rank * kQLoc, kQLoc);
+        b.ds_q_a        = gather_rows_native(rqa, nullptr, kQLo, &err);
+        b.ds_q_a_norm   = elems_f32(rqan, 0, kQLo);
+        b.ds_kv         = gather_rows_native(rkv, nullptr, kHD, &err);
+        b.ds_kv_a_norm  = elems_f32(rkvn, 0, kHD);
+
+        std::vector<int64_t> map((size_t)(kQLoc * kHD));
+        for (int64_t i = 0; i < kQLoc * kHD; ++i) map[(size_t)i] = (int64_t)rank * (kQLoc * kHD) + i;
+        b.ds_q_b = gather_rows_native(rqb, map.data(), kQLoc * kHD, &err);
+
+        // Grouped o_lora stage A: [o_groups, o_lora_rank, 4096] -> shard by o_groups across TP!
+        const int64_t oa_rows_loc = kOGLoc * kOR;
+        map.resize((size_t)oa_rows_loc);
+        for (int64_t i = 0; i < oa_rows_loc; ++i) map[(size_t)i] = (int64_t)rank * oa_rows_loc + i;
+        b.ds_out_a = gather_rows_native(roa, map.data(), oa_rows_loc, &err);
+
+        // Stage B: [5120, 8192] -> column-slice [rank * 4096 .. +4096) for TP=2 AR
+        const int64_t ob_win[1] = {(int64_t)rank * oa_rows_loc};
+        b.ds_out_b = gather_rows_wins(rob, nullptr, kH, ob_win, 1, oa_rows_loc, &err);
+        if (b.ds_q_a.empty() || b.ds_q_b.empty() || b.ds_kv.empty() ||
+            b.ds_out_a.empty() || b.ds_out_b.empty()) return false;
+        b.t_ds_q_a   = rqa.type;
+        b.t_ds_q_b   = rqb.type;
+        b.t_ds_kv    = rkv.type;
+        b.t_ds_out_a = roa.type;
+        b.t_ds_out_b = rob.type;
+    }
+
+    // 2. Single-Pass mHC (6 tensors on all 40 layers, replicated FP32)
+    {
+        Ref afn = A("hc_attn_fn.weight"), ab = A("hc_attn_base.weight"), asc = A("hc_attn_scale.weight");
+        Ref ffn = A("hc_ffn_fn.weight"),  fb = A("hc_ffn_base.weight"),  fsc = A("hc_ffn_scale.weight");
+        if (!afn.ok() || !ab.ok() || !asc.ok() || !ffn.ok() || !fb.ok() || !fsc.ok()) return false;
+        b.ds_hc_attn_fn    = elems_f32(afn, 0, kD * DSpec::kHcMixDim);
+        b.ds_hc_attn_base  = elems_f32(ab,  0, DSpec::kHcMixDim);
+        b.ds_hc_attn_scale = elems_f32(asc, 0, 3);
+        b.ds_hc_ffn_fn     = elems_f32(ffn, 0, kD * DSpec::kHcMixDim);
+        b.ds_hc_ffn_base   = elems_f32(fb,  0, DSpec::kHcMixDim);
+        b.ds_hc_ffn_scale  = elems_f32(fsc, 0, 3);
+    }
+
+    // 3. CSA2 Compressor & Indexer Owners
+    if (b.ds_is_kv_owner) {
+        Ref rckv = A("attn_compressor_kv.weight");
+        Ref rcn  = A("attn_compressor_norm.weight");
+        Ref rik  = A("indexer.attn_k.weight");
+        Ref rikn = A("indexer.k_norm.weight");
+        if (!rckv.ok() || !rcn.ok() || !rik.ok() || !rikn.ok()) return false;
+        b.ds_comp_kv   = gather_rows_native(rckv, nullptr, kHD, &err);
+        b.ds_comp_norm = elems_f32(rcn, 0, kHD);
+        b.idxk         = gather_rows_native(rik, nullptr, DSpec::kIdxDim, &err);
+        b.idx_kn       = elems_f32(rikn, 0, DSpec::kIdxDim);
+        b.t_ds_comp_kv = rckv.type;
+        b.t_idxk       = rik.type;
+        if (b.ds_compress_ratio > 1) {
+            Ref rcg = A("attn_compressor_gate.weight");
+            if (!rcg.ok()) return false;
+            b.ds_comp_gate   = gather_rows_native(rcg, nullptr, kHD, &err);
+            b.t_ds_comp_gate = rcg.type;
+        }
+    }
+    if (b.ds_is_idx_owner) {
+        Ref riq  = A("indexer.attn_q_b.weight");
+        Ref ripr = A("indexer.proj.weight");
+        if (!riq.ok() || !ripr.ok()) return false;
+        b.idxq          = gather_rows_native(riq, nullptr, (int64_t)DSpec::kIdxHeads * DSpec::kIdxDim, &err);
+        b.ds_idx_proj   = gather_rows_native(ripr, nullptr, DSpec::kIdxHeads, &err);
+        b.t_idxq        = riq.type;
+        b.t_ds_idx_proj = ripr.type;
+    }
+
+    // 4. Engram projections on [1, 14] (196.6B table stays 100% lazy on NVMe!)
+    if (b.ds_is_engram) {
+        Ref rekv = A("engram_kv.weight");
+        Ref reg  = A("engram_gate.weight");
+        if (!rekv.ok() || !reg.ok()) return false;
+        b.ds_engram_kv   = gather_rows_native(rekv, nullptr, DSpec::kEngramKvOutDim, &err);
+        b.ds_engram_gate = elems_f32(reg, 0, kD);
+        b.t_ds_engram_kv = rekv.type;
+    }
+
+    // 5. MoE Router (FP32 + dual text/VL bias), Shared Expert (TP-split), & Routed Experts (384, native MXFP4/Q2_K/IQ*)
+    {
+        Ref rfn  = A("ffn_norm.weight");
+        Ref rr   = A("ffn_gate_inp.weight");
+        Ref rpb  = A("exp_probs_b.bias");
+        Ref rpbv = A("exp_probs_b_vl.bias");
+        if (!rfn.ok() || !rr.ok() || !rpb.ok() || !rpbv.ok()) return false;
+        b.ds_ffn_norm      = elems_f32(rfn, 0, kH);
+        b.router           = rows_bf16(rr, nullptr, kE);
+        b.ds_exp_probs_b   = elems_f32(rpb, 0, kE);
+        b.ds_exp_probs_b_vl= elems_f32(rpbv, 0, kE);
+
+        // Shared expert (gated clamped SwiGLU, TP-split across inter=2304 -> 1152/card)
+        Ref rsg = A("ffn_gate_shexp.weight");
+        Ref rsu = A("ffn_up_shexp.weight");
+        Ref rsd = A("ffn_down_shexp.weight");
+        if (!rsg.ok() || !rsu.ok() || !rsd.ok()) return false;
+        std::vector<int64_t> smap((size_t)kShLoc);
+        for (int64_t i = 0; i < kShLoc; ++i) smap[(size_t)i] = (int64_t)rank * kShLoc + i;
+        b.sh_gate = gather_rows_native(rsg, smap.data(), kShLoc, &err);
+        b.sh_up   = gather_rows_native(rsu, smap.data(), kShLoc, &err);
+        const int64_t swin[1] = {(int64_t)rank * kShLoc};
+        b.sh_down = gather_rows_wins(rsd, nullptr, kH, swin, 1, kShLoc, &err);
+        if (b.sh_gate.empty() || b.sh_up.empty() || b.sh_down.empty()) return false;
+        b.t_shg = rsg.type; b.t_shu = rsu.type; b.t_shd = rsd.type;
+
+        // Routed experts: native MXFP4 / Q2_K / IQ2_XXS / IQ2_XS / IQ1_S / etc.
+        Ref rge = A("ffn_gate_exps.weight");
+        Ref rue = A("ffn_up_exps.weight");
+        Ref rde = A("ffn_down_exps.weight");
+        if (!rge.ok() || !rue.ok() || !rde.ok()) return false;
+        if (rge.ne0 != kH || rge.ne1 != kEF || rue.ne0 != kH || rue.ne1 != kEF ||
+            rde.ne0 != kEF || rde.ne1 != kH) {
+            err = "dsv41 routed experts: unexpected shape";
+            return false;
+        }
+        b.ex_native = 1;
+        b.ex_gt  = rge.type; b.ex_ut = rue.type; b.ex_dt = rde.type;
+        b.ex_rbg = gx::iq_row_bytes(rge.type, kH);
+        b.ex_rbu = gx::iq_row_bytes(rue.type, kH);
+        b.ex_rbd = gx::iq_row_bytes(rde.type, kEF);
+        if (b.ex_rbg <= 0 || b.ex_rbu <= 0 || b.ex_rbd <= 0) {
+            err = "dsv41 routed experts: unsupported quant type";
+            return false;
+        }
+        b.ex_gb = (int64_t)kEF * b.ex_rbg;
+        b.ex_ub = (int64_t)kEF * b.ex_rbu;
+        b.ex_db = (int64_t)kH  * b.ex_rbd;
+    }
+    return err.empty();
+}
+
 // Fills `b` with every tensor rank `rank` needs for layer `L`.
 // `fast_q4` bit0 = repack the GDN dense projections (qkv/agate/ssm_out) to Q4_0 SoA,
 //           bit1 = repack the QSA ones (attn_q / attn_output) to Q4_0 SoA.
 inline bool load_layer(const ShardSet& ss, int L, int rank, LayerBlob& b, std::string& err,
                        int hc_quant = 0, int fast_q4 = 0) {
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        (void)hc_quant;
+        (void)fast_q4;
+        return load_nemochonk_layer(ss, L, rank, b, err, L == gx::nemochonk::kMtpBlockIndex);
+    } else if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)hc_quant;
+        (void)fast_q4;
+        return load_dsv41_layer(ss, L, rank, b, err);
+    } else {
     char nm[96];
     auto A = [&](const char* suffix) -> Ref {
         std::snprintf(nm, sizeof nm, "blk.%d.%s", L, suffix);
@@ -736,8 +1348,118 @@ inline bool load_layer(const ShardSet& ss, int L, int rank, LayerBlob& b, std::s
         return ref(ss, nm, &err);
     };
     b = LayerBlob{};
-    b.is_qsa = ((L % 4) == 3) ? 1 : 0;
+    b.is_qsa = (gx::ActiveSpec::global_kv_slot(L) >= 0) ? 1 : 0;
+    b.swa_slot = gx::ActiveSpec::swa_kv_slot(L);
     std::vector<int64_t> map;
+
+#if GX_ACTIVE_IS_GLIMMER15
+    {
+        (void)hc_quant;
+        (void)fast_q4;
+        // Phase 7A: skip any vision tensors cleanly (0 B VRAM), zero HC/GDN/PLE/Indexer/MoE allocations!
+        auto read_opt_scale = [&](const char* suffix) -> float {
+            std::snprintf(nm, sizeof nm, "blk.%d.%s.scale", L, suffix);
+            std::string dummy;
+            Ref rs = ref(ss, nm, &dummy);
+            if (!rs.ok() || rs.bytes < 4) return 1.0f;
+            float sc = 1.0f;
+            if (rs.type == gx::kT_F32) std::memcpy(&sc, rs.p, 4);
+            else if (rs.type == gx::kT_F16) sc = gx::f16_to_f32(gx::u16_load(rs.p));
+            else if (rs.type == gx::kT_BF16) sc = gx::bf16_to_f32(gx::u16_load(rs.p));
+            return (std::isfinite(sc) && sc != 0.0f) ? sc : 1.0f;
+        };
+
+        // 4 per-layer norms (GGUF already folds +1.0 -> norm_weight_shift(role, false) == 0.0f).
+        Ref r_an  = A("attn_norm.weight");
+        Ref r_pan = A("post_attention_norm.weight");
+        Ref r_fn  = A("ffn_norm.weight");
+        Ref r_pfn = A("post_ffw_norm.weight");
+        if (!r_an.ok() || !r_pan.ok() || !r_fn.ok() || !r_pfn.ok()) return false;
+        b.hc_norm[0]     = elems_f32(r_an,  0, kEmbd);
+        b.post_attn_norm = elems_f32(r_pan, 0, kEmbd);
+        b.hc_norm[1]     = elems_f32(r_fn,  0, kEmbd);
+        b.post_ffn_norm  = elems_f32(r_pfn, 0, kEmbd);
+        // Optional synthesized GGUF QK norms (runtime uses parameterless 3.87 / 1.0).
+        {
+            std::string d0, d1;
+            Ref rqn = ref(ss, (std::string("blk.") + std::to_string(L) + ".attn_q_norm.weight").c_str(), &d0);
+            Ref rkn = ref(ss, (std::string("blk.") + std::to_string(L) + ".attn_k_norm.weight").c_str(), &d1);
+            if (rqn.ok()) b.q_norm = elems_f32(rqn, 0, kHeadDim);
+            if (rkn.ok()) b.k_norm = elems_f32(rkn, 0, kHeadDim);
+        }
+
+        // Row-split attention projections: Q(2048/card), AttnGate(2048/card), K(128/card), V(128/card)
+        constexpr int kLocQ  = gx::ActiveSpec::kLocQDim;
+        constexpr int kLocKv = gx::ActiveSpec::kLocKvDim;
+        constexpr int kLocF  = gx::ActiveSpec::kLocDenseFfn;
+
+        Ref rq = A("attn_q.weight");
+        Ref rk = A("attn_k.weight");
+        Ref rv = A("attn_v.weight");
+        Ref rg = A("attn_gate.weight");
+        Ref ro = A("attn_output.weight");
+        Ref rfg = A("ffn_gate.weight");
+        Ref rfu = A("ffn_up.weight");
+        Ref rfd = A("ffn_down.weight");
+        if (!rq.ok() || !rk.ok() || !rv.ok() || !rg.ok() || !ro.ok() ||
+            !rfg.ok() || !rfu.ok() || !rfd.ok()) return false;
+
+        map.resize(kLocQ);
+        for (int64_t i = 0; i < kLocQ; ++i) map[(size_t)i] = (int64_t)rank * kLocQ + i;
+        b.qg = gather_rows_native(rq, map.data(), kLocQ, &err);
+        if (b.qg.empty()) return false;
+        b.t_qg = rq.type;
+        b.attn_gate_g15 = gather_rows_native(rg, map.data(), kLocQ, &err);
+        if (b.attn_gate_g15.empty()) return false;
+        b.t_attn_gate_g15 = rg.type;
+
+        map.resize(kLocKv);
+        for (int64_t i = 0; i < kLocKv; ++i) map[(size_t)i] = (int64_t)rank * kLocKv + i;
+        b.k = gather_rows_native(rk, map.data(), kLocKv, &err);
+        if (b.k.empty()) return false;
+        b.t_k = rk.type;
+        b.v = gather_rows_native(rv, map.data(), kLocKv, &err);
+        if (b.v.empty()) return false;
+        b.t_v = rv.type;
+
+        // Col-split attn_output: [kEmbd, kLocQ] window starting at rank * kLocQ
+        {
+            const int64_t win0 = (int64_t)rank * kLocQ;
+            b.aout = gather_rows_wins(ro, nullptr, kEmbd, &win0, 1, kLocQ, &err);
+            if (b.aout.empty()) return false;
+            b.t_aout = ro.type;
+        }
+
+        // Row-split dense SwiGLU FFN: gate/up [kLocDenseFfn, kEmbd]
+        map.resize(kLocF);
+        for (int64_t i = 0; i < kLocF; ++i) map[(size_t)i] = (int64_t)rank * kLocF + i;
+        b.sh_gate = gather_rows_native(rfg, map.data(), kLocF, &err);
+        if (b.sh_gate.empty()) return false;
+        b.t_shg = rfg.type;
+        b.sh_up = gather_rows_native(rfu, map.data(), kLocF, &err);
+        if (b.sh_up.empty()) return false;
+        b.t_shu = rfu.type;
+
+        // Col-split dense SwiGLU down: [kEmbd, kLocDenseFfn] window starting at rank * kLocF
+        {
+            const int64_t win0 = (int64_t)rank * kLocF;
+            b.sh_down = gather_rows_wins(rfd, nullptr, kEmbd, &win0, 1, kLocF, &err);
+            if (b.sh_down.empty()) return false;
+            b.t_shd = rfd.type;
+        }
+
+        b.nvfp4_w_scale[0] = read_opt_scale("attn_q");
+        b.nvfp4_w_scale[1] = read_opt_scale("attn_k");
+        b.nvfp4_w_scale[2] = read_opt_scale("attn_v");
+        b.nvfp4_w_scale[3] = read_opt_scale("attn_gate");
+        b.nvfp4_w_scale[4] = read_opt_scale("attn_output");
+        b.nvfp4_w_scale[5] = read_opt_scale("ffn_gate");
+        b.nvfp4_w_scale[6] = read_opt_scale("ffn_up");
+        b.nvfp4_w_scale[7] = read_opt_scale("ffn_down");
+        return true;
+    }
+#else
+    {
 
     // ---- hyper-connection, two sites (replicated, Q4_0 SoA + f32 norm + bf16 inject)
     const char* sites[2] = {"attn", "ffn"};
@@ -1007,10 +1729,17 @@ inline bool load_layer(const ShardSet& ss, int L, int rank, LayerBlob& b, std::s
         }
     });
     return err.empty();
+    }
+#endif
+    }  // else (!kNemoChonk95B)
 }
 
 // Layer-1 PLE projections (replicated on both cards).
 inline bool load_ple(const ShardSet& ss, PleBlob& p, std::string& err) {
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kHy41Flash) {
+        (void)ss; (void)p; (void)err;
+        return true; // Hy4.1-Flash uses lazy O_DIRECT io_uring EngramStore at [1,11,21,31], not Qwen4 PLE!
+    }
     auto A = [&](const char* suffix) -> Ref {
         char nm[96];
         std::snprintf(nm, sizeof nm, "blk.1.%s", suffix);
@@ -1064,19 +1793,193 @@ inline bool load_ple(const ShardSet& ss, PleBlob& p, std::string& err) {
 
 // ---------------------------------------------------------------- global tensors
 struct GlobalBlob {
-    std::vector<uint8_t> head_rows;   // Q5_K rows [rank*124160, +124160), native
-    std::vector<uint8_t> o_hc_norm;   // f32 10240
-    std::vector<uint8_t> o_hc_down;   // bf16 [10240,320]
-    std::vector<uint8_t> o_hc_up;     // bf16 [320,10240]
-    uint32_t head_type = gx::kT_Q5_K;  // 44.15: Q2_0 ships Q5_K, the UD/IQ3 mixes Q6_K
+    std::vector<uint8_t> head_rows;   // Q5_K/Q6_K/Q8_0/NVFP4 rows [row_off, +row_cnt), native
+    std::vector<uint8_t> o_hc_norm;   // f32 10240 (Qwen4) or f32 6656 output_norm (Glimmer-1.5, shift 0.0!)
+    std::vector<uint8_t> o_hc_down;   // bf16 [10240,320] (Qwen4)
+    std::vector<uint8_t> o_hc_up;     // bf16 [320,10240] (Qwen4)
+    std::vector<uint8_t> output_norm; // f32 [3072] (NemoChonk)
+    std::vector<uint8_t> hc_head_read;// f32 [3] (NemoChonk WideResidual3 head collapse)
+    uint32_t head_type = gx::kT_Q5_K; // 44.15: Q2_0 ships Q5_K, UD/IQ3 Q6_K, NemoChonk Q8_0
+    int32_t  runtime_vocab = kNVocab; // Runtime-driven from output.weight ne1 (handles fine-tunes)
+    int32_t  head_row_off  = 0;
+    int32_t  head_row_cnt  = kHeadRowsLoc;
+    int      head_rows_loc = kHeadRowsLoc;
+    float    head_tensor_scale = 1.0f;
+    gx::RuntimeVocabLayout vocab_layout{kNVocab, gx::ActiveSpec::kTP};
+    std::string tokenizer_pre;
+    std::string arch_name;
+    // v0.6.0 Wave D1: DeepSeek-V4.1 lazy NVMe Engram shard binding (0 B VRAM, 0 B pinned DDR5!)
+    std::string dsv41_engram_shard_path;
+    uint64_t    dsv41_engram_file_off = 0;
+    uint32_t    dsv41_engram_type     = 0;
 };
 
+inline bool load_nemochonk_global(const ShardSet& ss, int rank, GlobalBlob& g, std::string& err) {
+    g = GlobalBlob{};
+    if (ss.n > 0 && ss.s[0] != nullptr) {
+        const auto& gf = ss.s[0]->gguf();
+        const std::string arch = gf.get_str("general.architecture", "");
+        if (!arch.empty()) {
+            if (arch != "nemochonk") {
+                err = "load_nemochonk_global: expected general.architecture=nemochonk, got '" + arch + "'";
+                return false;
+            }
+            g.arch_name = arch;
+        }
+        g.tokenizer_pre = gf.get_str("tokenizer.ggml.pre", "tekken-num3");
+    }
+    Ref rh = ref(ss, "output.weight", &err);
+    if (!rh.ok()) return false;
+    const int64_t rb = gx::row_bytes(rh.type, rh.ne0);
+    if (rb <= 0 || rh.ne0 != gx::nemochonk::SpecTP2::kEmbd || rh.ne1 <= 0) {
+        err = "nemochonk output.weight row shape";
+        return false;
+    }
+    const gx::RuntimeVocabLayout vlay{(int)rh.ne1, gx::ActiveSpec::kTP};
+    const int64_t r0 = vlay.row_begin(rank);
+    const int64_t rc = vlay.row_count(rank);
+    g.head_type     = rh.type;
+    g.runtime_vocab = (int32_t)rh.ne1;
+    g.head_row_off  = (int32_t)r0;
+    g.head_row_cnt  = (int32_t)rc;
+    g.head_rows_loc = (int)rc;
+    g.vocab_layout  = vlay;
+    g.head_rows     = copy_slice(rh, r0 * rb, rc * rb);
+
+    Ref ron = ref(ss, "output_norm.weight", &err);
+    Ref rhr = ref(ss, "hc_head_read.weight", &err);
+    if (!ron.ok() || !rhr.ok()) return false;
+    g.output_norm  = elems_f32(ron, 0, gx::nemochonk::SpecTP2::kEmbd);
+    g.hc_head_read = elems_f32(rhr, 0, gx::nemochonk::SpecTP2::kHc);
+    return err.empty();
+}
+
+inline bool load_dsv41_global(const ShardSet& ss, int rank, GlobalBlob& g, std::string& err) {
+    g = GlobalBlob{};
+    if (ss.n > 0 && ss.s[0] != nullptr) {
+        const auto& gf = ss.s[0]->gguf();
+        const std::string arch = gf.get_str("general.architecture", "");
+        if (!arch.empty()) {
+            if (arch != "deepseek41") {
+                err = "load_dsv41_global: expected general.architecture=deepseek41, got '" + arch + "'";
+                return false;
+            }
+            g.arch_name = arch;
+        }
+        g.tokenizer_pre = gf.get_str("tokenizer.ggml.pre", "deepseek-v3");
+    }
+    Ref rh = ref(ss, "output.weight", &err);
+    if (!rh.ok()) return false;
+    const int64_t rb = gx::row_bytes(rh.type, rh.ne0);
+    if (rb <= 0 || rh.ne0 != gx::dsv41::Dsv41_TP2_Spec::kEmbd || rh.ne1 <= 0) {
+        err = "dsv41 output.weight row shape";
+        return false;
+    }
+    const gx::RuntimeVocabLayout vlay{(int)rh.ne1, gx::ActiveSpec::kTP};
+    const int64_t r0 = vlay.row_begin(rank);
+    const int64_t rc = vlay.row_count(rank);
+    g.head_type     = rh.type;
+    g.runtime_vocab = (int32_t)rh.ne1;
+    g.vocab_layout  = vlay;
+    g.head_row_off  = (int32_t)r0;
+    g.head_row_cnt  = (int32_t)rc;
+    g.head_rows_loc = (int)rc;
+    g.head_rows     = copy_slice(rh, r0 * rb, rc * rb);
+
+    // Final output_norm [5120] (NO hc_head in DeepSeek-V4.1 Single-Pass mHC!)
+    Ref ron = ref(ss, "output_norm.weight", &err);
+    if (!ron.ok()) return false;
+    g.output_norm = elems_f32(ron, 0, gx::dsv41::Dsv41_TP2_Spec::kEmbd);
+
+    // Record lazy NVMe Engram shard path/offset without mapping/allocating 103-195 GiB!
+    for (int si = 0; si < ss.n; ++si) {
+        if (!ss.s[si]) continue;
+        const auto& gf = ss.s[si]->gguf();
+        for (const auto& t : gf.tensors) {
+            if (t.name == "per_layer_token_embd.weight") {
+                g.dsv41_engram_shard_path = gf.path;
+                g.dsv41_engram_file_off   = gf.data_offset + t.offset;
+                g.dsv41_engram_type       = t.type;
+                break;
+            }
+        }
+        if (!g.dsv41_engram_shard_path.empty()) break;
+    }
+    return err.empty();
+}
+
 inline bool load_global(const ShardSet& ss, int rank, GlobalBlob& g, std::string& err) {
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        return load_nemochonk_global(ss, rank, g, err);
+    } else if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        return load_dsv41_global(ss, rank, g, err);
+    } else if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kHy41Flash) {
+        // Validate general.architecture == "hy_v4_flash" when present in shard 0 GGUF KV
+        if (ss.n > 0 && ss.s[0] != nullptr) {
+            const gx::GgufValue* va = ss.s[0]->gguf().find("general.architecture");
+            if (va != nullptr && va->kind == gx::GgufValue::kString && va->s != "hy_v4_flash") {
+                err = "expected general.architecture=hy_v4_flash, got " + va->s;
+                return false;
+            }
+        }
+        Ref rh = ref(ss, "output.weight", &err);
+        if (!rh.ok()) return false;
+        const int64_t rb = gx::row_bytes(rh.type, rh.ne0);
+        if (rb <= 0 || rh.ne0 != kEmbd) { err = "hy41 output.weight row shape"; return false; }
+        const int64_t n_vocab = rh.ne1;
+        const gx::RuntimeVocabLayout vlay{(int)n_vocab, gx::ActiveSpec::kTP};
+        g.head_type     = rh.type;
+        g.runtime_vocab = (int32_t)n_vocab;
+        g.vocab_layout  = vlay;
+        g.head_row_off  = (int32_t)vlay.row_begin(rank);
+        g.head_row_cnt  = (int32_t)vlay.row_count(rank);
+        g.head_rows_loc = (int)vlay.row_count(rank);
+        g.head_rows     = copy_slice(rh, (int64_t)vlay.row_begin(rank) * rb, (int64_t)vlay.row_count(rank) * rb);
+        return err.empty();
+    } else {
     Ref rh = ref(ss, "output.weight", &err);
     if (!rh.ok()) return false;
     const int64_t rb = gx::row_bytes(rh.type, rh.ne0);
     if (rb <= 0 || rh.ne0 != kEmbd) { err = "output.weight row shape"; return false; }
     g.head_type = rh.type;
+#if GX_ACTIVE_IS_GLIMMER15
+    {
+        g.runtime_vocab = (int32_t)rh.ne1;
+        g.vocab_layout  = gx::RuntimeVocabLayout{g.runtime_vocab, gx::ActiveSpec::kTP};
+        if (!g.vocab_layout.valid()) { err = "invalid RuntimeVocabLayout for output.weight"; return false; }
+        const int64_t r_beg = g.vocab_layout.row_begin(rank);
+        const int64_t r_cnt = g.vocab_layout.row_count(rank);
+        g.head_row_off  = (int32_t)r_beg;
+        g.head_row_cnt  = (int32_t)r_cnt;
+        g.head_rows_loc = (int)r_cnt;
+        g.head_rows = copy_slice(rh, r_beg * rb, r_cnt * rb);
+        // CRITICAL Catch #2: output_norm.weight ALWAYS uses shift 0.0 (NEVER +1.0!).
+        Ref rn = ref(ss, "output_norm.weight", &err);
+        if (!rn.ok()) return false;
+        g.o_hc_norm = elems_f32(rn, 0, kEmbd);
+        g.o_hc_down.clear();
+        g.o_hc_up.clear();
+        // Optional NVFP4 output.scale (F32[1])
+        std::string dummy;
+        Ref rsc = ref(ss, "output.scale", &dummy);
+        g.head_tensor_scale = 1.0f;
+        if (rsc.ok() && rsc.bytes >= 4) {
+            float sc = 1.0f;
+            if (rsc.type == gx::kT_F32) std::memcpy(&sc, rsc.p, 4);
+            else if (rsc.type == gx::kT_F16) sc = gx::f16_to_f32(gx::u16_load(rsc.p));
+            else if (rsc.type == gx::kT_BF16) sc = gx::bf16_to_f32(gx::u16_load(rsc.p));
+            if (std::isfinite(sc) && sc != 0.0f) g.head_tensor_scale = sc;
+        }
+        return err.empty();
+    }
+#else
+    {
+    g.runtime_vocab = (int32_t)rh.ne1;
+    g.head_row_off = rank * kHeadRowsLoc;
+    g.head_row_cnt = kHeadRowsLoc;
+    g.head_rows_loc = kHeadRowsLoc;
+    g.vocab_layout  = gx::RuntimeVocabLayout{kNVocab, gx::ActiveSpec::kTP};
+    g.head_tensor_scale = 1.0f;
     g.head_rows = copy_slice(rh, (int64_t)rank * kHeadRowsLoc * rb, kHeadRowsLoc * rb);
     Ref rn = ref(ss, "output_hc_norm.weight", &err);
     Ref rd = ref(ss, "output_hc_down.weight", &err);
@@ -1086,6 +1989,9 @@ inline bool load_global(const ShardSet& ss, int rank, GlobalBlob& g, std::string
     g.o_hc_down = rows_bf16(rd, nullptr, kLR);
     g.o_hc_up = rows_bf16(ru, nullptr, kD);
     return err.empty();
+    }
+#endif
+    }  // else (!kNemoChonk95B)
 }
 
 // ---------------------------------------------------------------- host self-check
@@ -1137,6 +2043,277 @@ inline void q2soa_dequant_row(const uint8_t* mat, int64_t rows, int64_t cols,
             out[b * 64 + i * 4 + 3] = d * ((float)((q >> 6) & 3) - 1.0f);
         }
     }
+}
+
+// ============================================================================
+// Hy4.1-Flash ("hy_v4_flash") Per-Layer & Global Sharded Tensor Blobs
+// ============================================================================
+// Strictly additive for ModelFamily::kHy41Flash; zero impact on Qwen4 LayerBlob!
+struct Hy41LayerBlob {
+    int  layer        = 0;
+    bool is_sparse    = false;
+    bool is_moe       = false;
+    int  n_q_heads    = 32;  // 32 Sparse / 64 SWA (from ActiveSpec::q_heads_of(L))
+    int  loc_q_heads  = 16;  // 16 Sparse / 32 SWA on TP=2
+    int  engram_slot  = -1;  // 0..3 at [1,11,21,31], else -1
+
+    // iHC
+    std::vector<uint8_t> hc_attn_fn, hc_attn_base, hc_attn_scale;
+    std::vector<uint8_t> hc_ffn_fn, hc_ffn_base, hc_ffn_scale;
+    uint32_t t_hc_attn_fn = 0, t_hc_ffn_fn = 0;
+
+    // MLA
+    std::vector<uint8_t> attn_norm, wq_a, wq_a_norm, wq_b, wkv_a, wkv_a_norm;
+    std::vector<uint8_t> wk_b, wv_b, attn_gate, attn_sinks, wo, post_attn_norm;
+    uint32_t t_wq_a = 0, t_wq_b = 0, t_wkv_a = 0, t_wk_b = 0, t_wv_b = 0, t_attn_gate = 0, t_wo = 0;
+
+    // kpool=4 Indexer (12 Sparse layers only)
+    std::vector<uint8_t> idx_wk, idx_k_norm, idx_wq_b, idx_proj;
+    std::vector<uint8_t> comp_val, comp_gate, comp_ape, comp_norm;
+    uint32_t t_idx_wk = 0, t_idx_wq_b = 0, t_idx_proj = 0, t_comp_val = 0, t_comp_gate = 0;
+
+    // FFN (L0 Dense 13824 vs L1..41 LatentMoE)
+    std::vector<uint8_t> ffn_norm, post_ffw_norm;
+    std::vector<uint8_t> dense_gate, dense_up, dense_down;
+    uint32_t t_dense_gate = 0, t_dense_up = 0, t_dense_down = 0;
+
+    std::vector<uint8_t> router_w, exp_bias, routed_down, routed_up;
+    std::vector<uint8_t> sh_gate, sh_up, sh_down;
+    uint32_t t_router = 0, t_routed_down = 0, t_routed_up = 0;
+    uint32_t t_sh_gate = 0, t_sh_up = 0, t_sh_down = 0;
+
+    // 4x Engram fusion weights ([1, 11, 21, 31])
+    std::vector<uint8_t> engram_lookup_norm, engram_kv, engram_kv_b;
+    std::vector<uint8_t> engram_gate, engram_pre_gamma, engram_hc_scale;
+    uint32_t t_engram_kv = 0;
+};
+
+struct Hy41GlobalBlob {
+    std::vector<uint8_t> token_embd;
+    std::vector<uint8_t> output_w;
+    std::vector<uint8_t> output_norm;
+    std::vector<uint8_t> output_hc_fn;
+    std::vector<uint8_t> output_hc_base;
+    float    output_hc_scale = 1.0f;
+    uint32_t t_token_embd    = 0;
+    uint32_t t_output_w      = 0;
+    int      n_vocab         = 120832;
+    // Shard-2 Engram backing file info (never GPU-pinned; passed to EngramStore::init_nvme_direct)
+    std::string engram_shard_path;
+    uint64_t    engram_table_file_off = 0;
+    uint32_t    engram_ggml_type      = 20u; // GGML_TYPE_IQ4_NL default
+};
+
+inline bool load_hy41_global(const ShardSet& ss, int rank, Hy41GlobalBlob& g, std::string& err) {
+    if (ss.n > 0 && ss.s[0] != nullptr) {
+        const gx::GgufValue* va = ss.s[0]->gguf().find("general.architecture");
+        if (va != nullptr && va->kind == gx::GgufValue::kString && va->s != "hy_v4_flash") {
+            err = "load_hy41_global: expected general.architecture=hy_v4_flash, got " + va->s;
+            return false;
+        }
+    }
+    Ref re = ref(ss, "token_embd.weight", &err);
+    Ref ro = ref(ss, "output.weight", &err);
+    Ref rn = ref(ss, "output_norm.weight", &err);
+    Ref hf = ref(ss, "output_hc_fn.weight", &err);
+    Ref hb = ref(ss, "output_hc_base.weight", &err);
+    Ref hs = ref(ss, "output_hc_scale.weight", &err);
+    if (!re.ok() || !ro.ok() || !rn.ok() || !hf.ok() || !hb.ok() || !hs.ok()) return false;
+
+    g.n_vocab      = (int)ro.ne1;
+    g.t_token_embd = re.type;
+    g.t_output_w   = ro.type;
+    const gx::RuntimeVocabLayout vlay{g.n_vocab, gx::ActiveSpec::kTP};
+    const int64_t rb_o = gx::row_bytes(ro.type, ro.ne0);
+    if (rb_o <= 0) { err = "hy41 output.weight unsupported type"; return false; }
+
+    g.token_embd.assign(re.p, re.p + (size_t)re.bytes);
+    g.output_w      = copy_slice(ro, (int64_t)vlay.row_begin(rank) * rb_o, (int64_t)vlay.row_count(rank) * rb_o);
+    g.output_norm   = copy_f32_n(rn, 0, kEmbd);
+    g.output_hc_fn  = copy_f32_n(hf, 0, 4ll * kD);
+    g.output_hc_base = copy_f32_n(hb, 0, 4);
+    {
+        std::vector<uint8_t> sc = copy_f32_n(hs, 0, 1);
+        if (sc.size() == sizeof(float)) std::memcpy(&g.output_hc_scale, sc.data(), sizeof(float));
+    }
+
+    // Locate shard-2 `per_layer_token_embd.weight` without loading it into RAM/VRAM!
+    for (int i = 0; i < ss.n; ++i) {
+        const gx::Shard* sp = ss.s[i];
+        if (!sp) continue;
+        const gx::GgufTensor* pt = sp->find("per_layer_token_embd.weight");
+        if (pt != nullptr) {
+            g.engram_shard_path     = sp->path();
+            g.engram_table_file_off = sp->data_offset() + pt->offset;
+            g.engram_ggml_type      = pt->type;
+#if defined(__linux__)
+            if (sp->fd() >= 0) (void)::posix_fadvise(sp->fd(), 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            break;
+        }
+    }
+    return err.empty();
+}
+
+inline bool load_hy41_layer(const ShardSet& ss, int L, int rank, Hy41LayerBlob& b, std::string& err) {
+    if (L < 0 || L >= gx::Hy41FlashSpecT<2>::kLayers) {
+        err = "hy41 layer out of range (optional blk.42 MTP skipped)";
+        return false;
+    }
+    auto A = [&](const char* suf) -> Ref {
+        char nm[128];
+        std::snprintf(nm, sizeof nm, "blk.%d.%s", L, suf);
+        return ref(ss, nm, &err);
+    };
+    auto copy_all = [](const Ref& r, std::vector<uint8_t>& dst, uint32_t& ty) {
+        ty = r.type;
+        dst.assign(r.p, r.p + (size_t)r.bytes);
+    };
+
+    const bool sparse = gx::Hy41FlashSpecT<2>::is_sparse_layer(L);
+    const int  nH     = gx::Hy41FlashSpecT<2>::q_heads_of(L); // 32 Sparse / 64 SWA!
+    const int  tp     = gx::ActiveSpec::kTP;
+    const int  nH_loc = nH / tp;
+    b.layer       = L;
+    b.is_sparse   = sparse;
+    b.is_moe      = (L >= 1);
+    b.n_q_heads   = nH;
+    b.loc_q_heads = nH_loc;
+    b.engram_slot = gx::Hy41FlashSpecT<2>::engram_slot_of(L);
+
+    // iHC weights
+    Ref haf = A("hc_attn_fn.weight"), hab = A("hc_attn_base.weight"), has = A("hc_attn_scale.weight");
+    Ref hff = A("hc_ffn_fn.weight"),  hfb = A("hc_ffn_base.weight"),  hfs = A("hc_ffn_scale.weight");
+    if (!haf.ok() || !hab.ok() || !has.ok() || !hff.ok() || !hfb.ok() || !hfs.ok()) return false;
+    copy_all(haf, b.hc_attn_fn, b.t_hc_attn_fn);
+    b.hc_attn_base  = copy_f32_n(hab, 0, 8);
+    b.hc_attn_scale = copy_f32_n(has, 0, 2);
+    copy_all(hff, b.hc_ffn_fn, b.t_hc_ffn_fn);
+    b.hc_ffn_base   = copy_f32_n(hfb, 0, 8);
+    b.hc_ffn_scale  = copy_f32_n(hfs, 0, 2);
+
+    // MLA weights (32H Sparse -> 16H/card; 64H SWA -> 32H/card)
+    Ref an = A("attn_norm.weight"), qa = A("attn_q_a.weight"), qan = A("attn_q_a_norm.weight");
+    Ref qb = A("attn_q_b.weight"), kva = A("attn_kv_a_mqa.weight"), kvan = A("attn_kv_a_norm.weight");
+    Ref kb = A("attn_k_b.weight"), vb = A("attn_v_b.weight"), ag = A("attn_gate.weight");
+    Ref sk = A("attn_sinks.weight"), wo = A("attn_output.weight"), pan = A("post_attention_norm.weight");
+    if (!an.ok() || !qa.ok() || !qan.ok() || !qb.ok() || !kva.ok() || !kvan.ok() ||
+        !kb.ok() || !vb.ok() || !ag.ok() || !sk.ok() || !wo.ok() || !pan.ok()) return false;
+
+    b.attn_norm      = copy_f32_n(an, 0, kEmbd);
+    copy_all(qa, b.wq_a, b.t_wq_a);
+    b.wq_a_norm      = copy_f32_n(qan, 0, 1024);
+    copy_all(kva, b.wkv_a, b.t_wkv_a);
+    b.wkv_a_norm     = copy_f32_n(kvan, 0, 512);
+    b.post_attn_norm = copy_f32_n(pan, 0, kEmbd);
+
+    const int64_t rb_qb = gx::row_bytes(qb.type, qb.ne0);
+    const int64_t rb_ag = gx::row_bytes(ag.type, ag.ne0);
+    const int64_t h_qb_rows = (int64_t)nH_loc * 256;
+    b.t_wq_b      = qb.type;
+    b.wq_b        = copy_slice(qb, (int64_t)rank * h_qb_rows * rb_qb, h_qb_rows * rb_qb);
+    b.t_attn_gate = ag.type;
+    b.attn_gate   = copy_slice(ag, (int64_t)rank * h_qb_rows * rb_ag, h_qb_rows * rb_ag);
+    b.attn_sinks  = copy_f32_n(sk, (int64_t)rank * nH_loc, nH_loc);
+
+    const int64_t kb_per_h = (int64_t)kb.bytes / nH;
+    const int64_t vb_per_h = (int64_t)vb.bytes / nH;
+    b.t_wk_b = kb.type;
+    b.wk_b   = copy_slice(kb, (int64_t)rank * nH_loc * kb_per_h, (int64_t)nH_loc * kb_per_h);
+    b.t_wv_b = vb.type;
+    b.wv_b   = copy_slice(vb, (int64_t)rank * nH_loc * vb_per_h, (int64_t)nH_loc * vb_per_h);
+
+    // attn_output K-split across TP ranks (1 FP32 AR -> post_attention_norm)
+    b.t_wo = wo.type;
+    if (tp == 1) {
+        b.wo.assign(wo.p, wo.p + (size_t)wo.bytes);
+    } else {
+        const int64_t full_rb = gx::row_bytes(wo.type, wo.ne0);
+        const int64_t half_rb = full_rb / 2;
+        b.wo.resize((size_t)wo.ne1 * (size_t)half_rb);
+        for (int64_t row = 0; row < wo.ne1; ++row) {
+            std::memcpy(b.wo.data() + (size_t)row * (size_t)half_rb,
+                        wo.p + (size_t)row * (size_t)full_rb + (size_t)rank * (size_t)half_rb,
+                        (size_t)half_rb);
+        }
+    }
+
+    // 12 Sparse MLA layers: replicated kpool=4 gated indexer
+    if (sparse) {
+        Ref ik = A("indexer.attn_k.weight"), ikn = A("indexer.k_norm.weight");
+        Ref iq = A("indexer.attn_q_b.weight"), ip = A("indexer.proj.weight");
+        Ref cv = A("indexer_compressor_value.weight"), cg = A("indexer_compressor_gate.weight");
+        Ref ca = A("indexer_compressor_ape.weight"), cn = A("indexer_compressor_norm.weight");
+        if (!ik.ok() || !ikn.ok() || !iq.ok() || !ip.ok() ||
+            !cv.ok() || !cg.ok() || !ca.ok() || !cn.ok()) return false;
+        copy_all(ik, b.idx_wk, b.t_idx_wk);
+        b.idx_k_norm = copy_f32_n(ikn, 0, 128);
+        copy_all(iq, b.idx_wq_b, b.t_idx_wq_b);
+        copy_all(ip, b.idx_proj, b.t_idx_proj);
+        copy_all(cv, b.comp_val, b.t_comp_val);
+        copy_all(cg, b.comp_gate, b.t_comp_gate);
+        b.comp_ape  = copy_f32_n(ca, 0, 4 * 128);
+        b.comp_norm = copy_f32_n(cn, 0, 128);
+    }
+
+    // FFN norms
+    Ref fn = A("ffn_norm.weight"), pfn = A("post_ffw_norm.weight");
+    if (!fn.ok() || !pfn.ok()) return false;
+    b.ffn_norm      = copy_f32_n(fn, 0, kEmbd);
+    b.post_ffw_norm = copy_f32_n(pfn, 0, kEmbd);
+
+    if (!b.is_moe) {
+        // L=0 Dense 13824 (row-split gate/up, K-split down, UNCLAMPED SwiGLU)
+        Ref dg = A("ffn_gate.weight"), du = A("ffn_up.weight"), dd = A("ffn_down.weight");
+        if (!dg.ok() || !du.ok() || !dd.ok()) return false;
+        const int64_t loc_d = 13824 / tp;
+        const int64_t rbg = gx::row_bytes(dg.type, dg.ne0);
+        const int64_t rbu = gx::row_bytes(du.type, du.ne0);
+        b.t_dense_gate = dg.type;
+        b.dense_gate   = copy_slice(dg, (int64_t)rank * loc_d * rbg, loc_d * rbg);
+        b.t_dense_up   = du.type;
+        b.dense_up     = copy_slice(du, (int64_t)rank * loc_d * rbu, loc_d * rbu);
+        b.t_dense_down = dd.type;
+        if (tp == 1) {
+            b.dense_down.assign(dd.p, dd.p + (size_t)dd.bytes);
+        } else {
+            const int64_t full_rb = gx::row_bytes(dd.type, dd.ne0);
+            const int64_t half_rb = full_rb / 2;
+            b.dense_down.resize((size_t)dd.ne1 * (size_t)half_rb);
+            for (int64_t row = 0; row < dd.ne1; ++row) {
+                std::memcpy(b.dense_down.data() + (size_t)row * (size_t)half_rb,
+                            dd.p + (size_t)row * (size_t)full_rb + (size_t)rank * (size_t)half_rb,
+                            (size_t)half_rb);
+            }
+        }
+    } else {
+        // L=1..41 LatentMoE (routed experts loaded via expert_pool_both skipping L=0!)
+        Ref rw = A("ffn_gate_inp.weight"), eb = A("exp_probs_b.bias");
+        Ref rd = A("ffn_routed_down.weight"), ru = A("ffn_routed_up.weight");
+        Ref sg = A("ffn_gate_shexp.weight"), su = A("ffn_up_shexp.weight"), sd = A("ffn_down_shexp.weight");
+        if (!rw.ok() || !eb.ok() || !rd.ok() || !ru.ok() || !sg.ok() || !su.ok() || !sd.ok()) return false;
+        copy_all(rw, b.router_w, b.t_router);
+        b.exp_bias = copy_f32_n(eb, 0, 512);
+        copy_all(rd, b.routed_down, b.t_routed_down);
+        copy_all(ru, b.routed_up, b.t_routed_up);
+        copy_all(sg, b.sh_gate, b.t_sh_gate);
+        copy_all(su, b.sh_up, b.t_sh_up);
+        copy_all(sd, b.sh_down, b.t_sh_down);
+    }
+
+    // 4x No-Conv Engram fusion weights at 0-based [1, 11, 21, 31]
+    if (b.engram_slot >= 0) {
+        Ref eln = A("engram_lookup_norm.weight"), ekv = A("engram_kv.weight"), ekvb = A("engram_kv_b.weight");
+        Ref eg  = A("engram_gate.weight"), epg = A("engram_pre_gamma.weight"), ehcs = A("engram_hc_scale.weight");
+        if (!eln.ok() || !ekv.ok() || !ekvb.ok() || !eg.ok() || !epg.ok() || !ehcs.ok()) return false;
+        b.engram_lookup_norm = copy_f32_n(eln, 0, 16 * 96);
+        copy_all(ekv, b.engram_kv, b.t_engram_kv);
+        b.engram_kv_b        = copy_f32_n(ekvb, 0, 5ll * kEmbd);
+        b.engram_gate        = copy_f32_n(eg, 0, 4ll * kEmbd);
+        b.engram_pre_gamma   = copy_f32_n(epg, 0, kEmbd);
+        b.engram_hc_scale    = copy_f32_n(ehcs, 0, 4ll * kEmbd);
+    }
+    return err.empty();
 }
 
 }  // namespace tp2

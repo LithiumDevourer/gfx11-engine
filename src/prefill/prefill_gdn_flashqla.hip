@@ -38,7 +38,8 @@ static constexpr int kKOff   = kQKH * 128;
 static constexpr int kVOff   = 2 * kQKH * 128;
 static constexpr int kQkvW   = gx::ActiveSpec::kGdnQkvLoc;    // 5120 (QFN), 4096 (35B TP2), 8192 (35B TP1)
 static constexpr int kGateW  = gx::ActiveSpec::kGdnGateLoc;   // 3072 (QFN), 2048 (35B TP2), 4096 (35B TP1)
-static_assert(kVH <= 32, "k_gdn_fql_warmup_plan assumes kVH <= 32");
+static constexpr int kWarmupThr = (kVH <= 32) ? 32 : 64;
+static_assert(kVH <= 64, "k_gdn_fql_warmup_plan assumes kVH <= 64");
 static constexpr float kEps  = 1e-6f;
 static constexpr int kMaxP   = 8;
 
@@ -302,10 +303,10 @@ k_gdn_fql_prep(const float* __restrict__ y,
 // Stage 2a: Backward Decay Scan (FlashQLA get_warmup_chunks, threshold = -10.0)
 // Grid: P - 1 blocks, Block: 32 threads (1 wave32, lane < kVH = 24)
 // ============================================================================
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(kWarmupThr)
 k_gdn_fql_warmup_plan(PfGdnFql G, int nchunks, int P, float threshold) {
     const int p  = (int)blockIdx.x;    // 0 .. P-2
-    const int lv = (int)threadIdx.x;   // 0 .. 31
+    const int lv = (int)threadIdx.x;   // 0 .. kWarmupThr-1
     if (lv >= kVH) return;
 
     int c0, c1;
@@ -775,7 +776,7 @@ static inline void pf_gdn_fql_launch(const PfGdnFql& G,
     const int P = pf_gdn_fql_choose_P(nchunks, G.P_max, P_override);
     k_gdn_fql_prep<<<dim3((unsigned)nchunks, kVH), 128, 0, s>>>(y, ab, G, C, nchunks);
     if (P > 1) {
-        k_gdn_fql_warmup_plan<<<(unsigned)(P - 1), 32, 0, s>>>(G, nchunks, P, threshold);
+        k_gdn_fql_warmup_plan<<<(unsigned)(P - 1), kWarmupThr, 0, s>>>(G, nchunks, P, threshold);
         k_gdn_fql_prepare_h<<<dim3(kVH, 4, (unsigned)(2 * (P - 1))), 128, 0, s>>>(
             G, ssm_st, C, nchunks, P);
         k_gdn_fql_correct_h0<<<dim3(kVH, 4), 128, 0, s>>>(G, ssm_st, P);

@@ -19,7 +19,7 @@
 
 namespace burst_ex {
 
-static constexpr int kBurstMaxT = (gx::ActiveSpec::kEmbd <= 2048) ? 128 : 64;
+static constexpr int kBurstMaxT = gx::ActiveSpec::kBurstMaxT;
 
 static inline bool burst_env_enabled() {
     static const bool on = []() {
@@ -145,6 +145,7 @@ struct BurstHost {
 struct BurstCtx {
     BurstCard c[2];
     BurstHost h;
+    gx::v04::w4::V04BurstArena<gx::ActiveSpec> v04_ar[2];  // Lazy TP=2 single-pass AR ring (0 B idle)
     bool ready = false;
     int  maxt = 0;
 };
@@ -187,10 +188,78 @@ static inline void burst_host_free(BurstHost& H) {
 }
 
 static inline void burst_free(BurstCtx& C) {
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) C.v04_ar[r].free_arena();
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) burst_card_free(C.c[r]);
     burst_host_free(C.h);
     C.ready = false;
     C.maxt = 0;
+}
+
+// v0.4.0 Stage W4: Lazy TP=2 single-pass AR bounce ring (0 B VRAM on TP=1, 64 B/card on TP=2;
+// reuses BurstCard active buffers directly with zero duplicate VRAM).
+static inline bool burst_v04_ar_ensure(BurstCtx& C, const int devs[2]) {
+    if constexpr (gx::ActiveSpec::kTP <= 1) {
+        (void)C; (void)devs;
+        return true;
+    } else {
+        const size_t need_stride = (size_t)C.maxt * (size_t)kEmbd;
+        if (C.v04_ar[0].ar_ready && C.v04_ar[1].ar_ready &&
+            C.v04_ar[0].ar_stride_f >= need_stride) {
+            return true;
+        }
+        C.v04_ar[0].free_arena();
+        C.v04_ar[1].free_arena();
+        auto& a0 = C.v04_ar[0];
+        auto& a1 = C.v04_ar[1];
+        a0.dev = devs[0];
+        a1.dev = devs[1];
+        a0.maxt = a1.maxt = C.maxt;
+        a0.ar_stride_f = a1.ar_stride_f = need_stride;
+        const size_t seq_b  = (size_t)gx::v04::w4::kV04ArMaxBlocks * sizeof(unsigned);
+        const size_t buf_b  = (size_t)gx::v04::w4::kV04ArSlots * need_stride * sizeof(float);
+        const size_t flag_b = (size_t)gx::v04::w4::kV04ArSlots *
+                              (size_t)gx::v04::w4::kV04ArFlagPerSlot * sizeof(unsigned);
+        const unsigned flg = hipHostMallocPortable | hipHostMallocMapped;
+        if (hipSetDevice(devs[0]) != hipSuccess) return false;
+        if (hipMalloc((void**)&a0.ar_bar_seq, seq_b) != hipSuccess) { a0.free_arena(); return false; }
+        (void)hipMemset(a0.ar_bar_seq, 0, seq_b);
+        for (int r = 0; r < 2; ++r) {
+            if (hipHostMalloc((void**)&a0.h_ar_buf[r], buf_b, flg) != hipSuccess ||
+                hipHostMalloc((void**)&a0.h_ar_flag[r], flag_b, flg) != hipSuccess) {
+                a0.free_arena();
+                return false;
+            }
+            std::memset(a0.h_ar_buf[r], 0, buf_b);
+            std::memset(a0.h_ar_flag[r], 0, flag_b);
+        }
+        if (hipHostGetDevicePointer((void**)&a0.ar_binbox_self, a0.h_ar_buf[0], 0) != hipSuccess ||
+            hipHostGetDevicePointer((void**)&a0.ar_binbox_peer, a0.h_ar_buf[1], 0) != hipSuccess ||
+            hipHostGetDevicePointer((void**)&a0.ar_bflag_self, a0.h_ar_flag[0], 0) != hipSuccess ||
+            hipHostGetDevicePointer((void**)&a0.ar_bflag_peer, a0.h_ar_flag[1], 0) != hipSuccess) {
+            a0.free_arena();
+            return false;
+        }
+        a0.ar_owns_host = true;
+        a0.ar_ready = true;
+        a0.vram_bytes_ = seq_b;
+        a0.host_bytes_ = 2u * (buf_b + flag_b);
+
+        if (hipSetDevice(devs[1]) != hipSuccess) { a0.free_arena(); return false; }
+        if (hipMalloc((void**)&a1.ar_bar_seq, seq_b) != hipSuccess) {
+            a1.free_arena(); a0.free_arena(); return false;
+        }
+        (void)hipMemset(a1.ar_bar_seq, 0, seq_b);
+        if (hipHostGetDevicePointer((void**)&a1.ar_binbox_self, a0.h_ar_buf[1], 0) != hipSuccess ||
+            hipHostGetDevicePointer((void**)&a1.ar_binbox_peer, a0.h_ar_buf[0], 0) != hipSuccess ||
+            hipHostGetDevicePointer((void**)&a1.ar_bflag_self, a0.h_ar_flag[1], 0) != hipSuccess ||
+            hipHostGetDevicePointer((void**)&a1.ar_bflag_peer, a0.h_ar_flag[0], 0) != hipSuccess) {
+            a1.free_arena(); a0.free_arena(); return false;
+        }
+        a1.ar_owns_host = false;
+        a1.ar_ready = true;
+        a1.vram_bytes_ = seq_b;
+        return true;
+    }
 }
 
 static inline bool burst_card_alloc(BurstCard& B, int dev, int maxt, int df2_n_taps, bool allow_rb_vram) {
@@ -395,10 +464,9 @@ __global__ void __launch_bounds__(64, 8)
 k_burst_pack_ab(const float* __restrict__ bo_t, float* __restrict__ ab_L) {
     GX_KACQ();
     static constexpr int kVH = Spec::kLocVHeads;
-    static_assert(2 * kVH <= 64, "k_burst_pack_ab expects 2 * kLocVHeads <= 64");
+    static_assert(2 * kVH <= 128, "k_burst_pack_ab expects 2 * kLocVHeads <= 128");
     const int t = (int)blockIdx.x;
-    const int i = (int)threadIdx.x;
-    if (i < 2 * kVH) {
+    for (int i = (int)threadIdx.x; i < 2 * kVH; i += 64) {
         ab_L[(size_t)t * (size_t)(2 * kVH) + (size_t)i] =
             bo_t[(size_t)t * (size_t)Spec::kEmbd + (size_t)i];
     }
@@ -646,15 +714,15 @@ k_burst_moe_plan(int T, const int* __restrict__ local_e, const int* __restrict__
     GX_KACQ();
     static constexpr int kLE = Spec::kLocExp;
     static constexpr int kTK = Spec::kTopK;
-    static_assert(kLE <= 256, "k_burst_moe_plan expects kLocExp <= 256");
+    static_assert(kLE <= 512, "k_burst_moe_plan expects kLocExp <= 512");
 
-    __shared__ int sh_cnt[256];
-    __shared__ int sh_off[256];
+    __shared__ int sh_cnt[kLE];
+    __shared__ int sh_off[kLE];
     __shared__ uint8_t sh_nl[kBurstMaxT];
     __shared__ int16_t sh_le[kBurstMaxT * kTK];
 
     const int tid = (int)threadIdx.x;
-    sh_cnt[tid] = 0;
+    for (int i = tid; i < kLE; i += 256) sh_cnt[i] = 0;
     if (tid < T) sh_nl[tid] = (uint8_t)nl[tid];
     const int tot_slots = T * kTK;
     for (int idx = tid; idx < tot_slots; idx += 256) {
@@ -695,17 +763,18 @@ k_burst_moe_plan(int T, const int* __restrict__ local_e, const int* __restrict__
     }
     __syncthreads();
 
-    if (tid < kLE && sh_cnt[tid] > 0) {
-        const int li = tid;
-        int pos = sh_off[li];
-        for (int t = 0; t < T; ++t) {
-            const int n = (int)sh_nl[t];
-            const int base = t * kTK;
-            for (int j = 0; j < n; ++j) {
-                if ((int)sh_le[base + j] == li) {
-                    csr_tok[pos]  = t;
-                    csr_slot[pos] = j;
-                    ++pos;
+    for (int li = tid; li < kLE; li += 256) {
+        if (sh_cnt[li] > 0) {
+            int pos = sh_off[li];
+            for (int t = 0; t < T; ++t) {
+                const int n = (int)sh_nl[t];
+                const int base = t * kTK;
+                for (int j = 0; j < n; ++j) {
+                    if ((int)sh_le[base + j] == li) {
+                        csr_tok[pos]  = t;
+                        csr_slot[pos] = j;
+                        ++pos;
+                    }
                 }
             }
         }
@@ -1163,10 +1232,12 @@ static inline void burst_bind_layer_args(Args& Q, const BatchSpace& S0, const La
     Q.lay = lay_dev + L;
     Q.conv_st = conv_base + (int64_t)L * kGdnQkvLoc * 4;
     Q.ssm_st = Q.gdn_i8 ? ssm_base : (ssm_base + (int64_t)L * kLocVHeads * 128 * 128);
-    Q.kc = kc_base + (int64_t)(L >> 2) * kKvSlotElems;
-    Q.vc = vc_base + (int64_t)(L >> 2) * kKvSlotElems;
+    const int gkv_slot = gx::ActiveSpec::global_kv_slot(L);
+    const int64_t ql_l = (gkv_slot >= 0) ? (int64_t)gkv_slot : 0ll;
+    Q.kc = kc_base + ql_l * kKvSlotElems;
+    Q.vc = vc_base + ql_l * kKvSlotElems;
     if (Q.kv_i8 && Q_kv_has_pager(Q)) {
-        const int64_t ql = (int64_t)(L >> 2);
+        const int64_t ql = ql_l;
         const int64_t kcs = (int64_t)kv_code_stride(Q.kv_i8);
         const int64_t ksh = (int64_t)kv_sc_halves(Q.kv_i8);
         const int64_t pl = ql * (int64_t)Q.kv_pager.vram_pages * 8 * (int64_t)kLocKvHeads;
@@ -1181,8 +1252,8 @@ static inline void burst_bind_layer_args(Args& Q, const BatchSpace& S0, const La
         Q.qsa_layer = (int)ql;
         Q.k8h = nullptr; Q.v8h = nullptr; Q.ksh = nullptr; Q.vsh = nullptr;
     } else if (Q.kv_i8) {
-        const int64_t sl = (int64_t)(L >> 2) * (int64_t)Q.kv_res * (int64_t)kLocKvHeads;
-        const int64_t hl = (int64_t)(L >> 2) * (int64_t)(Q.kv_max - Q.kv_res) * (int64_t)kLocKvHeads;
+        const int64_t sl = ql_l * (int64_t)Q.kv_res * (int64_t)kLocKvHeads;
+        const int64_t hl = ql_l * (int64_t)(Q.kv_max - Q.kv_res) * (int64_t)kLocKvHeads;
         const int64_t kcs = (int64_t)kv_code_stride(Q.kv_i8);
         const int64_t ksh = (int64_t)kv_sc_halves(Q.kv_i8);
         Q.k8 = S0.aux_k8 + sl * kcs;
@@ -1195,7 +1266,7 @@ static inline void burst_bind_layer_args(Args& Q, const BatchSpace& S0, const La
         Q.vsh = S0.aux_vsh ? S0.aux_vsh + hl * ksh : nullptr;
     }
     if (Q.idx_pool != nullptr) {
-        const int64_t isl = (int64_t)(L >> 2);
+        const int64_t isl = ql_l;
         Q.idx_pool = S0.aux_ip + isl * (int64_t)(Q.idx_blocks + 1) * 128;
         Q.idx_dead = S0.aux_id + isl * 128;
         Q.idx_tail = S0.aux_it + isl * 3 * 128;
@@ -1402,7 +1473,9 @@ k_burst_hc_up_mix_q8(const float* __restrict__ lo_t, const void* __restrict__ ma
 
 static inline bool launch_burst_hc_read_q8(const Args& P_L, const BurstCard& B, const LayerAddr& A,
                                            int site, int T, hipStream_t st, bool* out_has_q8) {
-    if constexpr (gx::ActiveSpec::kTP > 1) {
+    if constexpr (gx::ActiveSpec::kTP > 1 ||
+                  gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  gx::ActiveSpec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
         (void)P_L; (void)B; (void)A; (void)site; (void)T; (void)st; (void)out_has_q8;
         return false;
     } else {
@@ -1981,7 +2054,7 @@ static inline BurstPhase0Meta burst_layer_phase0_pre_ar(
 
     // 5. Attention core (QSA vs GDN)
     if (is_qsa) {
-        const int isl = L / gx::ActiveSpec::kQsaInterval;
+        const int isl = gx::ActiveSpec::global_kv_slot(L);
         float* idx_ktmp_L = B.idx_ktmp_t + (size_t)isl * (size_t)B.maxt * 128u;
         if (Q_kv_paged(P_L)) {
             const bool has_idx_p1 = (A.idx_on != 0 && P_L.idx_pool != nullptr);
@@ -2046,7 +2119,7 @@ static inline BurstPhase0Meta burst_layer_phase0_pre_ar(
                         } else {
 #define GX_BP1_IDXSC(N)                                                                              \
     case N:                                                                                          \
-        if constexpr (kMaxT >= (N)) {                                                                \
+        if constexpr (kMaxT >= (N) && gx::ActiveSpec::kIdxHeads == 4 && gx::ActiveSpec::kIdxDim == 128) { \
             d1_batch::k_idx_score_fast_b<gx::ActiveSpec, N><<<g_sc, 128, 0, st>>>(                   \
                 P_L.idx_pool, P_L.idx_dead, sv.idx_q_t, nbmax, sv.pos, S0.aux_isc);                  \
         }                                                                                            \
@@ -2126,24 +2199,28 @@ static inline BurstPhase0Meta burst_layer_phase0_pre_ar(
                         if (!s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
                                 P_L, subT, qg_sub, pos_sub, sel_sub, nsel_sub, has_idx_p1 ? 2056 : 0,
                                 S0.qsa_part_b, ao_f_sub, ao_q8_sub, st)) {
-                            if (has_idx_p1) {
-                                dim3 sq(kLocQHeads, kQsaSplits, subT);
-                                if (w6c_idx::w6c_mask() & 8)
-                                    w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
-                                        P_L, qg_sub, pos_sub, sel_sub, nsel_sub, S0.qsa_part_b);
-                                else
-                                    d1_batch::k_qsa_attn_split_sparse_b<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
-                                        P_L, qg_sub, pos_sub, sel_sub, nsel_sub, S0.qsa_part_b);
-                                d1_batch::k_qsa_attn_merge_d1<gx::ActiveSpec><<<dim3(kLocQHeads, subT), kHeadDim, 0, st>>>(
-                                    S0.qsa_part_b, qg_sub, ao_f_sub, ao_q8_sub);
+                            if constexpr (gx::ActiveSpec::kQsaHeadDim == 256) {
+                                if (has_idx_p1) {
+                                    dim3 sq(kLocQHeads, kQsaSplits, subT);
+                                    if (w6c_idx::w6c_mask() & 8)
+                                        w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
+                                            P_L, qg_sub, pos_sub, sel_sub, nsel_sub, S0.qsa_part_b);
+                                    else
+                                        d1_batch::k_qsa_attn_split_sparse_b<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
+                                            P_L, qg_sub, pos_sub, sel_sub, nsel_sub, S0.qsa_part_b);
+                                    d1_batch::k_qsa_attn_merge_d1<gx::ActiveSpec><<<dim3(kLocQHeads, subT), kHeadDim, 0, st>>>(
+                                        S0.qsa_part_b, qg_sub, ao_f_sub, ao_q8_sub);
+                                } else {
+                                    all_aoq8 = false;
+                                    for (int k = 0; k < subT; ++k) {
+                                        Args Q = batch_args(P_L, sv, lt0 + k);
+                                        dim3 sq(kLocQHeads, kQsaSplits);
+                                        k_qsa_attn_split<<<sq, 256, kQsaTile * (int)sizeof(float), st>>>(Q);
+                                        k_qsa_attn_merge<<<kLocQHeads, 256, 0, st>>>(Q);
+                                    }
+                                }
                             } else {
                                 all_aoq8 = false;
-                                for (int k = 0; k < subT; ++k) {
-                                    Args Q = batch_args(P_L, sv, lt0 + k);
-                                    dim3 sq(kLocQHeads, kQsaSplits);
-                                    k_qsa_attn_split<<<sq, 256, kQsaTile * (int)sizeof(float), st>>>(Q);
-                                    k_qsa_attn_merge<<<kLocQHeads, 256, 0, st>>>(Q);
-                                }
                             }
                         }
                     }
@@ -2289,7 +2366,7 @@ static inline BurstPhase0Meta burst_layer_phase0_pre_ar(
                 BatchSpace sv = burst_slice_view(B, S0, s0);
 #define GX_B_IDXSC(N)                                                                                \
     case N:                                                                                          \
-        if constexpr (kMaxT >= (N)) {                                                                \
+        if constexpr (kMaxT >= (N) && gx::ActiveSpec::kIdxHeads == 4 && gx::ActiveSpec::kIdxDim == 128) { \
             d1_batch::k_idx_score_fast_b<gx::ActiveSpec, N><<<g_sc, 128, 0, st>>>(                   \
                 P_L.idx_pool, P_L.idx_dead, sv.idx_q_t, nbmax, sv.pos, S0.aux_isc);                  \
         }                                                                                            \
@@ -2314,15 +2391,17 @@ static inline BurstPhase0Meta burst_layer_phase0_pre_ar(
                 if (!s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
                         P_L, cT, sv.qg, sv.pos, sel_base, sv.idx_nsel_t, 2056,
                         S0.qsa_part_b, sv.attn_o, ao_sl, st)) {
-                    dim3 sq(kLocQHeads, kQsaSplits, cT);
-                    if (w6c_idx::w6c_mask() & 8)
-                        w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
-                            P_L, sv.qg, sv.pos, sel_base, sv.idx_nsel_t, S0.qsa_part_b);
-                    else
-                        d1_batch::k_qsa_attn_split_sparse_b<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
-                            P_L, sv.qg, sv.pos, sel_base, sv.idx_nsel_t, S0.qsa_part_b);
-                    d1_batch::k_qsa_attn_merge_d1<gx::ActiveSpec><<<dim3(kLocQHeads, cT), kHeadDim, 0, st>>>(
-                        S0.qsa_part_b, sv.qg, sv.attn_o, ao_sl);
+                    if constexpr (gx::ActiveSpec::kQsaHeadDim == 256) {
+                        dim3 sq(kLocQHeads, kQsaSplits, cT);
+                        if (w6c_idx::w6c_mask() & 8)
+                            w6c_idx::k_qsa_attn_split_sparse_w6c<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
+                                P_L, sv.qg, sv.pos, sel_base, sv.idx_nsel_t, S0.qsa_part_b);
+                        else
+                            d1_batch::k_qsa_attn_split_sparse_b<gx::ActiveSpec><<<sq, kHeadDim, kQsaTile * (int)sizeof(float), st>>>(
+                                P_L, sv.qg, sv.pos, sel_base, sv.idx_nsel_t, S0.qsa_part_b);
+                        d1_batch::k_qsa_attn_merge_d1<gx::ActiveSpec><<<dim3(kLocQHeads, cT), kHeadDim, 0, st>>>(
+                            S0.qsa_part_b, sv.qg, sv.attn_o, ao_sl);
+                    }
                 }
             }
         } else {
@@ -2371,7 +2450,7 @@ static inline BurstPhase0Meta burst_layer_phase0_pre_ar(
     }
 
     // GDN fast path: 1-pass qkv/gate/conv/ab -> ONE SINGLE `k_gdn_ssm_split8_s50` -> 1-pass ssmout!
-    const int gl = L - (L / gx::ActiveSpec::kQsaInterval);
+    const int gl = gx::ActiveSpec::recurrent_slot(L);
     float* qkv_L = B.qkv_t + (size_t)gl * (size_t)B.maxt * (size_t)kGdnQkvLoc;
     float* ab_L  = B.ab_t  + (size_t)gl * (size_t)B.maxt * (size_t)(2 * kLocVHeads);
     float* qkv_vram = B.rb_in_vram ? qkv_L : B.qkv;
@@ -2800,9 +2879,367 @@ static inline void burst_layer_phase1_ar_slice(
 
 // Single-launch per-state rollback for arbitrary accepted length 1 <= a <= B.maxt
 // directly invoking `d3_rb` kernels (which already accept runtime `a` and `maxt`!).
+static inline bool burst_v04_wmma_layer_supported(const LayerAddr& A, const Args& P0, int L) {
+    if (!gx::v04::w2::v04_w2_enabled() || P0.hc_quant != 8) return false;
+    if (!A.hc_norm[0] || !A.hc_inj[0] || !A.hc_down[0] || !A.hc_up[0]) return false;
+    if (!A.hc_norm[1] || !A.hc_inj[1] || !A.hc_down[1] || !A.hc_up[1]) return false;
+    auto mat_ok = [](const I8Mat& m, int64_t K) {
+        if (!m.q || !gx::v04::w2::v04_dm16_supported(m.dm16, K)) return false;
+        if (m.dm16 != 3 && m.dm16 != 7 && !m.dm) return false;
+        return true;
+    };
+    const bool is_qsa = (gx::ActiveSpec::global_kv_slot(L) >= 0);
+    if (is_qsa) {
+        if (!mat_ok(A.k8, kEmbd) || !mat_ok(A.v8, kEmbd) || !mat_ok(A.qg8, kEmbd) ||
+            !mat_ok(A.aout8, kQsaOutKLoc)) return false;
+        if (A.k8.dm16 != A.v8.dm16) return false;
+        if (A.idx_on && P0.idx_pool != nullptr && (!mat_ok(A.idxq8, kEmbd) || !mat_ok(A.idxk8, kEmbd)))
+            return false;
+    } else {
+        if (!mat_ok(A.qkv8, kEmbd) || !mat_ok(A.agate8, kEmbd) || !mat_ok(A.ssmout8, kGdnGateLoc))
+            return false;
+    }
+    if (!mat_ok(A.router8, kEmbd) || !mat_ok(A.shg8, kEmbd) || !mat_ok(A.shu8, kEmbd) ||
+        !mat_ok(A.shd8, kFfn) || A.shg8.dm16 != A.shu8.dm16) return false;
+    const int eff_gt = (A.ex_gb == 0) ? gx::v04::w3::kV04WtQ2SoA : (int)A.ex_gt;
+    const int eff_ut = (A.ex_gb == 0) ? gx::v04::w3::kV04WtQ2SoA : (int)A.ex_ut;
+    const int eff_dt = (A.ex_gb == 0) ? gx::v04::w3::kV04WtQ2SoA : (int)A.ex_dt;
+    if (eff_gt != eff_ut) return false;
+    if (gx::v04::w3::v04_w3_enabled()) {
+        return gx::v04::w3::v04_wt_f16_supported(eff_gt) && gx::v04::w3::v04_wt_f16_supported(eff_dt);
+    }
+    return burst_layer_supported(A);
+}
+
+// Unified single-pass v0.4.0 Stage W4 Phase-0 pre-AR (ZERO make_burst_slices() loops!).
+template <typename Spec = gx::ActiveSpec>
+static inline void burst_v04_wmma_phase0_pre_ar(
+        const Args& P_L, int T, const LayerAddr& A, int L, hipStream_t st,
+        const BurstCard& B, const BatchSpace& S0, bool lazy, int32_t mrope_delta) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)P_L; (void)T; (void)A; (void)L; (void)st; (void)B; (void)S0;
+        (void)lazy; (void)mrope_delta;
+        return;
+    } else {
+    const bool is_qsa = (gx::ActiveSpec::global_kv_slot(L) >= 0);
+
+    if (P_L.rank == 0 && B.df2_tap != nullptr && !P_L.df2_tap_block_input) {
+        for (int ti = 0; ti < P_L.df2_n_taps; ++ti) {
+            if (L == P_L.df2_tap_entry[ti]) {
+                k_df2_tap_hc_mean_b<<<dim3(grd(kEmbd >> 2, 256), (unsigned)T), 256, 0, st>>>(
+                    B.R, B.df2_tap, P_L.df2_n_taps, ti);
+                break;
+            }
+        }
+    }
+
+    if (L == gx::ActiveSpec::kPleLayer) {
+        for (int off = 0; off < T; off += kMaxT) {
+            const int cT = (T - off < kMaxT) ? (T - off) : kMaxT;
+            BatchSpace sv = burst_slice_view(B, S0, off);
+            if (!d1_batch::launch_ple_b<gx::ActiveSpec>(P_L, cT, sv, st)) {
+                Args Pt[kMaxT];
+                for (int t = 0; t < cT; ++t) {
+                    Pt[t] = batch_args(P_L, sv, t);
+                    tp2_ple(Pt[t], st);
+                    GXH(hipMemcpyAsync(sv.xn_t + (int64_t)t * kD, Pt[t].xn,
+                                       (size_t)kD * sizeof(float), hipMemcpyDeviceToDevice, st));
+                }
+            }
+        }
+    }
+
+    // 1. Single-pass Site-0 WMMA HC Read + BlockQ8_1 quant across ALL T tokens.
+    // On TP=2, burst_card_alloc skips B.hc_xn/B.rs_t to keep idle/legacy burst VRAM minimal;
+    // B.down_part ([T][kTopK][kEmbd]) is completely dead during Phase 0 and holds >= 8x the
+    // required HC scratch (`T * (8 * (kLR + kHc) + kHc)` floats) with 0 B extra VRAM!
+    static_assert((size_t)kTopK * (size_t)kEmbd >= (size_t)(8 * (kLR + kHc) + kHc),
+                  "B.down_part must hold v04 HC Read scratch + rs_t");
+    float* hc_scr = B.hc_xn ? B.hc_xn : B.down_part;
+    float* hc_rs  = B.rs_t  ? B.rs_t  : (B.down_part + (size_t)T * (size_t)(8 * (kLR + kHc)));
+    (void)gx::v04::w2::launch_v04_hc_read_wmma<gx::ActiveSpec>(
+        B.R, A, 0, T, hc_scr, B.mixed, B.mixed_q8, B.inject, hc_rs, st);
+
+    if (P_L.rank == 0 && B.df2_tap != nullptr && P_L.df2_tap_block_input) {
+        for (int ti = 0; ti < P_L.df2_n_taps; ++ti) {
+            if (L == P_L.df2_tap_entry[ti]) {
+                k_df2_tap_copy_b<<<dim3(grd(kEmbd >> 2, 256), (unsigned)T), 256, 0, st>>>(
+                    B.mixed, B.df2_tap, P_L.df2_n_taps, ti);
+                break;
+            }
+        }
+    }
+
+    if (is_qsa) {
+        const int qkv_rc = gx::v04::w2::launch_v04_qsa_qkv_wmma<gx::ActiveSpec>(
+            A, T, B.mixed_q8, B.mixed, B.qg, B.kv, st);
+        if (qkv_rc == 1) {
+            (void)gx::v04::w2::launch_v04_i8mat_wmma(
+                A.qg8, B.mixed_q8, B.mixed, B.qg, kQsaQLoc, kEmbd, kQsaQLoc, T, st);
+        }
+        gx::v04::w4::V04KvWriteDesc kv{};
+        kv.q_norm          = (const float*)A.q_norm;
+        kv.k_norm          = (const float*)A.k_norm;
+        kv.kc              = P_L.kc;
+        kv.vc              = P_L.vc;
+        kv.k8              = P_L.k8;
+        kv.v8              = P_L.v8;
+        kv.ks              = P_L.ks;
+        kv.vs              = P_L.vs;
+        kv.k8h             = P_L.k8h;
+        kv.v8h             = P_L.v8h;
+        kv.ksh             = P_L.ksh;
+        kv.vsh             = P_L.vsh;
+        kv.kv_page_slot    = P_L.kv_page_slot;
+        kv.kv_i8           = P_L.kv_i8;
+        kv.kv_res          = P_L.kv_res;
+        kv.max_pos_fp16    = kMaxPos;
+        kv.rank            = P_L.rank;
+        kv.mrope_delta     = mrope_delta;
+        kv.mrope_delta_dev = nullptr;
+        gx::v04::w4::launch_v04_burst_qsa_prep_mrope<gx::ActiveSpec>(kv, B.qg, B.kv, B.pos, T, st);
+
+        const bool dc_on = dc_box::active_for_qsa(P_L, A);
+        if (dc_on) {
+            int* dc_sel_t  = dc_box::sel_ptr(P_L.rank);
+            int* dc_nsel_t = dc_box::nsel_ptr(P_L.rank);
+            for (int off = 0; off < T; off += kMaxT) {
+                const int cT = (T - off < kMaxT) ? (T - off) : kMaxT;
+                dc_box::launch_update_batch<gx::ActiveSpec>(P_L, P_L.qsa_layer, B.pos + off, cT, st);
+                dc_box::launch_select_batch<gx::ActiveSpec>(
+                    P_L, P_L.qsa_layer, B.qg + (size_t)off * (size_t)kQsaQLoc, B.pos + off, cT,
+                    dc_sel_t, dc_nsel_t, dc_box::kSelStride, st);
+                (void)gx::v04::w2::launch_v04_qsa_wmma<gx::ActiveSpec>(
+                    P_L, cT, B.qg + (size_t)off * (size_t)kQsaQLoc, B.pos + off,
+                    dc_sel_t, dc_nsel_t, dc_box::kSelStride, S0.qsa_part_b,
+                    B.attn_o + (size_t)off * (size_t)kQsaOutKLoc,
+                    B.attn_o_q8 + (size_t)off * (size_t)(kQsaOutKLoc >> 5), st);
+            }
+        } else if (A.idx_on && P_L.idx_pool != nullptr) {
+            constexpr int qdim = gx::ActiveSpec::kIdxHeads * gx::ActiveSpec::kIdxDim;
+            constexpr int kdim = gx::ActiveSpec::kIdxDim;
+            const int isl = gx::ActiveSpec::global_kv_slot(L);
+            float* idx_ktmp_L = B.idx_ktmp_t + (size_t)isl * (size_t)B.maxt * (size_t)kdim;
+            float* ktmp_vram  = B.rb_in_vram ? idx_ktmp_L : B.idx_ktmp_cur;
+            (void)gx::v04::w2::launch_v04_i8mat_wmma(
+                A.idxq8, B.mixed_q8, B.mixed, B.idx_q_t, qdim, kEmbd, qdim, T, st);
+            (void)gx::v04::w2::launch_v04_i8mat_wmma(
+                A.idxk8, B.mixed_q8, B.mixed, ktmp_vram, kdim, kEmbd, kdim, T, st);
+            if (!B.rb_in_vram) {
+                const size_t n4 = ((size_t)T * (size_t)kdim) >> 2;
+                k_burst_copy_f4<<<grd((int)n4, 256), 256, 0, st>>>(idx_ktmp_L, ktmp_vram, n4);
+            }
+            d1_batch::k_idx_q_b<gx::ActiveSpec><<<dim3(gx::ActiveSpec::kIdxHeads, T), kdim, 0, st>>>(
+                B.idx_q_t, (const float*)A.idx_qn, B.pos);
+            d1_batch::k_idx_k_append_b<gx::ActiveSpec><<<1, kdim, 0, st>>>(
+                T, ktmp_vram, (const float*)A.idx_kn, P_L.idx_pool, P_L.idx_dead, P_L.idx_tail, B.pos);
+            const int nbmax = P_L.idx_blocks > 0 ? P_L.idx_blocks : 1;
+            const int sblk  = ((nbmax + 31) / 32 < 768) ? ((nbmax + 31) / 32) : 768;
+            const int g_sc  = sblk > 0 ? sblk : 1;
+            for (int off = 0; off < T; off += kMaxT) {
+                const int cT = (T - off < kMaxT) ? (T - off) : kMaxT;
+                int* sel_sl  = (int*)B.idx_sel_t + (size_t)off * 2056u;
+                int* nsel_sl = B.idx_nsel_t + off;
+                const float* iq_sl = B.idx_q_t + (size_t)off * (size_t)qdim;
+                if (cT == 1) {
+                    k_idx_score_fast<<<g_sc, 128, 0, st>>>(
+                        P_L.idx_pool, P_L.idx_dead, iq_sl, nbmax, B.pos + off, S0.aux_isc);
+                } else {
+#define GX_V04_IDXSC(N)                                                                             \
+    case N:                                                                                         \
+        if constexpr (kMaxT >= (N)) {                                                               \
+            d1_batch::k_idx_score_fast_b<gx::ActiveSpec, N><<<g_sc, 128, 0, st>>>(                  \
+                P_L.idx_pool, P_L.idx_dead, iq_sl, nbmax, B.pos + off, S0.aux_isc);                 \
+        }                                                                                           \
+        break
+                    switch (cT) {
+                        GX_V04_IDXSC(2);  GX_V04_IDXSC(3);  GX_V04_IDXSC(4);  GX_V04_IDXSC(5);
+                        GX_V04_IDXSC(6);  GX_V04_IDXSC(7);  GX_V04_IDXSC(8);  GX_V04_IDXSC(9);
+                        GX_V04_IDXSC(10); GX_V04_IDXSC(11); GX_V04_IDXSC(12); GX_V04_IDXSC(13);
+                        GX_V04_IDXSC(14); GX_V04_IDXSC(15); GX_V04_IDXSC(16);
+                    }
+#undef GX_V04_IDXSC
+                }
+                if (!w6c_idx::launch_idx_select_1blk<gx::ActiveSpec>(
+                        S0.aux_isc, nbmax, gx::ActiveSpec::kIdxWidth, B.pos + off,
+                        sel_sl, nsel_sl, cT, 2056, st)) {
+                    for (int lt = 0; lt < cT; ++lt) {
+                        w4f_prod::launch_idx_select_cd<gx::ActiveSpec>(
+                            S0.aux_isc + (size_t)lt * nbmax, nbmax, gx::ActiveSpec::kIdxWidth,
+                            B.pos + off + lt, sel_sl + (size_t)lt * 2056, nsel_sl + lt,
+                            P_L.errflag, st);
+                    }
+                }
+                (void)gx::v04::w2::launch_v04_qsa_wmma<gx::ActiveSpec>(
+                    P_L, cT, B.qg + (size_t)off * (size_t)kQsaQLoc, B.pos + off,
+                    sel_sl, nsel_sl, 2056, S0.qsa_part_b,
+                    B.attn_o + (size_t)off * (size_t)kQsaOutKLoc,
+                    B.attn_o_q8 + (size_t)off * (size_t)(kQsaOutKLoc >> 5), st);
+            }
+        } else {
+            // Reuses S0.qsa_part_b (0 B extra VRAM, 0 weight reloads; KV-cache bound)
+            for (int off = 0; off < T; off += kMaxT) {
+                const int cT = (T - off < kMaxT) ? (T - off) : kMaxT;
+                (void)gx::v04::w2::launch_v04_qsa_wmma<gx::ActiveSpec>(
+                    P_L, cT, B.qg + (size_t)off * (size_t)kQsaQLoc, B.pos + off,
+                    nullptr, nullptr, 0, S0.qsa_part_b,
+                    B.attn_o + (size_t)off * (size_t)kQsaOutKLoc,
+                    B.attn_o_q8 + (size_t)off * (size_t)(kQsaOutKLoc >> 5), st);
+            }
+        }
+        (void)gx::v04::w2::launch_v04_i8mat_wmma(
+            A.aout8, B.attn_o_q8, B.attn_o, B.block_out, kEmbd, kQsaOutKLoc, kEmbd, T, st);
+    } else {
+        const int gl = gx::ActiveSpec::recurrent_slot(L);
+        float* qkv_L    = B.qkv_t + (size_t)gl * (size_t)B.maxt * (size_t)kGdnQkvLoc;
+        float* ab_L     = B.ab_t  + (size_t)gl * (size_t)B.maxt * (size_t)(2 * kLocVHeads);
+        float* qkv_vram = B.rb_in_vram ? qkv_L : B.qkv;
+
+        (void)gx::v04::w2::launch_v04_gdn_qkv_gate_wmma<gx::ActiveSpec>(
+            A, T, B.mixed_q8, B.mixed, qkv_vram, B.z, st);
+        gx::v04::w4::launch_v04_burst_gdn_conv_ab<gx::ActiveSpec>(
+            (const float*)A.conv, P_L.conv_st,
+            (const uint16_t*)A.alpha, (const uint16_t*)A.beta,
+            (const float*)A.ssm_a, (const float*)A.dt,
+            B.mixed, qkv_vram, B.rb_in_vram ? nullptr : qkv_L,
+            B.y, B.block_out, ab_L, T, st);
+        s50_fast::k_gdn_ssm_split8_s50<gx::ActiveSpec><<<dim3(kLocVHeads, 8), 64, 0, st>>>(
+            P_L, T, B.z, B.y, B.ssmo, B.block_out,
+            lazy ? P_L.ssm_st : nullptr, lazy ? S0.ssm_tmp : P_L.ssm_st, B.ssmo_q8);
+        (void)gx::v04::w2::launch_v04_i8mat_wmma(
+            A.ssmout8, B.ssmo_q8, B.ssmo, B.block_out, kEmbd, kGdnGateLoc, kEmbd, T, st);
+    }
+    GXH(hipGetLastError());
+    }  // else (!kNemoChonk95B)
+}
+
+// Unified single-pass v0.4.0 Stage W4 Phase-1 pre-AR (ZERO make_burst_slices() loops!).
+template <typename Spec = gx::ActiveSpec>
+static inline void burst_v04_wmma_phase1_pre_ar(
+        const Args& P_L, int T, const LayerAddr& A, int L, hipStream_t st,
+        const BurstCard& B, const BatchSpace& S0) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)P_L; (void)T; (void)A; (void)L; (void)st; (void)B; (void)S0;
+        return;
+    } else {
+    const bool cpu_moe_on = cpu_moe_layer_on(P_L, A, L);
+
+    // 1. Single-pass Site-1 WMMA HC Read + BlockQ8_1 quant (B.down_part dead before Step 4 MoE)
+    float* hc_scr = B.hc_xn ? B.hc_xn : B.down_part;
+    float* hc_rs  = B.rs_t  ? B.rs_t  : (B.down_part + (size_t)T * (size_t)(8 * (kLR + kHc)));
+    (void)gx::v04::w2::launch_v04_hc_read_wmma<gx::ActiveSpec>(
+        B.R, A, 1, T, hc_scr, B.mixed, B.mixed_q8, B.inject, hc_rs, st);
+
+    // 2. Single-pass Router GEMM + Router Tail + Hot-First CSR Plan
+    (void)gx::v04::w2::launch_v04_i8mat_wmma(
+        A.router8, B.mixed_q8, B.mixed, B.rlogits, kExperts, kEmbd, kExperts, T, st);
+    gx::v04::w4::launch_v04_burst_router_tail<gx::ActiveSpec>(
+        T, B.mixed, B.rlogits, B.shg, B.ids, B.rw, B.local_e, B.lw, B.nl,
+        (const uint16_t*)A.sh_inp, P_L.rank, A.ex_map, st);
+    gx::v04::w4::launch_v04_burst_csr_plan<gx::ActiveSpec>(
+        T, B.local_e, B.nl, A.ex_loc, A.ex_hits, A.ex_miss, cpu_moe_on ? 1 : 0,
+        B.csr_nhot, B.csr_li, B.csr_off, B.csr_cnt, B.csr_tok, B.csr_slot, st);
+
+    // 3. Overlap cold Slice 0 on 7800X3D/Tier-4 behind the GPU hot-expert CSR WMMA pass
+    const int cT0 = (T < kMaxT) ? T : kMaxT;
+    if (cpu_moe_on) {
+        BatchSpace sv0 = burst_slice_view(B, S0, 0);
+        k_burst_cold_uniq_slice<gx::ActiveSpec><<<1, 32, 0, st>>>(
+            sv0.local_e, sv0.nl, cT0, S0.uniq_li, S0.uslot, S0.umask, S0.ucount);
+        gx::cpumoe::k_cpu_moe_dispatch_b<<<1, 256, 0, st>>>(
+            P_L.cpu_moe, cT0, sv0.mixed, sv0.lw, S0.uniq_li, S0.umask, S0.uslot, S0.ucount,
+            A.ex_loc, A.ex_hits, A.ex_miss, L, 0);
+    }
+
+    // 4. Single-pass W3 CSR WMMA Routed MoE (falls back to Stage 4 CSR if W3 disabled)
+    bool moe_done = false;
+    if (gx::v04::w3::v04_w3_enabled()) {
+        const void* const* lay_ovf_ptr =
+            P_L.lay ? reinterpret_cast<const void* const*>(
+                          reinterpret_cast<const char*>(P_L.lay) + offsetof(LayerAddr, ex_ovf))
+                    : nullptr;
+        gx::v04::w3::V04ExDesc D{};
+        D.ex_vram    = A.ex_vram;
+        D.ex_ovf     = A.ex_ovf;
+        D.ex_ovf_ptr = lay_ovf_ptr;
+        D.ex_host    = A.ex_host;
+        D.ex_loc     = A.ex_loc;
+        D.ex_hits    = A.ex_hits;
+        D.ex_miss    = A.ex_miss;
+        D.ex_stride  = A.ex_gb + A.ex_ub + A.ex_db;
+        D.ex_gb      = A.ex_gb;
+        D.ex_ub      = A.ex_ub;
+        D.ex_rbg     = A.ex_rbg;
+        D.ex_rbu     = A.ex_rbu;
+        D.ex_rbd     = A.ex_rbd;
+        D.exps       = A.exps;
+        moe_done = gx::v04::w3::launch_v04_burst_moe_wmma<gx::ActiveSpec>(
+            (int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt, D,
+            B.mixed, B.mixed_q8, B.hbuf, B.down_part,
+            B.csr_li, B.csr_off, B.csr_cnt, B.csr_tok, B.csr_slot, B.csr_nhot, st,
+            T, /*hot_only=*/false);
+    }
+    if (!moe_done) {
+        launch_burst_moe_gpu(P_L, A, B, st);
+    }
+
+    // 5. Single-pass Shared Expert WMMA + Deterministic Slot-Order Down Fold + Combine
+    // On TP=2, B.sh_q8 is nullptr; reuse dead post-MoE B.hbuf (zero-alias, >20x larger, 0 B extra VRAM).
+    static_assert((size_t)kTopK * (size_t)kFfn * sizeof(float) >=
+                      (size_t)(kFfn >> 5) * sizeof(gxi::BlockQ8_1),
+                  "B.hbuf must hold v04 shared-expert BlockQ8_1");
+    gxi::BlockQ8_1* sh_q8_buf = B.sh_q8 ? B.sh_q8 : reinterpret_cast<gxi::BlockQ8_1*>(B.hbuf);
+    (void)gx::v04::w2::launch_v04_sh_gu_swiglu_q8_wmma<gx::ActiveSpec>(
+        A.shg8, A.shu8, B.mixed_q8, B.mixed, B.sh_h, sh_q8_buf, kFfn, kFfn, T, st);
+    (void)gx::v04::w2::launch_v04_i8mat_wmma(
+        A.shd8, sh_q8_buf, B.sh_h, B.sh_out, kEmbd, kFfn, kEmbd, T, st);
+    gx::v04::w4::launch_v04_burst_down_fold_combine<gx::ActiveSpec>(
+        B.down_part, B.lw, B.nl, B.sh_out, B.shg, B.block_out, B.routed, T, st, 0);
+
+    // 6. Fold overlapped cold Slice 0 + any remaining cold slices BEFORE single-pass AR+HCW
+    if (cpu_moe_on) {
+        auto wait_fold_slice = [&](int off, int cT) {
+            BatchSpace sv = burst_slice_view(B, S0, off);
+            if (nvme_moe_layer_on(P_L, L)) {
+                gx::cpumoe::k_cpu_moe_wait_only<<<1, 32, 0, st>>>(P_L.cpu_moe, P_L.errflag);
+                auto* cr = P_L.cpu_moe.ring;
+                gx::nvmemoe::launch_t4_moe((int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt,
+                                           cr->t4_ring, cr->t4_vram_uc, cr->t4_hbuf, cr->t4_cap,
+                                           P_L.cpu_moe.pending_ep, sv.mixed, cr->cold_out[0], cT, st);
+            }
+            gx::cpumoe::k_cpu_moe_wait_add_b<<<1, 256, 0, st>>>(
+                P_L.cpu_moe, cT, sv.routed, sv.block_out, P_L.errflag);
+        };
+        wait_fold_slice(0, cT0);
+        for (int off = cT0; off < T; off += kMaxT) {
+            const int cT = (T - off < kMaxT) ? (T - off) : kMaxT;
+            BatchSpace sv = burst_slice_view(B, S0, off);
+            k_burst_cold_uniq_slice<gx::ActiveSpec><<<1, 32, 0, st>>>(
+                sv.local_e, sv.nl, cT, S0.uniq_li, S0.uslot, S0.umask, S0.ucount);
+            gx::cpumoe::k_cpu_moe_dispatch_b<<<1, 256, 0, st>>>(
+                P_L.cpu_moe, cT, sv.mixed, sv.lw, S0.uniq_li, S0.umask, S0.uslot, S0.ucount,
+                A.ex_loc, A.ex_hits, A.ex_miss, L, 0);
+            wait_fold_slice(off, cT);
+        }
+    }
+    GXH(hipGetLastError());
+    }  // else (!kNemoChonk95B)
+}
+
+template <typename Spec = gx::ActiveSpec>
 static inline bool burst_rollback_card(const BatchSnap& snap, const Args& P0, int a,
                                        const LayerAddr* lay_dev, float* conv_base, float* ssm_base,
                                        const BurstCard& B, const BatchSpace& S0, hipStream_t st) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        (void)snap; (void)lay_dev; (void)conv_base; (void)ssm_base; (void)B; (void)S0;
+        gx::nemochonk::nc_rollback_single(P0.rank, a, st);
+        return true;
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)snap; (void)lay_dev; (void)conv_base; (void)ssm_base; (void)B; (void)S0;
+        return gx::dsv41::dsv41_rollback_single(P0.rank, a, st);
+    } else {
     if (a < 1 || a > B.maxt) return false;
     if (P0.gdn_i8) return false;
     if (!snap.conv || snap.conv == conv_base) return false;
@@ -2828,6 +3265,7 @@ static inline bool burst_rollback_card(const BatchSnap& snap, const Args& P0, in
         GXH(hipGetLastError());
     }
     return true;
+    }  // else (!kNemoChonk95B)
 }
 
 }  // namespace burst_ex

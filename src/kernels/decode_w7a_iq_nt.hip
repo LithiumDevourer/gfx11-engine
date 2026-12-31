@@ -986,9 +986,9 @@ struct IqExDesc {
 __device__ __forceinline__ const uint8_t* iq_ex_base(const IqExDesc& D, int li) {
     if (D.ex_loc) {
         const int slot = D.ex_loc[li];
-        if (slot >= 256) {
+        if (slot >= gx::kExOvfBase) {
             const void* ovf = D.ex_ovf_ptr ? *D.ex_ovf_ptr : D.ex_ovf;
-            return ovf ? ((const uint8_t*)ovf + (int64_t)(slot - 256) * D.ex_stride) : nullptr;
+            return ovf ? ((const uint8_t*)ovf + (int64_t)(slot - gx::kExOvfBase) * D.ex_stride) : nullptr;
         }
         if (slot >= 0)
             return D.ex_vram ? ((const uint8_t*)D.ex_vram + (int64_t)slot * D.ex_stride) : nullptr;

@@ -74,6 +74,8 @@ struct Ring {
     struct io_uring_cqe* cqes = nullptr;
     int qd = 0;
     std::vector<uint8_t> buf;
+    uint8_t* aligned_buf = nullptr;
+    size_t aligned_buf_bytes = 0;
     bool init_tried = false;
     bool ok = false;
 
@@ -144,10 +146,143 @@ struct Ring {
     }
 
     ~Ring() {
+        if (aligned_buf) { std::free(aligned_buf); aligned_buf = nullptr; aligned_buf_bytes = 0; }
         if (sqes) munmap(sqes, sqes_sz);
         if (cq_ptr && !single_mmap) munmap(cq_ptr, cring_sz);
         if (sq_ptr) munmap(sq_ptr, sring_sz);
         if (fd >= 0) close(fd);
+    }
+
+    // v0.6.0 Wave D1: 4 KiB-aligned O_DIRECT lazy Engram sector gather (DeepSeek-V4.1 [1,14] 4-gram).
+    // Uses posix_memalign(4096, qd * slot_bytes) bounce slots (0 B VRAM, 0 B pinned DDR5).
+    struct OdirectReq {
+        uint64_t aligned_file_off = 0;
+        uint32_t read_bytes       = 0;
+        uint32_t intra_offset     = 0;
+        uint32_t row_bytes        = 0;
+        int32_t  row_id           = 0;
+    };
+
+    bool ensure_aligned_buf(size_t need_bytes) {
+        if (aligned_buf && aligned_buf_bytes >= need_bytes) return true;
+        if (aligned_buf) { std::free(aligned_buf); aligned_buf = nullptr; aligned_buf_bytes = 0; }
+        const size_t rounded = (need_bytes + 4095u) & ~size_t(4095u);
+        void* p = nullptr;
+        if (posix_memalign(&p, 4096, rounded) != 0 || !p) return false;
+        aligned_buf = static_cast<uint8_t*>(p);
+        aligned_buf_bytes = rounded;
+        return true;
+    }
+
+    template <typename ReqT, typename Fn>
+    bool read_engram_odirect(int fd_direct, int fd_fallback,
+                             const ReqT* reqs, int n_reqs, Fn&& on_row) {
+        if (n_reqs <= 0) return true;
+        if (!reqs || (fd_direct < 0 && fd_fallback < 0)) return false;
+        const int use_fd = (fd_direct >= 0) ? fd_direct : fd_fallback;
+        size_t max_slot = 8192u;
+        for (int i = 0; i < n_reqs; ++i) {
+            const size_t rb = (static_cast<size_t>(reqs[i].read_bytes) + 4095u) & ~size_t(4095u);
+            if (rb > max_slot) max_slot = rb;
+        }
+        if (!ok) {
+            // Clean pread fallback when io_uring is unavailable (still 4 KiB-aligned for O_DIRECT)
+            if (!ensure_aligned_buf(max_slot)) return false;
+            for (int i = 0; i < n_reqs; ++i) {
+                const auto& rq = reqs[i];
+                ssize_t got = pread(use_fd, aligned_buf, rq.read_bytes, (off_t)rq.aligned_file_off);
+                if (got < (ssize_t)(rq.intra_offset + rq.row_bytes) && fd_fallback >= 0 && fd_fallback != use_fd) {
+                    got = pread(fd_fallback, aligned_buf, rq.read_bytes, (off_t)rq.aligned_file_off);
+                }
+                if (got < (ssize_t)(rq.intra_offset + rq.row_bytes)) return false;
+                on_row(i, aligned_buf + rq.intra_offset, rq.row_bytes);
+            }
+            return true;
+        }
+        if (!ensure_aligned_buf((size_t)qd * max_slot)) return false;
+
+        std::vector<int> free_slots((size_t)qd);
+        std::vector<int> slot_i((size_t)qd, -1);
+        for (int i = 0; i < qd; ++i) free_slots[(size_t)i] = qd - 1 - i;
+        int free_top = qd;
+        int next_i = 0;
+        int inflight = 0;
+        const int batch_reap = std::max(1, qd / 4);
+
+        while (next_i < n_reqs || inflight > 0) {
+            uint32_t tail = *sq_tail;
+            uint32_t head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+            uint32_t sq_space = sq_entries - (tail - head);
+            uint32_t queued = 0;
+
+            while (next_i < n_reqs && free_top > 0 && queued < sq_space) {
+                const int s = free_slots[(size_t)(--free_top)];
+                slot_i[(size_t)s] = next_i;
+                const auto& rq = reqs[next_i];
+                const uint32_t idx = tail & sq_mask;
+                struct io_uring_sqe& sqe = sqes[idx];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode    = IORING_OP_READ;
+                sqe.fd        = use_fd;
+                sqe.off       = rq.aligned_file_off;
+                sqe.addr      = (uint64_t)(aligned_buf + (size_t)s * max_slot);
+                sqe.len       = rq.read_bytes;
+                sqe.user_data = (uint64_t)s;
+                sq_array[idx] = idx;
+                ++tail; ++queued; ++next_i; ++inflight;
+            }
+            if (queued > 0) __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+
+            uint32_t min_comp = 0;
+            if (next_i >= n_reqs || free_top == 0 || inflight >= (qd >> 1)) {
+                min_comp = (uint32_t)std::min(inflight, batch_reap);
+            }
+            uint32_t to_sub = queued;
+            while (to_sub > 0 || min_comp > 0) {
+                unsigned flags = (min_comp > 0) ? IORING_ENTER_GETEVENTS : 0u;
+                int rc = (int)syscall(__NR_io_uring_enter, fd, to_sub, min_comp, flags, nullptr, 0);
+                if (rc < 0) {
+                    if (errno == EINTR) {
+                        uint32_t cur_head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                        to_sub = tail - cur_head;
+                        continue;
+                    }
+                    ok = false;
+                    return false;
+                }
+                if ((uint32_t)rc >= to_sub) to_sub = 0;
+                else to_sub -= (uint32_t)rc;
+                if (to_sub == 0) {
+                    uint32_t ch = *cq_head;
+                    uint32_t ct = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+                    if ((ct - ch) >= min_comp) break;
+                }
+            }
+
+            uint32_t ch = *cq_head;
+            uint32_t ct = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            while (ch != ct) {
+                const struct io_uring_cqe& cqe = cqes[ch & cq_mask];
+                const int s = (int)cqe.user_data;
+                const int idx_req = slot_i[(size_t)s];
+                const auto& rq = reqs[idx_req];
+                uint8_t* dst = aligned_buf + (size_t)s * max_slot;
+                if (cqe.res < (int32_t)(rq.intra_offset + rq.row_bytes)) {
+                    const int fb = (fd_fallback >= 0) ? fd_fallback : use_fd;
+                    const ssize_t got = pread(fb, dst, rq.read_bytes, (off_t)rq.aligned_file_off);
+                    if (got < (ssize_t)(rq.intra_offset + rq.row_bytes)) {
+                        __atomic_store_n(cq_head, ch + 1, __ATOMIC_RELEASE);
+                        return false;
+                    }
+                }
+                on_row(idx_req, dst + rq.intra_offset, rq.row_bytes);
+                free_slots[(size_t)(free_top++)] = s;
+                --inflight;
+                ++ch;
+            }
+            __atomic_store_n(cq_head, ch, __ATOMIC_RELEASE);
+        }
+        return true;
     }
 
     template <typename Fn>

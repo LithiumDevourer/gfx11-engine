@@ -2,6 +2,30 @@
 
 All notable changes to `gfx11-engine` are documented here.
 
+## `v0.6.0` — 2026-12-30
+
+Major consolidated release folding `v0.3.5` (Vision + `QFN TP=1`), `v0.4.0` (Wave32 `iu8` WMMA), `v0.4.5` (`DFlash-2 + DDTree` + dynamic `TreeWY`), `v0.5.0` (`B=32` CoW Continuous Batching + Hybrid Radix Cache + Multi-TU Split), `v0.5.1` (Kernel Rescue), and `v0.5.5` (`0-ULP` Polish) for `Qwen4-35B-A3B` (`TP=1`/`TP=2`) and `Qwen3.8-Flash-Next` (`TP=1`/`TP=2`).
+
+### Added
+- **Lossless Vision (`--mmproj`, `src/vision/`, `M27` batched ViT):**
+  - Full multimodal vision encoder support with three residency modes (`auto` / `dram` on-demand DRAM→VRAM staging with `0 B` persistent ViT VRAM, `vram` static VRAM, and `dram` static DRAM) and L2-swizzled `BK=64 GM=8` WMMA + specialized `D=72` varlen attention + RAII `2×16 MiB` pinned ring (`--mmproj-selftest` `cos=0.99999903`, `0/13` exact match between `vram` and `dram`).
+  - `10 × 1080p` PNG OCR (`20,452` prompt tok) on `35B Q8_0 TP=2`: **`17.97 s`** (`vram`) / **`17.99 s`** (`dram`) vs. `93.28 s` sequential baseline (**`5.19×`** ViT+PF speedup, `2.86×` end-to-end, `305.9 tok/s` decode); 50-turn CUA HTTP loop **50/50 HTTP 200** (`p50=221.6 ms`, `+0.004 GiB` VRAM delta).
+- **Single-GPU `Qwen3.8-Flash-Next` (`gfx11-qfn-tp1`, 1× RX 7900 XTX):**
+  - Runs 125B `IQ3_S` on a single 24 GB RDNA3 GPU + DDR5 `mmap` at **`59.0 / 78.9 / 60.7 tok/s`** Thinking ON and **`60.4 / 85.0 / 81.5 tok/s`** Thinking OFF with only **`3.84 GiB`** net host RAM drop (`0` swap, `DIFF=0/2048`) and full `--mmproj` vision parity.
+- **`B=32` CoW Paged Continuous Batching + Hybrid GDN/QSA Radix Prefix Cache + Zero-D2H GPU Sampler (`src/serve/hybrid_radix_cache_v05.hpp`):**
+  - Engine kernel floor (`--batch-selftest --max-batch 32`, `35B Q8_0 TP=2`): **`1,024.12 tok/s`** (`32.0 tok/s/stream`, `5.59×`, **`0/512` DICE diffs**).
+  - Live HTTP `--serve --max-batch 32` with Sarathi `tau=256` chunked-prefill interleaving: **`353.6 tok/s`** peak at `B=16`, **`93.7%–93.8%`** radix prefix reuse on `14.5K` shared repo (`M1`), **`100.0%`** `json_schema` validity across `C=1..32` (`M2`), and p99 ITL bounded `<= 194 ms` (`M3`).
+- **Wave32 `iu8` WMMA Verification (`src/kernels/decode_v04_wmma_*.hip`) & `DFlash-2 + DDTree` (`src/mtp/df2_ddtree_v045.hpp`, `src/kernels/decode_v045_treewy_dyn.hip`):**
+  - `0-ULP` Wave32 `iu8` WMMA dense/head/burst kernels (`k_v04_head_wmma` `356 us` avg across `248K` `Q8_0` head), `Inco AI DFlash-2` support, and opt-in fork-calibrated `DDTree` (`--ddtree`) verified inside a single static HIP graph via dynamic-parent `TreeWY` with cold-tier branch pruning.
+- **Multi-TU Split Build (`GX_BUILD_SPLIT=1`, `tools/audit_tu_split.py`) & `0-ULP` Long-Context Polish:**
+  - `QSA_QUAD` 4-lane exact decode scorer (`--qsa-exact-selftest` `0-ULP`), `--pf-loan-selftest` (`512/512` FNV-1a exact), and in-graph `GX_KACQ()` `k_t1_prep_s50` node 0 eliminating pre-graph `OwnDispatch` vs. `hipMemcpyAsync` SDMA races across `TP=2`.
+  - `35B Q8_0 TP=2` reaches **`246.8 / 319.5 / 326.8 tok/s`** ON (peak **`456.9 tok/s`** JSON OFF), **`251.0 tok/s`** at `512K` pure-VRAM (`8,493 tok/s` PF, `3.79 GiB` `VmHWM`), and **`146.9 tok/s`** (`1.69×`) at `128K` forced Tier-3 NVMe KV; `35B UD-Q4_K_XL TP=1` lifts **`+5.2%..+10.6%`** (`197.4 / 213.1 / 240.8` ON); `QFN UD-Q6_K_XL --nvme-moe` cuts `rocprofv3` exposed `cpu_moe` wait **`-19.5%`** vs. `v0.3.0`.
+- **Preview multi-family bring-up (queued for `v0.6.5` optimization & release benchmarking):**
+  - Preview build targets for `Muse-Glimmer-1.5`, `Mistral 5 Nano` (`NemoChonk-95B`), `Hy4.1-Flash`, and `DeepSeek-V4.1-Flash` pass `audit_tu_split.py` (`0` new spills) and selftests on `v0.6.0`.
+
+### Changed
+- Production HIP binaries (`gfx11-qfn-tp2`, `gfx11-qfn-tp1`, `gfx11-35b-tp2`, `gfx11-35b-tp1`) remain locked at `SPILL_SUM == 82` (`0` new spills), `STRAY_NON_AVX512_SYMS == 0`, `sizeof(gx::tp2::Args) == 1120`, 17/17 zero-env selftests PASS (`commit_gate.sh` 8/8), and `0` new `dmesg gcvm`.
+
 ## `v0.3.0` — 2026-12-28
 
 ### Added

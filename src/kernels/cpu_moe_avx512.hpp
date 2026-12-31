@@ -30,27 +30,35 @@
 #include <sched.h>
 #endif
 
+#if !defined(GX_CPU_MOE_HOST_ONLY_DOT_TEST)
 #include <hip/hip_runtime.h>
+#endif
 
 #include "common/iq_decode.hpp"
 #include "common/iq_tables.hpp"
 #include "common/model_spec.hpp"
 #include "common/quant_all.hpp"
 #include "kernels/kacq_s50.cuh"
+#include "kernels/mxfp4_rdna3.cuh"
 #if !defined(__HIP_DEVICE_COMPILE__)
 #include "kernels/cu_moe_bridge.hpp"
 #endif
+#if !defined(GX_CPU_MOE_HOST_ONLY_DOT_TEST)
 #include "kernels/moe_v03_lookahead_ar.hip"
+#endif
 
 namespace gx {
 namespace cpumoe {
+namespace gxiq = gx::iq;
 
 static constexpr int kMaxLayers = gx::ActiveSpec::kLayers;
 static constexpr int kEmbd      = gx::ActiveSpec::kEmbd;
+static constexpr int kMoeIn     = (gx::ActiveSpec::kMoeInputDim > 0) ? gx::ActiveSpec::kMoeInputDim : gx::ActiveSpec::kEmbd;
 static constexpr int kFfn       = gx::ActiveSpec::kFfn;
 static constexpr int kTopK      = gx::ActiveSpec::kTopK;
-static constexpr int kMaxT      = (kEmbd <= 2048) ? 16 : 8;
+static constexpr int kMaxT      = 16;
 static constexpr int kMaxCold   = kMaxT * kTopK;   // <= kMaxT * kTopK unique cold local experts per layer
+#if !defined(GX_CPU_MOE_HOST_ONLY_DOT_TEST)
 static_assert(kMaxT == gx::nvmemoe::kT4MaxT, "kMaxT must match gx::nvmemoe::kT4MaxT");
 
 static inline bool cpu_moe_mirror_enabled() {
@@ -83,11 +91,13 @@ struct alignas(4096) CpuMoeRing {
     // §45.2c: per-token order table, cold_by_slot[t][j] = cold-entry index of token t's
     // top-k slot j (-1 = no cold expert in that slot).  Line 3 sums each token in THIS order.
     int16_t  cold_by_slot[kMaxT][kTopK];
-    alignas(64) float mixed_buf[2][kMaxT][kEmbd];
-    alignas(64) float cold_out[kMaxT][kEmbd];
+    alignas(64) float mixed_buf[2][kMaxT][kMoeIn];
+    alignas(64) float cold_out[kMaxT][kMoeIn];
     // §50.5 Lever 1: per-token local expert IDs captured by tid==0 for 100%-DIFF=0 live adapt.
+    // v0.5.0 S5: widen to uint16_t ONLY when kLocExp > 256 (Qfn_TP1_Spec) so QfnSpec/35B stay byte-identical.
+    using TokLiT = gx::ActiveSpec::LocalExpIdxT;
     uint8_t tok_nl[kMaxT][kMaxLayers];
-    uint8_t tok_li[kMaxT][kMaxLayers][kTopK];
+    TokLiT  tok_li[kMaxT][kMaxLayers][kTopK];
     // Stage 6.5: Tier-4 NVMe-to-VRAM HipFile P2P staging pointers (nullptr/0 when --nvme-moe OFF).
     gx::nvmemoe::T4Ring* t4_ring;
     uint8_t*             t4_vram_uc;
@@ -106,6 +116,7 @@ struct CpuMoeDev {
     uint32_t*   pending_ep;  // [1] 0 if current layer had 0 cold experts, else awaited epoch
     int32_t     timeout_us;  // Watchdog timeout (default 500000 us = 500 ms)
 };
+#endif  // !GX_CPU_MOE_HOST_ONLY_DOT_TEST
 
 // ============================================================================================
 // DEVICE KERNELS (HIP-graph safe, zero host round-trip, fast-path 0.3 us when ncold == 0)
@@ -134,7 +145,7 @@ __global__ void k_cpu_moe_dispatch_t1(CpuMoeDev D, const float* __restrict__ mix
         for (int j = 0; j < nl; ++j) {
             const int le = local_e[j];
             const int li = (gx::ActiveSpec::kTP > 1) ? (le >> 1) : le;
-            if (L >= 0 && L < kMaxLayers && j < kTopK) R->tok_li[0][L][j] = (uint8_t)li;
+            if (L >= 0 && L < kMaxLayers && j < kTopK) R->tok_li[0][L][j] = (CpuMoeRing::TokLiT)li;
             const int s = ex_loc ? ex_loc[li] : li;
             if (s >= 0) {
                 local_e[nhot] = le;
@@ -169,7 +180,7 @@ __global__ void k_cpu_moe_dispatch_t1(CpuMoeDev D, const float* __restrict__ mix
     if (!mixed_prewritten) {
         const float4* src4 = (const float4*)mixed;
         float4* dst4 = (float4*)D.ring->mixed_buf[slot][0];
-        for (int i = tid; i < (kEmbd >> 2); i += 256) dst4[i] = src4[i];
+        for (int i = tid; i < (kMoeIn >> 2); i += 256) dst4[i] = src4[i];
         __threadfence_system();
         __syncthreads();
     }
@@ -230,13 +241,13 @@ __global__ void k_cpu_moe_wait_add_t1(CpuMoeDev D, float* __restrict__ routed,
         float4* r4 = (float4*)routed;
         float4* b4 = (float4*)block_out;
         float sc[gx::ActiveSpec::kHc];
-        const bool add_delta = (hcw_delta_only != 0 && R_hcw != nullptr && inj_hcw != nullptr);
+        const bool add_delta = (kMoeIn == kEmbd && hcw_delta_only != 0 && R_hcw != nullptr && inj_hcw != nullptr);
         if (add_delta) {
 #pragma unroll
             for (int c = 0; c < gx::ActiveSpec::kHc; ++c)
                 sc[c] = 1.0f / (1.0f + __expf(-(inj_hcw[c] * 0.25f)));
         }
-        for (int i = tid; i < (kEmbd >> 2); i += 256) {
+        for (int i = tid; i < (kMoeIn >> 2); i += 256) {
             const float4 cv = c4[i];
             float4 rv = r4[i];
             rv.x += cv.x; rv.y += cv.y; rv.z += cv.z; rv.w += cv.w;
@@ -244,34 +255,38 @@ __global__ void k_cpu_moe_wait_add_t1(CpuMoeDev D, float* __restrict__ routed,
             float4 bv = b4[i];
             bv.x += cv.x; bv.y += cv.y; bv.z += cv.z; bv.w += cv.w;
             b4[i] = bv;
-            if (add_delta) {
-                const float r2x = cv.x * 2.0f, r2y = cv.y * 2.0f, r2z = cv.z * 2.0f, r2w = cv.w * 2.0f;
+            if constexpr (kMoeIn == kEmbd) {
+                if (add_delta) {
+                    const float r2x = cv.x * 2.0f, r2y = cv.y * 2.0f, r2z = cv.z * 2.0f, r2w = cv.w * 2.0f;
 #pragma unroll
-                for (int c = 0; c < gx::ActiveSpec::kHc; ++c) {
-                    float4* rp = (float4*)(R_hcw + (size_t)c * kEmbd) + i;
-                    float4 hv = *rp;
-                    hv.x += r2x * sc[c]; hv.y += r2y * sc[c]; hv.z += r2z * sc[c]; hv.w += r2w * sc[c];
-                    *rp = hv;
+                    for (int c = 0; c < gx::ActiveSpec::kHc; ++c) {
+                        float4* rp = (float4*)(R_hcw + (size_t)c * kEmbd) + i;
+                        float4 hv = *rp;
+                        hv.x += r2x * sc[c]; hv.y += r2y * sc[c]; hv.z += r2z * sc[c]; hv.w += r2w * sc[c];
+                        *rp = hv;
+                    }
                 }
             }
         }
         if (add_delta) return;
     }
-    if (hcw_delta_only == 0 && R_hcw != nullptr && inj_hcw != nullptr) {
-        const float4* b4 = (const float4*)block_out;
-        float sc[gx::ActiveSpec::kHc];
+    if constexpr (kMoeIn == kEmbd) {
+        if (hcw_delta_only == 0 && R_hcw != nullptr && inj_hcw != nullptr) {
+            const float4* b4 = (const float4*)block_out;
+            float sc[gx::ActiveSpec::kHc];
 #pragma unroll
-        for (int c = 0; c < gx::ActiveSpec::kHc; ++c)
-            sc[c] = 1.0f / (1.0f + __expf(-(inj_hcw[c] * 0.25f)));
-        for (int i = tid; i < (kEmbd >> 2); i += 256) {
-            const float4 bv = b4[i];
-            const float r2x = bv.x * 2.0f, r2y = bv.y * 2.0f, r2z = bv.z * 2.0f, r2w = bv.w * 2.0f;
+            for (int c = 0; c < gx::ActiveSpec::kHc; ++c)
+                sc[c] = 1.0f / (1.0f + __expf(-(inj_hcw[c] * 0.25f)));
+            for (int i = tid; i < (kEmbd >> 2); i += 256) {
+                const float4 bv = b4[i];
+                const float r2x = bv.x * 2.0f, r2y = bv.y * 2.0f, r2z = bv.z * 2.0f, r2w = bv.w * 2.0f;
 #pragma unroll
-            for (int c = 0; c < gx::ActiveSpec::kHc; ++c) {
-                float4* rp = (float4*)(R_hcw + (size_t)c * kEmbd) + i;
-                float4 rv = *rp;
-                rv.x += r2x * sc[c]; rv.y += r2y * sc[c]; rv.z += r2z * sc[c]; rv.w += r2w * sc[c];
-                *rp = rv;
+                for (int c = 0; c < gx::ActiveSpec::kHc; ++c) {
+                    float4* rp = (float4*)(R_hcw + (size_t)c * kEmbd) + i;
+                    float4 rv = *rp;
+                    rv.x += r2x * sc[c]; rv.y += r2y * sc[c]; rv.z += r2z * sc[c]; rv.w += r2w * sc[c];
+                    *rp = rv;
+                }
             }
         }
     }
@@ -285,7 +300,7 @@ __global__ void k_cpu_moe_dispatch_b(CpuMoeDev D, int T, const float* __restrict
                                      unsigned* __restrict__ umask, int* __restrict__ uslot,
                                      int* __restrict__ ucount, const int* __restrict__ ex_loc,
                                      unsigned int* __restrict__ ex_hits, int* __restrict__ ex_miss,
-                                     int L, int mixed_prewritten = 0) {
+                                     int L, int mixed_prewritten = 0, int tok_off = 0) {
     GX_KACQ();
     // §50.4 Phase B.2: Stage cold-expert ring metadata in LDS (~3.4 KB) while tid==0 compacts
     // uniq_li/umask/uslot, then flush ONLY active ncold entries to PCIe in parallel across 256 threads!
@@ -294,7 +309,7 @@ __global__ void k_cpu_moe_dispatch_b(CpuMoeDev D, int T, const float* __restrict
     __shared__ uint32_t s_mask[kMaxCold];
     __shared__ float    s_w[kMaxCold][kMaxT];
     __shared__ int16_t  s_cbs[kMaxT][kTopK];
-    __shared__ uint8_t  s_tli[kMaxT][kTopK];
+    __shared__ CpuMoeRing::TokLiT s_tli[kMaxT][kTopK];
     __shared__ uint8_t  s_tnl[kMaxT];
     const int tid = (int)threadIdx.x;
     const bool rec_tok = (L >= 0 && L < kMaxLayers);
@@ -313,7 +328,7 @@ __global__ void k_cpu_moe_dispatch_b(CpuMoeDev D, int T, const float* __restrict
                 for (int t0 = 0; t0 < T; ++t0) {
                     if (((mask >> t0) & 1u) && s_tnl[t0] < (uint8_t)kTopK) {
                         const uint8_t idx = s_tnl[t0];
-                        s_tli[t0][idx] = (uint8_t)li;
+                        s_tli[t0][idx] = (CpuMoeRing::TokLiT)li;
                         s_tnl[t0] = (uint8_t)(idx + 1u);
                     }
                 }
@@ -365,9 +380,13 @@ __global__ void k_cpu_moe_dispatch_b(CpuMoeDev D, int T, const float* __restrict
         if (tid < n_tl) {
             const int t0 = tid / kTopK;
             const int c0 = tid - t0 * kTopK;
-            if (c0 < (int)s_tnl[t0]) R->tok_li[t0][L][c0] = s_tli[t0][c0];
+            const int gt = tok_off + t0;
+            if (gt >= 0 && gt < kMaxT && c0 < (int)s_tnl[t0]) R->tok_li[gt][L][c0] = s_tli[t0][c0];
         }
-        if (tid < T) R->tok_nl[tid][L] = s_tnl[tid];
+        if (tid < T) {
+            const int gt = tok_off + tid;
+            if (gt >= 0 && gt < kMaxT) R->tok_nl[gt][L] = s_tnl[tid];
+        }
     }
     const int ncold = sh_ncold;
     if (ncold == 0) {
@@ -394,7 +413,7 @@ __global__ void k_cpu_moe_dispatch_b(CpuMoeDev D, int T, const float* __restrict
 
     const uint32_t slot = (uint32_t)(L & 1);
     if (!mixed_prewritten) {
-        const int nq = (T * kEmbd) >> 2;
+        const int nq = (T * kMoeIn) >> 2;
         const float4* src4 = (const float4*)mixed_t;
         float4* dst4 = (float4*)R->mixed_buf[slot][0];
         for (int i = tid; i < nq; i += 256) dst4[i] = src4[i];
@@ -478,42 +497,44 @@ __global__ void k_cpu_moe_wait_add_b(CpuMoeDev D, int T, float* __restrict__ rou
     __syncthreads();
     if (!sh_ok) return;
     if (sh_ep == 0u && (hcw_delta_only != 0 || R_hcw == nullptr || inj_hcw == nullptr)) return;
-    const int nq = (T * kEmbd) >> 2;
+    const int nq = (T * kMoeIn) >> 2;
     if (sh_ep != 0u) {
         const float4* c4 = (const float4*)D.ring->cold_out[0];
         float4* r4 = (float4*)routed_t;
         float4* b4 = (float4*)block_out_t;
-        if (hcw_delta_only != 0 && R_hcw != nullptr && inj_hcw != nullptr) {
-            static constexpr int kHc = gx::ActiveSpec::kHc;
-            static constexpr int kD  = gx::ActiveSpec::kD;
-            const int r4n = kEmbd >> 2;
-            for (int t = 0; t < T; ++t) {
-                float sc[kHc];
+        if constexpr (kMoeIn == kEmbd) {
+            if (hcw_delta_only != 0 && R_hcw != nullptr && inj_hcw != nullptr) {
+                static constexpr int kHc = gx::ActiveSpec::kHc;
+                static constexpr int kD  = gx::ActiveSpec::kD;
+                const int r4n = kEmbd >> 2;
+                for (int t = 0; t < T; ++t) {
+                    float sc[kHc];
 #pragma unroll
-                for (int c = 0; c < kHc; ++c)
-                    sc[c] = 1.0f / (1.0f + __expf(-(inj_hcw[(size_t)t * kHc + c] * (1.0f / (float)kHc))));
-                const float4* ct = c4 + (size_t)t * r4n;
-                float4* rt = r4 + (size_t)t * r4n;
-                float4* bt = b4 + (size_t)t * r4n;
-                for (int i = tid; i < r4n; i += 256) {
-                    const float4 cv = ct[i];
-                    float4 rv = rt[i];
-                    rv.x += cv.x; rv.y += cv.y; rv.z += cv.z; rv.w += cv.w;
-                    rt[i] = rv;
-                    float4 bv = bt[i];
-                    bv.x += cv.x; bv.y += cv.y; bv.z += cv.z; bv.w += cv.w;
-                    bt[i] = bv;
-                    const float r2x = cv.x * 2.0f, r2y = cv.y * 2.0f, r2z = cv.z * 2.0f, r2w = cv.w * 2.0f;
+                    for (int c = 0; c < kHc; ++c)
+                        sc[c] = 1.0f / (1.0f + __expf(-(inj_hcw[(size_t)t * kHc + c] * (1.0f / (float)kHc))));
+                    const float4* ct = c4 + (size_t)t * r4n;
+                    float4* rt = r4 + (size_t)t * r4n;
+                    float4* bt = b4 + (size_t)t * r4n;
+                    for (int i = tid; i < r4n; i += 256) {
+                        const float4 cv = ct[i];
+                        float4 rv = rt[i];
+                        rv.x += cv.x; rv.y += cv.y; rv.z += cv.z; rv.w += cv.w;
+                        rt[i] = rv;
+                        float4 bv = bt[i];
+                        bv.x += cv.x; bv.y += cv.y; bv.z += cv.z; bv.w += cv.w;
+                        bt[i] = bv;
+                        const float r2x = cv.x * 2.0f, r2y = cv.y * 2.0f, r2z = cv.z * 2.0f, r2w = cv.w * 2.0f;
 #pragma unroll
-                    for (int c = 0; c < kHc; ++c) {
-                        float4* rp = (float4*)(R_hcw + (size_t)t * kD + (size_t)c * kEmbd) + i;
-                        float4 hv = *rp;
-                        hv.x += r2x * sc[c]; hv.y += r2y * sc[c]; hv.z += r2z * sc[c]; hv.w += r2w * sc[c];
-                        *rp = hv;
+                        for (int c = 0; c < kHc; ++c) {
+                            float4* rp = (float4*)(R_hcw + (size_t)t * kD + (size_t)c * kEmbd) + i;
+                            float4 hv = *rp;
+                            hv.x += r2x * sc[c]; hv.y += r2y * sc[c]; hv.z += r2z * sc[c]; hv.w += r2w * sc[c];
+                            *rp = hv;
+                        }
                     }
                 }
+                return;
             }
-            return;
         }
         for (int i = tid; i < nq; i += 256) {
             const float4 cv = c4[i];
@@ -525,25 +546,27 @@ __global__ void k_cpu_moe_wait_add_b(CpuMoeDev D, int T, float* __restrict__ rou
             b4[i] = bv;
         }
     }
-    if (hcw_delta_only == 0 && R_hcw != nullptr && inj_hcw != nullptr) {
-        static constexpr int kHc = gx::ActiveSpec::kHc;
-        static constexpr int kD  = gx::ActiveSpec::kD;
-        const int r4n = kEmbd >> 2;
-        for (int t = 0; t < T; ++t) {
-            const float4* b4 = (const float4*)(block_out_t + (size_t)t * kEmbd);
-            float sc[kHc];
+    if constexpr (kMoeIn == kEmbd) {
+        if (hcw_delta_only == 0 && R_hcw != nullptr && inj_hcw != nullptr) {
+            static constexpr int kHc = gx::ActiveSpec::kHc;
+            static constexpr int kD  = gx::ActiveSpec::kD;
+            const int r4n = kEmbd >> 2;
+            for (int t = 0; t < T; ++t) {
+                const float4* b4 = (const float4*)(block_out_t + (size_t)t * kEmbd);
+                float sc[kHc];
 #pragma unroll
-            for (int c = 0; c < kHc; ++c)
-                sc[c] = 1.0f / (1.0f + __expf(-(inj_hcw[(size_t)t * kHc + c] * (1.0f / (float)kHc))));
-            for (int i = tid; i < r4n; i += 256) {
-                const float4 bv = b4[i];
-                const float r2x = bv.x * 2.0f, r2y = bv.y * 2.0f, r2z = bv.z * 2.0f, r2w = bv.w * 2.0f;
+                for (int c = 0; c < kHc; ++c)
+                    sc[c] = 1.0f / (1.0f + __expf(-(inj_hcw[(size_t)t * kHc + c] * (1.0f / (float)kHc))));
+                for (int i = tid; i < r4n; i += 256) {
+                    const float4 bv = b4[i];
+                    const float r2x = bv.x * 2.0f, r2y = bv.y * 2.0f, r2z = bv.z * 2.0f, r2w = bv.w * 2.0f;
 #pragma unroll
-                for (int c = 0; c < kHc; ++c) {
-                    float4* rp = (float4*)(R_hcw + (size_t)t * kD + (size_t)c * kEmbd) + i;
-                    float4 rv = *rp;
-                    rv.x += r2x * sc[c]; rv.y += r2y * sc[c]; rv.z += r2z * sc[c]; rv.w += r2w * sc[c];
-                    *rp = rv;
+                    for (int c = 0; c < kHc; ++c) {
+                        float4* rp = (float4*)(R_hcw + (size_t)t * kD + (size_t)c * kEmbd) + i;
+                        float4 rv = *rp;
+                        rv.x += r2x * sc[c]; rv.y += r2y * sc[c]; rv.z += r2z * sc[c]; rv.w += r2w * sc[c];
+                        *rp = rv;
+                    }
                 }
             }
         }
@@ -860,6 +883,184 @@ static inline void dot_row_scalar(const uint8_t* __restrict__ row, int K, uint32
                 const float w = d * (float)((int)((qs[j >> 2] >> (2 * (j & 3))) & 3u) - 1);
                 for (int a = 0; a < nact; ++a) out[a] += w * ax[a][xoff + j];
             }
+        }
+    } else if (type == gx::kT_MXFP4) {
+        for (int a = 0; a < nact; ++a) out[a] = gx::mxfp4::dot_row_mxfp4_scalar(row, ax[a], K);
+    } else if (type == gx::kT_Q2_K) {
+        const int nb = K >> 8;
+        float acc[kMaxT][16];
+        for (int a = 0; a < nact; ++a) for (int l = 0; l < 16; ++l) acc[a][l] = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 84;
+            const float d    = cpu_h2f(gx::u16_load(blk + 80));
+            const float dmin = cpu_h2f(gx::u16_load(blk + 82));
+            const uint8_t* scales = blk;
+            const uint8_t* qs     = blk + 16;
+            for (int n = 0; n < 2; ++n) {
+                const uint8_t* q = qs + n * 32;
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int ib = 4 * n + jj;
+                    const int sh = 2 * jj;
+                    const int xoff = (b << 8) + (ib << 5);
+                    const uint8_t sc0 = scales[2 * ib];
+                    const uint8_t sc1 = scales[2 * ib + 1];
+                    const float dl0 = d * (float)(sc0 & 0x0Fu);
+                    const float ml0 = dmin * (float)(sc0 >> 4);
+                    const float dl1 = d * (float)(sc1 & 0x0Fu);
+                    const float ml1 = dmin * (float)(sc1 >> 4);
+                    for (int a = 0; a < nact; ++a) {
+                        const float* xp = ax[a] + xoff;
+                        for (int l = 0; l < 16; ++l) {
+                            const float w0 = std::fma(dl0, (float)((q[l] >> sh) & 3u), -ml0);
+                            acc[a][l] = std::fma(w0, xp[l], acc[a][l]);
+                        }
+                        for (int l = 0; l < 16; ++l) {
+                            const float w1 = std::fma(dl1, (float)((q[l + 16] >> sh) & 3u), -ml1);
+                            acc[a][l] = std::fma(w1, xp[l + 16], acc[a][l]);
+                        }
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < nact; ++a) {
+            float s8[8], s4[4];
+            for (int i = 0; i < 8; ++i) s8[i] = acc[a][i] + acc[a][i + 8];
+            for (int i = 0; i < 4; ++i) s4[i] = s8[i] + s8[i + 4];
+            out[a] = (s4[0] + s4[2]) + (s4[1] + s4[3]);
+        }
+    } else if (type == gx::kT_IQ2_XXS) {
+        const int nb = K >> 8;
+        float acc[kMaxT][16];
+        for (int a = 0; a < nact; ++a) for (int l = 0; l < 16; ++l) acc[a][l] = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 66;
+            const float d = cpu_h2f(gx::u16_load(blk));
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t aux0 = gx::u32_load(blk + 2 + 8 * ib);
+                const uint32_t aux1 = gx::u32_load(blk + 6 + 8 * ib);
+                const float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+                const uint64_t g[4] = {
+                    gxiq::iq2xxs_grid[aux0 & 0xFFu],
+                    gxiq::iq2xxs_grid[(aux0 >> 8) & 0xFFu],
+                    gxiq::iq2xxs_grid[(aux0 >> 16) & 0xFFu],
+                    gxiq::iq2xxs_grid[aux0 >> 24]
+                };
+                const uint8_t sg[4] = {
+                    gxiq::ksigns_iq2xs[aux1 & 127u],
+                    gxiq::ksigns_iq2xs[(aux1 >> 7) & 127u],
+                    gxiq::ksigns_iq2xs[(aux1 >> 14) & 127u],
+                    gxiq::ksigns_iq2xs[(aux1 >> 21) & 127u]
+                };
+                const int xoff = (b << 8) + (ib << 5);
+                for (int a = 0; a < nact; ++a) {
+                    const float* xp = ax[a] + xoff;
+                    for (int l = 0; l < 2; ++l) {
+                        for (int j = 0; j < 8; ++j) {
+                            float w = (float)(int)((g[l] >> (8 * j)) & 0xFFull);
+                            if (sg[l] & (1u << j)) w = -w;
+                            acc[a][8 * l + j] = std::fma(db * w, xp[8 * l + j], acc[a][8 * l + j]);
+                        }
+                    }
+                    for (int l = 0; l < 2; ++l) {
+                        for (int j = 0; j < 8; ++j) {
+                            float w = (float)(int)((g[l + 2] >> (8 * j)) & 0xFFull);
+                            if (sg[l + 2] & (1u << j)) w = -w;
+                            acc[a][8 * l + j] = std::fma(db * w, xp[16 + 8 * l + j], acc[a][8 * l + j]);
+                        }
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < nact; ++a) {
+            float s8[8], s4[4];
+            for (int i = 0; i < 8; ++i) s8[i] = acc[a][i] + acc[a][i + 8];
+            for (int i = 0; i < 4; ++i) s4[i] = s8[i] + s8[i + 4];
+            out[a] = (s4[0] + s4[2]) + (s4[1] + s4[3]);
+        }
+    } else if (type == gx::kT_IQ2_XS) {
+        const int nb = K >> 8;
+        float acc[kMaxT][16];
+        for (int a = 0; a < nact; ++a) for (int l = 0; l < 16; ++l) acc[a][l] = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 74;
+            const float d = cpu_h2f(gx::u16_load(blk));
+            const uint8_t* sc = blk + 66;
+            for (int ib = 0; ib < 8; ++ib) {
+                const float db0 = d * (0.5f + (float)(sc[ib] & 0x0Fu)) * 0.25f;
+                const float db1 = d * (0.5f + (float)(sc[ib] >> 4)) * 0.25f;
+                uint64_t g[4]; uint8_t sg[4];
+                for (int l = 0; l < 4; ++l) {
+                    const uint16_t q16 = gx::u16_load(blk + 2 + 2 * (4 * ib + l));
+                    g[l] = gxiq::iq2xs_grid[q16 & 511u];
+                    sg[l] = gxiq::ksigns_iq2xs[q16 >> 9];
+                }
+                const int xoff = (b << 8) + (ib << 5);
+                for (int a = 0; a < nact; ++a) {
+                    const float* xp = ax[a] + xoff;
+                    for (int l = 0; l < 2; ++l) {
+                        for (int j = 0; j < 8; ++j) {
+                            float w = (float)(int)((g[l] >> (8 * j)) & 0xFFull);
+                            if (sg[l] & (1u << j)) w = -w;
+                            acc[a][8 * l + j] = std::fma(db0 * w, xp[8 * l + j], acc[a][8 * l + j]);
+                        }
+                    }
+                    for (int l = 0; l < 2; ++l) {
+                        for (int j = 0; j < 8; ++j) {
+                            float w = (float)(int)((g[l + 2] >> (8 * j)) & 0xFFull);
+                            if (sg[l + 2] & (1u << j)) w = -w;
+                            acc[a][8 * l + j] = std::fma(db1 * w, xp[16 + 8 * l + j], acc[a][8 * l + j]);
+                        }
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < nact; ++a) {
+            float s8[8], s4[4];
+            for (int i = 0; i < 8; ++i) s8[i] = acc[a][i] + acc[a][i + 8];
+            for (int i = 0; i < 4; ++i) s4[i] = s8[i] + s8[i + 4];
+            out[a] = (s4[0] + s4[2]) + (s4[1] + s4[3]);
+        }
+    } else if (type == gx::kT_IQ1_S) {
+        const int nb = K >> 8;
+        float acc[kMaxT][16];
+        for (int a = 0; a < nact; ++a) for (int l = 0; l < 16; ++l) acc[a][l] = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 50;
+            const float d = cpu_h2f(gx::u16_load(blk));
+            const uint8_t* qs = blk + 2;
+            const uint8_t* qh = blk + 34;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t qhi = gx::u16_load(qh + 2 * ib);
+                const float dl = d * (float)(2u * ((qhi >> 12) & 7u) + 1u);
+                const float delta = (qhi & 0x8000u) ? -0.125f : 0.125f;
+                uint16_t g[4];
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t gi = (uint32_t)qs[4 * ib + l] | (((uint32_t)(qhi >> (3 * l)) & 7u) << 8);
+                    g[l] = gxiq::iq1s_grid16[gi & 2047u];
+                }
+                const int xoff = (b << 8) + (ib << 5);
+                for (int a = 0; a < nact; ++a) {
+                    const float* xp = ax[a] + xoff;
+                    for (int l = 0; l < 2; ++l) {
+                        for (int j = 0; j < 8; ++j) {
+                            const float w = dl * ((float)((int)((g[l] >> (2 * j)) & 3u) - 1) + delta);
+                            acc[a][8 * l + j] = std::fma(w, xp[8 * l + j], acc[a][8 * l + j]);
+                        }
+                    }
+                    for (int l = 0; l < 2; ++l) {
+                        for (int j = 0; j < 8; ++j) {
+                            const float w = dl * ((float)((int)((g[l + 2] >> (2 * j)) & 3u) - 1) + delta);
+                            acc[a][8 * l + j] = std::fma(w, xp[16 + 8 * l + j], acc[a][8 * l + j]);
+                        }
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < nact; ++a) {
+            float s8[8], s4[4];
+            for (int i = 0; i < 8; ++i) s8[i] = acc[a][i] + acc[a][i + 8];
+            for (int i = 0; i < 4; ++i) s4[i] = s8[i] + s8[i + 4];
+            out[a] = (s4[0] + s4[2]) + (s4[1] + s4[3]);
         }
     } else {
         for (int a = 0; a < nact; ++a) out[a] = NAN;
@@ -1343,6 +1544,174 @@ static float dot_row_avx512_t1(const uint8_t* __restrict__ row, int K, uint32_t 
             const __m512 sub1 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(xp + 48), _mm512_mul_ps(w2, _mm512_loadu_ps(xp + 32)));
             acc1 = _mm512_fmadd_ps(vd, sub1, acc1);
         }
+    } else if (type == gx::kT_MXFP4) {
+        const __m128i vlut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12,
+                                           0, -1, -2, -3, -4, -6, -8, -12);
+        const __m128i m0f  = _mm_set1_epi8(0x0F);
+        const int nsb = K >> 5;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = row + (size_t)sb * 17;
+            if constexpr (NTA) {
+                if (sb + 6 < nsb) _mm_prefetch((const char*)(blk + 6 * 17), _MM_HINT_NTA);
+            }
+            const __m512 vd  = _mm512_set1_ps(gx::mxfp4::e8m0_to_fp32_half(blk[0]));
+            const __m128i qb = _mm_loadu_si128((const __m128i*)(blk + 1));
+            const __m512 w0  = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(vlut, _mm_and_si128(qb, m0f))));
+            const __m512 w1  = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(vlut, _mm_and_si128(_mm_srli_epi16(qb, 4), m0f))));
+            const float* xp  = x + (sb << 5);
+            const __m512 sub = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp + 16),
+                                               _mm512_mul_ps(w0, _mm512_loadu_ps(xp)));
+            acc0 = _mm512_fmadd_ps(vd, sub, acc0);
+        }
+        return gx::mxfp4::hsum512_ps_avx512(acc0);
+    } else if (type == gx::kT_Q2_K) {
+        const __m512i m3 = _mm512_set1_epi32(3);
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 84;
+            if constexpr (NTA) {
+                if (b + 2 < nb) {
+                    const char* pf = (const char*)(blk + 2 * 84);
+                    _mm_prefetch(pf, _MM_HINT_NTA);
+                    _mm_prefetch(pf + 64, _MM_HINT_NTA);
+                }
+            }
+            const float d    = _cvtsh_ss(gx::u16_load(blk + 80));
+            const float dmin = _cvtsh_ss(gx::u16_load(blk + 82));
+            const uint8_t* scales = blk;
+            const uint8_t* qs     = blk + 16;
+            const float* xb       = x + (b << 8);
+            for (int n = 0; n < 2; ++n) {
+                const __m512i q0_raw = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(qs + n * 32)));
+                const __m512i q1_raw = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(qs + n * 32 + 16)));
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int ib = 4 * n + jj;
+                    const int sh = 2 * jj;
+                    const uint8_t sc0 = scales[2 * ib];
+                    const uint8_t sc1 = scales[2 * ib + 1];
+                    const __m512 vdl0 = _mm512_set1_ps(d * (float)(sc0 & 0x0Fu));
+                    const __m512 vml0 = _mm512_set1_ps(dmin * (float)(sc0 >> 4));
+                    const __m512 vdl1 = _mm512_set1_ps(d * (float)(sc1 & 0x0Fu));
+                    const __m512 vml1 = _mm512_set1_ps(dmin * (float)(sc1 >> 4));
+                    const __m512 w0 = _mm512_fmsub_ps(vdl0, _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srli_epi32(q0_raw, sh), m3)), vml0);
+                    const __m512 w1 = _mm512_fmsub_ps(vdl1, _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srli_epi32(q1_raw, sh), m3)), vml1);
+                    const float* xp = xb + (ib << 5);
+                    acc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xp), acc0);
+                    acc0 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp + 16), acc0);
+                }
+            }
+        }
+        return gx::mxfp4::hsum512_ps_avx512(acc0);
+    } else if (type == gx::kT_IQ2_XXS) {
+        const __m512 z0 = _mm512_setzero_ps();
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 66;
+            if constexpr (NTA) {
+                if (b + 2 < nb) _mm_prefetch((const char*)(blk + 2 * 66), _MM_HINT_NTA);
+            }
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            const float* xb = x + (b << 8);
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t aux0 = gx::u32_load(blk + 2 + 8 * ib);
+                const uint32_t aux1 = gx::u32_load(blk + 6 + 8 * ib);
+                const __m512 vdb = _mm512_set1_ps(d * (0.5f + (float)(aux1 >> 28)) * 0.25f);
+                const float* xp = xb + (ib << 5);
+                {
+                    const __m128i g16 = _mm_set_epi64x(
+                        (long long)gxiq::iq2xxs_grid[(aux0 >> 8) & 0xFFu],
+                        (long long)gxiq::iq2xxs_grid[aux0 & 0xFFu]);
+                    const uint16_t sm = (uint16_t)gxiq::ksigns_iq2xs[aux1 & 127u] |
+                                        ((uint16_t)gxiq::ksigns_iq2xs[(aux1 >> 7) & 127u] << 8);
+                    __m512 w = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g16));
+                    w = _mm512_mask_sub_ps(w, (__mmask16)sm, z0, w);
+                    acc0 = _mm512_fmadd_ps(_mm512_mul_ps(vdb, w), _mm512_loadu_ps(xp), acc0);
+                }
+                {
+                    const __m128i g16 = _mm_set_epi64x(
+                        (long long)gxiq::iq2xxs_grid[aux0 >> 24],
+                        (long long)gxiq::iq2xxs_grid[(aux0 >> 16) & 0xFFu]);
+                    const uint16_t sm = (uint16_t)gxiq::ksigns_iq2xs[(aux1 >> 14) & 127u] |
+                                        ((uint16_t)gxiq::ksigns_iq2xs[(aux1 >> 21) & 127u] << 8);
+                    __m512 w = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g16));
+                    w = _mm512_mask_sub_ps(w, (__mmask16)sm, z0, w);
+                    acc0 = _mm512_fmadd_ps(_mm512_mul_ps(vdb, w), _mm512_loadu_ps(xp + 16), acc0);
+                }
+            }
+        }
+        return gx::mxfp4::hsum512_ps_avx512(acc0);
+    } else if (type == gx::kT_IQ2_XS) {
+        const __m512 z0 = _mm512_setzero_ps();
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 74;
+            if constexpr (NTA) {
+                if (b + 2 < nb) _mm_prefetch((const char*)(blk + 2 * 74), _MM_HINT_NTA);
+            }
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            const uint8_t* sc = blk + 66;
+            const float* xb = x + (b << 8);
+            for (int ib = 0; ib < 8; ++ib) {
+                const __m512 vd0 = _mm512_set1_ps(d * (0.5f + (float)(sc[ib] & 0x0Fu)) * 0.25f);
+                const __m512 vd1 = _mm512_set1_ps(d * (0.5f + (float)(sc[ib] >> 4)) * 0.25f);
+                const uint16_t q0 = gx::u16_load(blk + 2 + 2 * (4 * ib + 0));
+                const uint16_t q1 = gx::u16_load(blk + 2 + 2 * (4 * ib + 1));
+                const uint16_t q2 = gx::u16_load(blk + 2 + 2 * (4 * ib + 2));
+                const uint16_t q3 = gx::u16_load(blk + 2 + 2 * (4 * ib + 3));
+                const float* xp = xb + (ib << 5);
+                {
+                    const __m128i g16 = _mm_set_epi64x(
+                        (long long)gxiq::iq2xs_grid[q1 & 511u],
+                        (long long)gxiq::iq2xs_grid[q0 & 511u]);
+                    const uint16_t sm = (uint16_t)gxiq::ksigns_iq2xs[q0 >> 9] |
+                                        ((uint16_t)gxiq::ksigns_iq2xs[q1 >> 9] << 8);
+                    __m512 w = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g16));
+                    w = _mm512_mask_sub_ps(w, (__mmask16)sm, z0, w);
+                    acc0 = _mm512_fmadd_ps(_mm512_mul_ps(vd0, w), _mm512_loadu_ps(xp), acc0);
+                }
+                {
+                    const __m128i g16 = _mm_set_epi64x(
+                        (long long)gxiq::iq2xs_grid[q3 & 511u],
+                        (long long)gxiq::iq2xs_grid[q2 & 511u]);
+                    const uint16_t sm = (uint16_t)gxiq::ksigns_iq2xs[q2 >> 9] |
+                                        ((uint16_t)gxiq::ksigns_iq2xs[q3 >> 9] << 8);
+                    __m512 w = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g16));
+                    w = _mm512_mask_sub_ps(w, (__mmask16)sm, z0, w);
+                    acc0 = _mm512_fmadd_ps(_mm512_mul_ps(vd1, w), _mm512_loadu_ps(xp + 16), acc0);
+                }
+            }
+        }
+        return gx::mxfp4::hsum512_ps_avx512(acc0);
+    } else if (type == gx::kT_IQ1_S) {
+        const __m512i vsh = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const __m512i vm3 = _mm512_set1_epi32(3);
+        const __m512i vm1 = _mm512_set1_epi32(1);
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 50;
+            if constexpr (NTA) {
+                if (b + 2 < nb) _mm_prefetch((const char*)(blk + 2 * 50), _MM_HINT_NTA);
+            }
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            const uint8_t* qs = blk + 2;
+            const uint8_t* qh = blk + 34;
+            const float* xb = x + (b << 8);
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t qhi = gx::u16_load(qh + 2 * ib);
+                const __m512 vdl = _mm512_set1_ps(d * (float)(2u * ((qhi >> 12) & 7u) + 1u));
+                const __m512 vdt = _mm512_set1_ps((qhi & 0x8000u) ? -0.125f : 0.125f);
+                const uint32_t g01 = (uint32_t)gxiq::iq1s_grid16[(uint32_t)qs[4 * ib + 0] | (((uint32_t)(qhi >> 0) & 7u) << 8)] |
+                                     ((uint32_t)gxiq::iq1s_grid16[(uint32_t)qs[4 * ib + 1] | (((uint32_t)(qhi >> 3) & 7u) << 8)] << 16);
+                const uint32_t g23 = (uint32_t)gxiq::iq1s_grid16[(uint32_t)qs[4 * ib + 2] | (((uint32_t)(qhi >> 6) & 7u) << 8)] |
+                                     ((uint32_t)gxiq::iq1s_grid16[(uint32_t)qs[4 * ib + 3] | (((uint32_t)(qhi >> 9) & 7u) << 8)] << 16);
+                const __m512 w0 = _mm512_mul_ps(vdl, _mm512_add_ps(unpack16_q20_avx512(g01, vsh, vm3, vm1), vdt));
+                const __m512 w1 = _mm512_mul_ps(vdl, _mm512_add_ps(unpack16_q20_avx512(g23, vsh, vm3, vm1), vdt));
+                const float* xp = xb + (ib << 5);
+                acc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xp), acc0);
+                acc0 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp + 16), acc0);
+            }
+        }
+        return gx::mxfp4::hsum512_ps_avx512(acc0);
     } else {
         float tmp = 0.0f;
         const float* axp[1] = {x};
@@ -2148,6 +2517,152 @@ static void dot_row_avx512_n(const uint8_t* __restrict__ row, int K, uint32_t ty
             const __m512 w3 = unpack16_q20_avx512(gx::u32_load(qs + 12), vsh, vm3, vm1);
             fold_pair_avx512(vd, w2, w3, (b << 6) + 32, 1, ax, nact, acc0, acc1);
         }
+    } else if (type == gx::kT_MXFP4) {
+        const __m128i vlut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12,
+                                           0, -1, -2, -3, -4, -6, -8, -12);
+        const __m128i m0f  = _mm_set1_epi8(0x0F);
+        const int nsb = K >> 5;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = row + (size_t)sb * 17;
+            if (sb + 6 < nsb) _mm_prefetch((const char*)(blk + 6 * 17), _MM_HINT_NTA);
+            const __m512 vd  = _mm512_set1_ps(gx::mxfp4::e8m0_to_fp32_half(blk[0]));
+            const __m128i qb = _mm_loadu_si128((const __m128i*)(blk + 1));
+            const __m512 w0  = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(vlut, _mm_and_si128(qb, m0f))));
+            const __m512 w1  = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(vlut, _mm_and_si128(_mm_srli_epi16(qb, 4), m0f))));
+            const int xoff = sb << 5;
+            for (int a = 0; a < nact; ++a) {
+                const float* xp  = ax[a] + xoff;
+                const __m512 sub = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp + 16),
+                                                   _mm512_mul_ps(w0, _mm512_loadu_ps(xp)));
+                acc0[a] = _mm512_fmadd_ps(vd, sub, acc0[a]);
+            }
+        }
+        for (int a = 0; a < nact; ++a) out[a] = gx::mxfp4::hsum512_ps_avx512(acc0[a]);
+        return;
+    } else if (type == gx::kT_Q2_K) {
+        const __m512i m3 = _mm512_set1_epi32(3);
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 84;
+            const float d    = _cvtsh_ss(gx::u16_load(blk + 80));
+            const float dmin = _cvtsh_ss(gx::u16_load(blk + 82));
+            const uint8_t* scales = blk;
+            const uint8_t* qs     = blk + 16;
+            for (int n = 0; n < 2; ++n) {
+                const __m512i q0_raw = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(qs + n * 32)));
+                const __m512i q1_raw = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(qs + n * 32 + 16)));
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int ib = 4 * n + jj;
+                    const int sh = 2 * jj;
+                    const uint8_t sc0 = scales[2 * ib];
+                    const uint8_t sc1 = scales[2 * ib + 1];
+                    const __m512 vdl0 = _mm512_set1_ps(d * (float)(sc0 & 0x0Fu));
+                    const __m512 vml0 = _mm512_set1_ps(dmin * (float)(sc0 >> 4));
+                    const __m512 vdl1 = _mm512_set1_ps(d * (float)(sc1 & 0x0Fu));
+                    const __m512 vml1 = _mm512_set1_ps(dmin * (float)(sc1 >> 4));
+                    const __m512 w0 = _mm512_fmsub_ps(vdl0, _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srli_epi32(q0_raw, sh), m3)), vml0);
+                    const __m512 w1 = _mm512_fmsub_ps(vdl1, _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srli_epi32(q1_raw, sh), m3)), vml1);
+                    const int xoff = (b << 8) + (ib << 5);
+                    for (int a = 0; a < nact; ++a) {
+                        const float* xp = ax[a] + xoff;
+                        acc0[a] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xp), acc0[a]);
+                        acc0[a] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp + 16), acc0[a]);
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < nact; ++a) out[a] = gx::mxfp4::hsum512_ps_avx512(acc0[a]);
+        return;
+    } else if (type == gx::kT_IQ2_XXS) {
+        const __m512 z0 = _mm512_setzero_ps();
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 66;
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t aux0 = gx::u32_load(blk + 2 + 8 * ib);
+                const uint32_t aux1 = gx::u32_load(blk + 6 + 8 * ib);
+                const __m512 vdb = _mm512_set1_ps(d * (0.5f + (float)(aux1 >> 28)) * 0.25f);
+                const __m128i g01 = _mm_set_epi64x((long long)gxiq::iq2xxs_grid[(aux0 >> 8) & 0xFFu], (long long)gxiq::iq2xxs_grid[aux0 & 0xFFu]);
+                const uint16_t sm0 = (uint16_t)gxiq::ksigns_iq2xs[aux1 & 127u] | ((uint16_t)gxiq::ksigns_iq2xs[(aux1 >> 7) & 127u] << 8);
+                __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g01));
+                w0 = _mm512_mul_ps(vdb, _mm512_mask_sub_ps(w0, (__mmask16)sm0, z0, w0));
+                const __m128i g23 = _mm_set_epi64x((long long)gxiq::iq2xxs_grid[aux0 >> 24], (long long)gxiq::iq2xxs_grid[(aux0 >> 16) & 0xFFu]);
+                const uint16_t sm1 = (uint16_t)gxiq::ksigns_iq2xs[(aux1 >> 14) & 127u] | ((uint16_t)gxiq::ksigns_iq2xs[(aux1 >> 21) & 127u] << 8);
+                __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g23));
+                w1 = _mm512_mul_ps(vdb, _mm512_mask_sub_ps(w1, (__mmask16)sm1, z0, w1));
+                const int xoff = (b << 8) + (ib << 5);
+                for (int a = 0; a < nact; ++a) {
+                    const float* xp = ax[a] + xoff;
+                    acc0[a] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xp), acc0[a]);
+                    acc0[a] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp + 16), acc0[a]);
+                }
+            }
+        }
+        for (int a = 0; a < nact; ++a) out[a] = gx::mxfp4::hsum512_ps_avx512(acc0[a]);
+        return;
+    } else if (type == gx::kT_IQ2_XS) {
+        const __m512 z0 = _mm512_setzero_ps();
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 74;
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            const uint8_t* sc = blk + 66;
+            for (int ib = 0; ib < 8; ++ib) {
+                const __m512 vd0 = _mm512_set1_ps(d * (0.5f + (float)(sc[ib] & 0x0Fu)) * 0.25f);
+                const __m512 vd1 = _mm512_set1_ps(d * (0.5f + (float)(sc[ib] >> 4)) * 0.25f);
+                const uint16_t q0 = gx::u16_load(blk + 2 + 2 * (4 * ib + 0));
+                const uint16_t q1 = gx::u16_load(blk + 2 + 2 * (4 * ib + 1));
+                const uint16_t q2 = gx::u16_load(blk + 2 + 2 * (4 * ib + 2));
+                const uint16_t q3 = gx::u16_load(blk + 2 + 2 * (4 * ib + 3));
+                const __m128i g01 = _mm_set_epi64x((long long)gxiq::iq2xs_grid[q1 & 511u], (long long)gxiq::iq2xs_grid[q0 & 511u]);
+                const uint16_t sm0 = (uint16_t)gxiq::ksigns_iq2xs[q0 >> 9] | ((uint16_t)gxiq::ksigns_iq2xs[q1 >> 9] << 8);
+                __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g01));
+                w0 = _mm512_mul_ps(vd0, _mm512_mask_sub_ps(w0, (__mmask16)sm0, z0, w0));
+                const __m128i g23 = _mm_set_epi64x((long long)gxiq::iq2xs_grid[q3 & 511u], (long long)gxiq::iq2xs_grid[q2 & 511u]);
+                const uint16_t sm1 = (uint16_t)gxiq::ksigns_iq2xs[q2 >> 9] | ((uint16_t)gxiq::ksigns_iq2xs[q3 >> 9] << 8);
+                __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g23));
+                w1 = _mm512_mul_ps(vd1, _mm512_mask_sub_ps(w1, (__mmask16)sm1, z0, w1));
+                const int xoff = (b << 8) + (ib << 5);
+                for (int a = 0; a < nact; ++a) {
+                    const float* xp = ax[a] + xoff;
+                    acc0[a] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xp), acc0[a]);
+                    acc0[a] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp + 16), acc0[a]);
+                }
+            }
+        }
+        for (int a = 0; a < nact; ++a) out[a] = gx::mxfp4::hsum512_ps_avx512(acc0[a]);
+        return;
+    } else if (type == gx::kT_IQ1_S) {
+        const __m512i vsh = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const __m512i vm3 = _mm512_set1_epi32(3);
+        const __m512i vm1 = _mm512_set1_epi32(1);
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 50;
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            const uint8_t* qs = blk + 2;
+            const uint8_t* qh = blk + 34;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t qhi = gx::u16_load(qh + 2 * ib);
+                const __m512 vdl = _mm512_set1_ps(d * (float)(2u * ((qhi >> 12) & 7u) + 1u));
+                const __m512 vdt = _mm512_set1_ps((qhi & 0x8000u) ? -0.125f : 0.125f);
+                const uint32_t g01 = (uint32_t)gxiq::iq1s_grid16[(uint32_t)qs[4 * ib + 0] | (((uint32_t)(qhi >> 0) & 7u) << 8)] |
+                                     ((uint32_t)gxiq::iq1s_grid16[(uint32_t)qs[4 * ib + 1] | (((uint32_t)(qhi >> 3) & 7u) << 8)] << 16);
+                const uint32_t g23 = (uint32_t)gxiq::iq1s_grid16[(uint32_t)qs[4 * ib + 2] | (((uint32_t)(qhi >> 6) & 7u) << 8)] |
+                                     ((uint32_t)gxiq::iq1s_grid16[(uint32_t)qs[4 * ib + 3] | (((uint32_t)(qhi >> 9) & 7u) << 8)] << 16);
+                const __m512 w0 = _mm512_mul_ps(vdl, _mm512_add_ps(unpack16_q20_avx512(g01, vsh, vm3, vm1), vdt));
+                const __m512 w1 = _mm512_mul_ps(vdl, _mm512_add_ps(unpack16_q20_avx512(g23, vsh, vm3, vm1), vdt));
+                const int xoff = (b << 8) + (ib << 5);
+                for (int a = 0; a < nact; ++a) {
+                    const float* xp = ax[a] + xoff;
+                    acc0[a] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xp), acc0[a]);
+                    acc0[a] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp + 16), acc0[a]);
+                }
+            }
+        }
+        for (int a = 0; a < nact; ++a) out[a] = gx::mxfp4::hsum512_ps_avx512(acc0[a]);
+        return;
     } else {
         dot_row_scalar(row, K, type, ax, nact, out);
         return;
@@ -2167,6 +2682,12 @@ static inline void dot_row_avx512(const uint8_t* __restrict__ row, int K, uint32
 }
 #endif  // __x86_64__
 
+static inline float cpu_moe_eval_act(int act_kind, float act_clamp, float g, float u) {
+    if (act_kind == GX_CU_ACT_RELU2_CLAMP) return gx::mxfp4::relu2_tanh_clamp_f32(u, act_clamp);
+    if (act_kind == GX_CU_ACT_SWIGLU_CLAMP) return gx::mxfp4::swiglu_clamp_f32(g, u, act_clamp);
+    return (g / (1.0f + std::exp(-g))) * u;
+}
+
 }  // namespace cpumoe
 }  // namespace gx
 
@@ -2176,6 +2697,7 @@ static inline void dot_row_avx512(const uint8_t* __restrict__ row, int K, uint32
 
 namespace gx {
 namespace cpumoe {
+#if !defined(GX_CPU_MOE_HOST_ONLY_DOT_TEST)
 
 // ============================================================================================
 // SHARED LOCK-FREE 7800X3D WORKER POOL (serves BOTH GPU 0 and GPU 1 concurrently)
@@ -2225,8 +2747,8 @@ struct LayerMeta {
 
 struct CpuMoePool {
     static constexpr int kRowChunk = 32;
-    static constexpr int kGuChunksPerExp = kFfn / kRowChunk;   // 20 (QFN) / 16 (35B)
-    static constexpr int kDnChunks       = kEmbd / kRowChunk;  // 80 (QFN) / 64 (35B)
+    static constexpr int kGuChunksPerExp = kFfn / kRowChunk;   // 20 (QFN) / 16 (35B) / 128 (NemoChonk)
+    static constexpr int kDnChunks       = kMoeIn / kRowChunk; // 80 (QFN) / 64 (35B) / 24 (NemoChonk)
 
     struct CardCtx {
         CpuMoeRing* ring = nullptr;
@@ -2272,9 +2794,29 @@ struct CpuMoePool {
         const uint8_t* p2_u[kMaxCold];
         const uint8_t* p2_d[kMaxCold];
         int32_t  p2_b_slot[kMaxCold];
-        // SwiGLU intermediate hbuf[u][t][kFfn] (80 * 8 * 640 * 4 = 1.6 MB -> fits in 3D V-Cache!)
-        alignas(64) float hbuf[kMaxCold][kMaxT][kFfn];
-        alignas(64) float t4_cpu_out[kMaxT][kEmbd];
+        // SwiGLU / ReLU^2 intermediate hbuf[u][t][kFfn], lazily heap-allocated on start() to avoid
+        // 84 MiB static BSS on kFfn=4096 specs (NemoChonk) when CpuMoePool is unused.
+        static constexpr size_t kHbufElems = (size_t)kMaxCold * (size_t)kMaxT * (size_t)kFfn;
+        float* hbuf_raw = nullptr;
+        alignas(64) float t4_cpu_out[kMaxT][kMoeIn];
+        inline float* hbuf_ptr(uint32_t u, int t) noexcept {
+            return hbuf_raw + ((size_t)u * (size_t)kMaxT + (size_t)t) * (size_t)kFfn;
+        }
+        inline const float* hbuf_ptr(uint32_t u, int t) const noexcept {
+            return hbuf_raw + ((size_t)u * (size_t)kMaxT + (size_t)t) * (size_t)kFfn;
+        }
+        bool ensure_hbuf() {
+            if (hbuf_raw) return true;
+            const size_t bytes = ((kHbufElems * sizeof(float) + 63ull) & ~63ull);
+            void* p = nullptr;
+            if (posix_memalign(&p, 64, bytes) != 0 || !p) return false;
+            std::memset(p, 0, bytes);
+            hbuf_raw = static_cast<float*>(p);
+            return true;
+        }
+        void free_hbuf() {
+            if (hbuf_raw) { std::free(hbuf_raw); hbuf_raw = nullptr; }
+        }
         // Telemetry
         std::atomic<uint64_t> req_calls{0};
         std::atomic<uint64_t> cold_experts{0};
@@ -2331,6 +2873,12 @@ struct CpuMoePool {
 
     static inline float silu_h(float x) { return x / (1.0f + std::exp(-x)); }
 
+    static inline float eval_act_h(int act_kind, float act_clamp, float g, float u) {
+        if (act_kind == GX_CU_ACT_RELU2_CLAMP) return gx::mxfp4::relu2_tanh_clamp_f32(u, act_clamp);
+        if (act_kind == GX_CU_ACT_SWIGLU_CLAMP) return gx::mxfp4::swiglu_clamp_f32(g, u, act_clamp);
+        return silu_h(g) * u;
+    }
+
     void run_gu_chunk(int r, uint32_t chunk, uint32_t ep, uint64_t gu_end) {
         CardCtx& C = card[r];
         const uint32_t cu_idx = chunk / kGuChunksPerExp;
@@ -2339,9 +2887,12 @@ struct CpuMoePool {
         const LayerMeta& M = C.lay[C.cur_L];
         const CpuMoeRing* R = C.ring;
         const int hs = R->cold_host_slot[u];
-        const bool is_p2 = (C.cur_has_t4 && C.u_is_t4[u] == 2u && C.p2_g[u] != nullptr);
+        const bool is_p2 = (C.cur_has_t4 && C.u_is_t4[u] == 2u && C.p2_u[u] != nullptr);
         if (v03_rt && !is_p2 && M.mmap_mode) v03_rt->mark_warm(r, (int)C.cur_L, hs);
-        const uint8_t* ex_g = is_p2 ? C.p2_g[u] : M.gate_ptr(hs);
+        const bool non_gated = (M.ex_gb <= 0 || gx::ActiveSpec::kRelu2ClampLimit > 0.0f);
+        const float swiglu_lim = gx::ActiveSpec::kSwiGluLimit;
+        const float relu2_lim  = gx::ActiveSpec::kRelu2ClampLimit;
+        const uint8_t* ex_g = non_gated ? nullptr : (is_p2 ? C.p2_g[u] : M.gate_ptr(hs));
         const uint8_t* ex_u = is_p2 ? C.p2_u[u] : M.up_ptr(hs);
         const uint32_t mask = R->cold_mask[u];
         const float* ax[kMaxT];
@@ -2352,13 +2903,22 @@ struct CpuMoePool {
             if ((mask >> t) & 1u) { ax[nact] = R->mixed_buf[mslot][t]; at[nact] = (int)t; ++nact; }
         }
         if (nact > 0) {
-            if (is_p2 && C.cur_t4_exact) {
+            if (non_gated) {
+                float au[kMaxT];
+                for (int row = r0; row < r0 + kRowChunk; ++row) {
+                    eval_dot(ex_u + (int64_t)row * M.ex_rbu, kMoeIn, M.ex_ut, ax, nact, au);
+                    for (int a = 0; a < nact; ++a)
+                        C.hbuf_ptr(u, at[a])[row] = gx::mxfp4::relu2_tanh_clamp_f32(au[a], relu2_lim);
+                }
+            } else if (is_p2 && C.cur_t4_exact) {
                 float ag[kMaxT], au[kMaxT];
                 for (int row = r0; row < r0 + kRowChunk; ++row) {
-                    gx::nvmemoe::dot_row_t4_exact(ex_g + (int64_t)row * M.ex_rbg, kEmbd, M.ex_gt, ax, nact, ag);
-                    gx::nvmemoe::dot_row_t4_exact(ex_u + (int64_t)row * M.ex_rbu, kEmbd, M.ex_ut, ax, nact, au);
+                    gx::nvmemoe::dot_row_t4_exact(ex_g + (int64_t)row * M.ex_rbg, kMoeIn, M.ex_gt, ax, nact, ag);
+                    gx::nvmemoe::dot_row_t4_exact(ex_u + (int64_t)row * M.ex_rbu, kMoeIn, M.ex_ut, ax, nact, au);
                     for (int a = 0; a < nact; ++a)
-                        C.hbuf[u][at[a]][row] = gx::nvmemoe::t4_silu_ieee(ag[a]) * au[a];
+                        C.hbuf_ptr(u, at[a])[row] = (swiglu_lim > 0.0f)
+                            ? gx::mxfp4::swiglu_clamp_f32(ag[a], au[a], swiglu_lim)
+                            : (gx::nvmemoe::t4_silu_ieee(ag[a]) * au[a]);
                 }
             } else
 #if defined(__x86_64__)
@@ -2369,39 +2929,41 @@ struct CpuMoePool {
                  M.ex_gt == gx::kT_IQ4_NL || M.ex_gt == gx::kT_Q4_K ||
                  M.ex_gt == gx::kT_Q8_0)) {
                 const float* x0 = ax[0];
-                float* dst = C.hbuf[u][at[0]];
+                float* dst = C.hbuf_ptr(u, at[0]);
                 const bool nta = cpu_moe_nta_enabled();
                 for (int row = r0; row < r0 + kRowChunk; ++row) {
                     float g0 = 0.0f, u0 = 0.0f;
                     const uint8_t* pg = ex_g + (int64_t)row * M.ex_rbg;
                     const uint8_t* pu = ex_u + (int64_t)row * M.ex_rbu;
                     if (M.ex_gt == gx::kT_IQ2_S) {
-                        if (nta) dot_2row_iq2s_avx512_t1<true>(pg, pu, kEmbd, x0, g0, u0);
-                        else     dot_2row_iq2s_avx512_t1<false>(pg, pu, kEmbd, x0, g0, u0);
+                        if (nta) dot_2row_iq2s_avx512_t1<true>(pg, pu, kMoeIn, x0, g0, u0);
+                        else     dot_2row_iq2s_avx512_t1<false>(pg, pu, kMoeIn, x0, g0, u0);
                     } else if (M.ex_gt == gx::kT_IQ3_XXS) {
-                        if (nta) dot_2row_iq3xxs_avx512_t1<true>(pg, pu, kEmbd, x0, g0, u0);
-                        else     dot_2row_iq3xxs_avx512_t1<false>(pg, pu, kEmbd, x0, g0, u0);
+                        if (nta) dot_2row_iq3xxs_avx512_t1<true>(pg, pu, kMoeIn, x0, g0, u0);
+                        else     dot_2row_iq3xxs_avx512_t1<false>(pg, pu, kMoeIn, x0, g0, u0);
                     } else if (M.ex_gt == gx::kT_Q4_K) {
-                        if (nta) dot_2row_q4_k_avx512_t1<true>(pg, pu, kEmbd, x0, g0, u0);
-                        else     dot_2row_q4_k_avx512_t1<false>(pg, pu, kEmbd, x0, g0, u0);
+                        if (nta) dot_2row_q4_k_avx512_t1<true>(pg, pu, kMoeIn, x0, g0, u0);
+                        else     dot_2row_q4_k_avx512_t1<false>(pg, pu, kMoeIn, x0, g0, u0);
                     } else if (M.ex_gt == gx::kT_Q8_0) {
-                        if (nta) dot_2row_q8_0_avx512_t1<true>(pg, pu, kEmbd, x0, g0, u0);
-                        else     dot_2row_q8_0_avx512_t1<false>(pg, pu, kEmbd, x0, g0, u0);
+                        if (nta) dot_2row_q8_0_avx512_t1<true>(pg, pu, kMoeIn, x0, g0, u0);
+                        else     dot_2row_q8_0_avx512_t1<false>(pg, pu, kMoeIn, x0, g0, u0);
                     } else {
-                        if (nta) dot_2row_iq4nl_avx512_t1<true>(pg, pu, kEmbd, x0, g0, u0);
-                        else     dot_2row_iq4nl_avx512_t1<false>(pg, pu, kEmbd, x0, g0, u0);
+                        if (nta) dot_2row_iq4nl_avx512_t1<true>(pg, pu, kMoeIn, x0, g0, u0);
+                        else     dot_2row_iq4nl_avx512_t1<false>(pg, pu, kMoeIn, x0, g0, u0);
                     }
-                    dst[row] = silu_h(g0) * u0;
+                    dst[row] = (swiglu_lim > 0.0f) ? gx::mxfp4::swiglu_clamp_f32(g0, u0, swiglu_lim) : (silu_h(g0) * u0);
                 }
             } else
 #endif
             {
                 float ag[kMaxT], au[kMaxT];
                 for (int row = r0; row < r0 + kRowChunk; ++row) {
-                    eval_dot(ex_g + (int64_t)row * M.ex_rbg, kEmbd, M.ex_gt, ax, nact, ag);
-                    eval_dot(ex_u + (int64_t)row * M.ex_rbu, kEmbd, M.ex_ut, ax, nact, au);
+                    eval_dot(ex_g + (int64_t)row * M.ex_rbg, kMoeIn, M.ex_gt, ax, nact, ag);
+                    eval_dot(ex_u + (int64_t)row * M.ex_rbu, kMoeIn, M.ex_ut, ax, nact, au);
                     for (int a = 0; a < nact; ++a)
-                        C.hbuf[u][at[a]][row] = silu_h(ag[a]) * au[a];
+                        C.hbuf_ptr(u, at[a])[row] = (swiglu_lim > 0.0f)
+                            ? gx::mxfp4::swiglu_clamp_f32(ag[a], au[a], swiglu_lim)
+                            : (silu_h(ag[a]) * au[a]);
                 }
             }
         }
@@ -2443,7 +3005,7 @@ struct CpuMoePool {
             int nact = 0;
             for (uint32_t t = 0; t < T; ++t) {
                 if ((mask >> t) & 1u) {
-                    ax[nact] = C.hbuf[u][t];
+                    ax[nact] = C.hbuf_ptr(u, (int)t);
                     aw[nact] = R->cold_w[u][t];
                     at[nact] = (int)t;
                     ++nact;
@@ -2462,7 +3024,7 @@ struct CpuMoePool {
                             const int t = at[a];
                             const int j = (int)C.u_rp1[u][t] - 1;
                             if (j >= 0 && j < kTopK) {
-                                cso[((size_t)t * kTopK + (size_t)j) * kEmbd + (size_t)(r0 + i)] = dv[a];
+                                cso[((size_t)t * kTopK + (size_t)j) * kMoeIn + (size_t)(r0 + i)] = dv[a];
                             }
                         }
                     } else {
@@ -2572,7 +3134,7 @@ struct CpuMoePool {
 #endif
                 }
                 if (C.cu_submit_rc == 0) {
-                    (void)cu_bridge->wait(r, (int)C.cur_T, R->cold_out[0], kEmbd, /*accumulate=*/1);
+                    (void)cu_bridge->wait(r, (int)C.cur_T, R->cold_out[0], kMoeIn, /*accumulate=*/1);
                 } else if (!cu_err_logged.exchange(true, std::memory_order_relaxed)) {
                     std::fprintf(stderr, "!! [cuda-moe] submit_async failed (rc=%d, card=%d, L=%u, T=%u); skipping stale wait\n",
                                  C.cu_submit_rc, r, C.cur_L, C.cur_T);
@@ -2582,7 +3144,7 @@ struct CpuMoePool {
                 for (uint32_t tk = 0; tk < C.cur_T; ++tk) {
                     float* dst = R->cold_out[tk];
                     const float* src = C.t4_cpu_out[tk];
-                    for (int i = 0; i < kEmbd; ++i) dst[i] += src[i];
+                    for (int i = 0; i < kMoeIn; ++i) dst[i] += src[i];
                 }
             }
             if (C.cur_has_p1 && nvme_bridge && nvme_bridge->enabled()) {
@@ -2603,7 +3165,7 @@ struct CpuMoePool {
                     if (C.cur_t4_exact && !C.cur_has_t3 && !C.cur_has_cu &&
                         (C.cur_t4_cpu == 0u || C.cur_cpu_slot_fold)) {
                         for (uint32_t tk = 0; tk < C.cur_T; ++tk)
-                            std::memset(R->cold_out[tk], 0, (size_t)kEmbd * sizeof(float));
+                            std::memset(R->cold_out[tk], 0, (size_t)kMoeIn * sizeof(float));
                     }
                 }
             }
@@ -2984,7 +3546,7 @@ struct CpuMoePool {
                                     if (n_cu > 0) {
                                         if (v03_rt) v03_rt->score_t2_hits(r, C.cur_L, cu_tasks, n_cu);
                                         sub_rc = cu_bridge->submit_async(r, (int)C.cur_L, (int)C.cur_T,
-                                                                         R->mixed_buf[C.cur_slot][0], kEmbd,
+                                                                         R->mixed_buf[C.cur_slot][0], kMoeIn,
                                                                          cu_tasks, n_cu);
                                     }
                                     int t4_rc = 0;
@@ -3007,20 +3569,20 @@ struct CpuMoePool {
                                             }
                                             if (n_cu == 0) {
                                                 for (uint32_t tk = 0; tk < C.cur_T; ++tk)
-                                                    std::memset(R->cold_out[tk], 0, (size_t)kEmbd * sizeof(float));
+                                                    std::memset(R->cold_out[tk], 0, (size_t)kMoeIn * sizeof(float));
                                             }
                                         }
                                     }
                                     if (n_cu > 0) {
                                         if (sub_rc == 0) {
-                                            (void)cu_bridge->wait(r, (int)C.cur_T, R->cold_out[0], kEmbd, /*accumulate=*/0);
+                                            (void)cu_bridge->wait(r, (int)C.cur_T, R->cold_out[0], kMoeIn, /*accumulate=*/0);
                                         } else {
                                             if (!cu_err_logged.exchange(true, std::memory_order_relaxed)) {
                                                 std::fprintf(stderr, "!! [cuda-moe] submit_async failed (rc=%d, card=%d, L=%u, T=%u); zeroing cold_out\n",
                                                              sub_rc, r, C.cur_L, C.cur_T);
                                             }
                                             for (uint32_t tk = 0; tk < C.cur_T; ++tk)
-                                                std::memset(R->cold_out[tk], 0, (size_t)kEmbd * sizeof(float));
+                                                std::memset(R->cold_out[tk], 0, (size_t)kMoeIn * sizeof(float));
                                         }
                                     }
                                     C.total_ns.fetch_add(now_ns() - C.t_start_ns, std::memory_order_relaxed);
@@ -3037,6 +3599,9 @@ struct CpuMoePool {
                             const int cu_L = (int)C.cur_L;
                             const int cu_T = (int)C.cur_T;
                             const uint32_t cu_slot = C.cur_slot;
+                            if (C.cur_ncpu > 0u && !C.hbuf_raw) {
+                                (void)C.ensure_hbuf();
+                            }
                             C.gu_base = C.gu_end;
                             C.gu_end  = C.gu_base + (uint64_t)C.cur_ncpu * kGuChunksPerExp;
                             C.dn_base = C.dn_end;
@@ -3053,7 +3618,7 @@ struct CpuMoePool {
                                 if (!(v03_rt && v03_rt->submit_tier2_async(r, req, cu_L, cu_T,
                                                                            R->mixed_buf[cu_slot][0], cu_tasks, n_cu))) {
                                     C.cu_submit_rc = cu_bridge->submit_async(r, cu_L, cu_T,
-                                                                             R->mixed_buf[cu_slot][0], kEmbd,
+                                                                             R->mixed_buf[cu_slot][0], kMoeIn,
                                                                              cu_tasks, n_cu);
                                     C.cu_submit_ep.store(req, std::memory_order_release);
                                 }
@@ -3143,6 +3708,12 @@ struct CpuMoePool {
         }
         if (nt < 1) nt = 1;
         if (nt > 64) nt = 64;
+        for (int r = 0; r < gx::ActiveSpec::kTP && r < 2; ++r) {
+            if (!card[r].ensure_hbuf()) {
+                std::fprintf(stderr, "ERROR: [cpu-moe] failed to allocate %.1f MiB hbuf for card %d\n",
+                             (double)(CardCtx::kHbufElems * sizeof(float)) / 1048576.0, r);
+            }
+        }
         nthreads = nt;
         workers.reserve((size_t)nt);
         for (int i = 0; i < nt; ++i)
@@ -3167,6 +3738,7 @@ struct CpuMoePool {
             if (th.joinable()) th.join();
         workers.clear();
         gx::v03_moe::pool_on_shutdown(*this);
+        for (int r = 0; r < 2; ++r) card[r].free_hbuf();
     }
 
     void print_stats(const char* tag) const {
@@ -3187,6 +3759,7 @@ struct CpuMoePool {
 
     ~CpuMoePool() { shutdown(); }
 };
+#endif  // !GX_CPU_MOE_HOST_ONLY_DOT_TEST
 
 #endif  // !__HIP_DEVICE_COMPILE__
 

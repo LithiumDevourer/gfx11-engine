@@ -49,6 +49,7 @@
 #include "kernels/decode_w7a_df2_nt.hip"
 #include "mtp/dice_prng.hpp"
 #include "kernels/decode_df2_s50.hip"
+#include "mtp/dflash2_v04_wmma.hip"  // v0.4.0 Stage W1: Wave32 WMMA DFlash-2 backbone (opt-in)
 
 namespace gx_df2 {
 
@@ -80,7 +81,48 @@ struct DFlash2Cfg {
     bool is_causal = false;
     int n_taps = 5;
     int taps[kMaxTaps] = {5, 15, 25, 35, 45, -1, -1, -1};  // 0-based completed target layer IDs
+    // v0.6.0 Wave G1 (Muse-Glimmer-1.5 Catch #3): optional GGUF logit transform keys + resolved effective values.
+    bool  has_logit_scale  = false;
+    float logit_scale      = 1.0f;
+    bool  has_softcap      = false;
+    float softcap          = 0.0f;
+    bool  has_softcap_post = false;
+    bool  softcap_post     = false;
+    float eff_logit_scale  = 1.0f;
+    float eff_softcap      = 0.0f;
+    bool  eff_softcap_post = false;
+
+    void resolve_logit_transform(float target_mult, float target_softcap) {
+        eff_logit_scale  = has_logit_scale  ? logit_scale  : target_mult;
+        eff_softcap      = has_softcap      ? softcap      : target_softcap;
+        eff_softcap_post = has_softcap_post ? softcap_post : false;
+    }
 };
+
+__device__ __forceinline__ float df2_softcap_f32(float v, float softcap) {
+    if (softcap <= 0.0f) return v;
+    const float x   = v / softcap;
+    const float ax  = fabsf(x);
+    const float sgn = (x >= 0.0f) ? 1.0f : -1.0f;
+    if (ax >= 10.0f) return softcap * sgn;
+    const float e = __expf(-2.0f * ax);
+    return softcap * sgn * ((1.0f - e) / (1.0f + e));
+}
+
+// Zero-spill fallback logit transform (output_multiplier + tanh softcap) when non-W1 head runs.
+__global__ void __launch_bounds__(256, 4)
+k_df2_logit_transform(float* __restrict__ logits, int rows_v, int nrows,
+                      float out_mult, float softcap) {
+    GX_KACQ();
+    const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int r   = static_cast<int>(blockIdx.y);
+    if (col >= rows_v || r >= nrows) return;
+    const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(rows_v) + static_cast<size_t>(col);
+    float v = logits[idx];
+    if (out_mult != 1.0f) v *= out_mult;
+    if (softcap > 0.0f) v = df2_softcap_f32(v, softcap);
+    logits[idx] = v;
+}
 
 // ============================================================================
 // Device Primitives
@@ -522,6 +564,10 @@ static inline bool launch_gu_silu_nt(const DevMat& mg, const DevMat& mu,
 }
 
 static inline void launch_gemm(const DevMat& mat, const float* x_f32, float* y, int B, hipStream_t s) {
+    if (gx::v04::df2::launch_df2_gemm_f16_wmma(mat.type, mat.ptr, x_f32, y,
+                                               mat.M, mat.K, mat.row_bytes, B, s)) {
+        return;
+    }
     for (int off = 0; off < B; off += 8) {
         const int bb = std::min(8, B - off);
         const float* xp = x_f32 + (size_t)off * (size_t)mat.K;
@@ -827,13 +873,28 @@ static inline void launch_attn(const float* Q, const __half* Kc, const __half* V
 
 // ============================================================================
 // GPU Top-K (K <= 16) Extraction over Sharded/Subset Logits [nrows, V_shard]
+// Optional full-vocab row LSE reduction (max, sum_exp) in registers (v0.4.5 T1).
 // ============================================================================
 static constexpr int kTopKBlk = 64;
+
+__device__ __forceinline__ void df2_lse_merge(float& ma, float& sa, float mb, float sb) {
+    if (sb <= 0.0f) return;
+    if (sa <= 0.0f) { ma = mb; sa = sb; return; }
+    if (mb > ma) {
+        sa = sa * expf(ma - mb) + sb;
+        ma = mb;
+    } else {
+        sa = sa + sb * expf(mb - ma);
+    }
+}
 
 __global__ void __launch_bounds__(256, 2)
 k_df2_topk16_s1(const float* __restrict__ logits, int rows_v, int row_base,
                 const int32_t* __restrict__ vid_map,
-                float* __restrict__ out_val, int* __restrict__ out_id) {
+                float* __restrict__ out_val, int* __restrict__ out_id,
+                float* __restrict__ out_blk_max = nullptr,
+                float* __restrict__ out_blk_sum = nullptr,
+                float lse_softcap = 0.0f) {
     GX_KACQ();
     const int bi = (int)blockIdx.x;
     const int r = (int)blockIdx.y;
@@ -843,12 +904,27 @@ k_df2_topk16_s1(const float* __restrict__ logits, int rows_v, int row_base,
     const int i0 = bi * span;
     const int i1 = (i0 + span < rows_v) ? (i0 + span) : rows_v;
     const float* lg = logits + (size_t)r * (size_t)rows_v;
+    const bool want_lse = (out_blk_max != nullptr && out_blk_sum != nullptr);
 
     float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
     int id0 = -1, id1 = -1, id2 = -1, id3 = -1;
+    float t_max = -INFINITY;
+    float t_sum = 0.0f;
     for (int i = i0 + tid; i < i1; i += 256) {
         const float v = lg[i];
         const int gi = vid_map ? (int)vid_map[i] : (row_base + i);
+        if (want_lse && v > -INFINITY) {
+            const float lv = (lse_softcap > 0.0f) ? df2_softcap_f32(v, lse_softcap) : v;
+            if (t_sum <= 0.0f) {
+                t_max = lv;
+                t_sum = 1.0f;
+            } else if (lv > t_max) {
+                t_sum = t_sum * expf(t_max - lv) + 1.0f;
+                t_max = lv;
+            } else {
+                t_sum += expf(lv - t_max);
+            }
+        }
         if (v > v3 || (v == v3 && gi < id3)) {
             if (v > v0 || (v == v0 && gi < id0)) {
                 v3 = v2; id3 = id2; v2 = v1; id2 = id1; v1 = v0; id1 = id0; v0 = v; id0 = gi;
@@ -863,11 +939,36 @@ k_df2_topk16_s1(const float* __restrict__ logits, int rows_v, int row_base,
     }
     __shared__ float sv[1024];
     __shared__ int sid[1024];
+    __shared__ float lse_m[8];
+    __shared__ float lse_s[8];
     sv[tid * 4 + 0] = v0; sid[tid * 4 + 0] = id0;
     sv[tid * 4 + 1] = v1; sid[tid * 4 + 1] = id1;
     sv[tid * 4 + 2] = v2; sid[tid * 4 + 2] = id2;
     sv[tid * 4 + 3] = v3; sid[tid * 4 + 3] = id3;
+    if (want_lse) {
+        const int wid = tid >> 5;
+        const int lane = tid & 31;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float om = __shfl_down(t_max, off);
+            const float os = __shfl_down(t_sum, off);
+            df2_lse_merge(t_max, t_sum, om, os);
+        }
+        if (lane == 0) {
+            lse_m[wid] = t_max;
+            lse_s[wid] = t_sum;
+        }
+    }
     __syncthreads();
+    if (want_lse && tid == 0) {
+        float bm = lse_m[0];
+        float bs = lse_s[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) df2_lse_merge(bm, bs, lse_m[w], lse_s[w]);
+        const size_t oidx = (size_t)r * (size_t)nblk + (size_t)bi;
+        out_blk_max[oidx] = bm;
+        out_blk_sum[oidx] = bs;
+    }
 
     __shared__ float rv[256];
     __shared__ int ri[256];
@@ -915,16 +1016,51 @@ k_df2_topk16_s1(const float* __restrict__ logits, int rows_v, int row_base,
 
 __global__ void __launch_bounds__(256, 2)
 k_df2_topk16_s2(const float* __restrict__ in_val, const int* __restrict__ in_id, int n_cand,
-                float* __restrict__ out_val, int* __restrict__ out_id) {
+                float* __restrict__ out_val, int* __restrict__ out_id,
+                const float* __restrict__ in_blk_max = nullptr,
+                const float* __restrict__ in_blk_sum = nullptr,
+                int n_blk = 0,
+                float* __restrict__ out_lse = nullptr) {
     GX_KACQ();
     const int r = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
     const float* iv = in_val + (size_t)r * (size_t)n_cand;
     const int* ii = in_id + (size_t)r * (size_t)n_cand;
+    const bool want_lse = (in_blk_max != nullptr && in_blk_sum != nullptr &&
+                           out_lse != nullptr && n_blk > 0);
     __shared__ float sv[kTopKBlk * 16];
     __shared__ int sid[kTopKBlk * 16];
+    __shared__ float lse_m[8];
+    __shared__ float lse_s[8];
     for (int i = tid; i < n_cand; i += 256) { sv[i] = iv[i]; sid[i] = ii[i]; }
+    if (want_lse) {
+        const float* im = in_blk_max + (size_t)r * (size_t)n_blk;
+        const float* is = in_blk_sum + (size_t)r * (size_t)n_blk;
+        float t_max = -INFINITY;
+        float t_sum = 0.0f;
+        for (int b = tid; b < n_blk; b += 256) df2_lse_merge(t_max, t_sum, im[b], is[b]);
+        const int wid = tid >> 5;
+        const int lane = tid & 31;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float om = __shfl_down(t_max, off);
+            const float os = __shfl_down(t_sum, off);
+            df2_lse_merge(t_max, t_sum, om, os);
+        }
+        if (lane == 0) {
+            lse_m[wid] = t_max;
+            lse_s[wid] = t_sum;
+        }
+    }
     __syncthreads();
+    if (want_lse && tid == 0) {
+        float rm = lse_m[0];
+        float rs = lse_s[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) df2_lse_merge(rm, rs, lse_m[w], lse_s[w]);
+        out_lse[(size_t)r * 2u + 0u] = rm;
+        out_lse[(size_t)r * 2u + 1u] = rs;
+    }
 
     __shared__ float rv[256];
     __shared__ int ri[256];
@@ -965,6 +1101,148 @@ k_df2_topk16_s2(const float* __restrict__ in_val, const int* __restrict__ in_id,
             sid[win_s] = -1;
         }
         __syncthreads();
+    }
+}
+
+// ============================================================================
+// v0.5.1 Track R5.4: Pinned-Host Ring Epilogue for GPU Selector Under DDTree
+//   - Writes ONLY top-16 global token IDs (int32_t) and full-vocab normalized
+//     log-probabilities (float) = 15 * 16 * (4 + 4) = 1,920 B per round into
+//     a 4-slot pinned coherent mapped host ring buffer (ZERO pageable D2H per
+//     GUARDRAILS §1.9, 0 B Card-0 VRAM -> 0 resident expert shift per §3.6).
+//   - 1 block x 256 threads (8 warps), 64 B LDS, 0 spills, GX_KACQ(), 0-ULP
+//     bit-exact match to host `out_unary16 / out_cand16 / out_lse` path!
+// ============================================================================
+static constexpr int kDdTreeRingSlots = 4;
+static constexpr int kDdTreeTopK      = 16;
+static constexpr int kDdTreeMaxDraft  = 15;
+
+struct alignas(64) DdTreeTop16Slot {
+    int32_t  cand_id[kDdTreeMaxDraft * kDdTreeTopK];    // 960 B
+    float    norm_logp[kDdTreeMaxDraft * kDdTreeTopK];  // 960 B (total 1,920 B payload)
+    alignas(64) uint32_t flag_done;                     // 0 -> ctrl_seq when slot ready
+    uint32_t pad[15];
+};
+
+struct alignas(64) DdTreeTop16Ring {
+    uint32_t ctrl_slot;                                 // host-written [0..kDdTreeRingSlots-1]
+    uint32_t ctrl_seq;                                  // host-written non-zero monotonic seq
+    uint32_t pad_ctrl[14];
+    DdTreeTop16Slot slots[kDdTreeRingSlots];
+};
+
+__device__ __forceinline__ double df2_merge_shard_lse_f64(
+    float m0, float s0, float m1, float s1) {
+    const bool has0 = (s0 > 0.0f) && isfinite(m0) && isfinite(s0);
+    const bool has1 = (s1 > 0.0f) && isfinite(m1) && isfinite(s1);
+    if (!has0 && !has1) return -(double)INFINITY;
+    if (!has1) return (double)m0 + log((double)s0);
+    if (!has0) return (double)m1 + log((double)s1);
+    const double dm0 = (double)m0;
+    const double dm1 = (double)m1;
+    const double m = (dm0 >= dm1) ? dm0 : dm1;
+    const double sum = (double)s0 * exp(dm0 - m) + (double)s1 * exp(dm1 - m);
+    return m + log(sum);
+}
+
+__global__ void __launch_bounds__(256, 1)
+k_df2_ddtree_top16_logp_v051(const float* __restrict__ c0_v,
+                             const int32_t* __restrict__ c0_id,
+                             const float* __restrict__ c0_lse,
+                             const df2_s50::Df2PeerSlab* __restrict__ peer,
+                             DdTreeTop16Ring* __restrict__ ring,
+                             int n_draft,
+                             int has_c1,
+                             const float* __restrict__ hp_src = nullptr,
+                             float* __restrict__ hp_dst = nullptr,
+                             int n_hp = 0) {
+    GX_KACQ();
+    const int tid  = (int)threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ uint32_t sh_slot;
+    __shared__ uint32_t sh_seq;
+    __shared__ uint32_t sh_err;
+    __shared__ float    sh_post_softcap;
+    __shared__ double   sh_lse[8];
+
+    if (tid == 0) {
+        sh_slot = ring->ctrl_slot & (uint32_t)(kDdTreeRingSlots - 1);
+        sh_seq  = ring->ctrl_seq;
+        sh_err  = (peer != nullptr) ? peer->err_c0 : 0u;
+        sh_post_softcap = (peer != nullptr) ? peer->sel_ctrl.post_softcap : 0.0f;
+    }
+    __syncthreads();
+
+    DdTreeTop16Slot* dst = &ring->slots[sh_slot];
+    if (sh_err != 0u) {
+        if (tid == 0) {
+            __threadfence_system();
+            __hip_atomic_store(&dst->flag_done, sh_seq, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        return;
+    }
+    if (has_c1) {
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    const float post_sc = sh_post_softcap;
+    const int nd = (n_draft <= kDdTreeMaxDraft) ? n_draft : kDdTreeMaxDraft;
+    for (int i = wid; i < nd; i += 8) {
+        int32_t id = -1;
+        float   v  = -INFINITY;
+        if (lane < 16) {
+            id = c0_id[i * 16 + lane];
+            if (id >= 0) v = c0_v[i * 16 + lane];
+        } else if (has_c1 && peer != nullptr) {
+            id = peer->tk_id[i * 16 + (lane - 16)];
+            if (id >= 0) v = peer->tk_val[i * 16 + (lane - 16)];
+        }
+        if (id < 0) v = -INFINITY;
+
+        int rk = 0;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float   vj  = __shfl(v, j);
+            const int32_t idj = __shfl(id, j);
+            const bool better = (idj >= 0 && id < 0) ||
+                                ((idj >= 0) == (id >= 0) &&
+                                 (vj > v || (vj == v && (idj < id || (idj == id && j < lane)))));
+            rk += better ? 1 : 0;
+        }
+
+        if (lane == 0) {
+            const float m0 = (c0_lse != nullptr) ? c0_lse[i * 2 + 0] : -INFINITY;
+            const float s0 = (c0_lse != nullptr) ? c0_lse[i * 2 + 1] : 0.0f;
+            const float m1 = (has_c1 && peer != nullptr) ? peer->tk_lse[i * 2 + 0] : -INFINITY;
+            const float s1 = (has_c1 && peer != nullptr) ? peer->tk_lse[i * 2 + 1] : 0.0f;
+            sh_lse[wid] = df2_merge_shard_lse_f64(m0, s0, m1, s1);
+        }
+        __builtin_amdgcn_wave_barrier();
+        const double row_lse = sh_lse[wid];
+        if (rk < kDdTreeTopK) {
+            const float v_nlp = (id >= 0 && post_sc > 0.0f) ? df2_softcap_f32(v, post_sc) : v;
+            const float nlp = (id >= 0 && isfinite(row_lse))
+                                  ? (float)fmin(0.0, (double)v_nlp - row_lse)
+                                  : -1e30f;
+            dst->cand_id[i * kDdTreeTopK + rk]   = id;
+            dst->norm_logp[i * kDdTreeTopK + rk] = nlp;
+        }
+    }
+
+    // Optional zero-extra-launch publish of selector hidden projection `hp` into mapped coherent host slab
+    // so build_ddtree_host can apply rank-256/512 bilinear ddtree_cb under GPU-sel + DDTree!
+    if (hp_src != nullptr && hp_dst != nullptr && n_hp > 0) {
+        for (int j = tid; j < n_hp; j += 256) hp_dst[j] = hp_src[j];
+    }
+
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(&dst->flag_done, sh_seq, __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -1260,6 +1538,7 @@ struct MappedWeightFile {
             return false;
         }
         uint64_t align = 32;
+        bool has_explicit_dflash_mask = false;
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string k; uint32_t vt = 0;
             if (!r.str(k) || !r.get(vt)) { err = "bad GGUF kv"; return false; }
@@ -1284,13 +1563,28 @@ struct MappedWeightFile {
             else if (k == "dflash.feed_forward_length") { if (!read_u_or_i(cfg.inter)) return false; }
             else if (k == "dflash.attention.sliding_window") { if (!read_u_or_i(cfg.win)) return false; }
             else if (k == "dflash.block_size") { if (!read_u_or_i(cfg.block_size)) return false; }
-            else if (k == "dflash.mask_token_id") { if (!read_u_or_i(cfg.mask_id)) return false; }
+            else if (k == "dflash.mask_token_id") {
+                if (!read_u_or_i(cfg.mask_id)) return false;
+                has_explicit_dflash_mask = true;
+            }
+            else if (k == "tokenizer.ggml.mask_token_id") {
+                int tmp_mask = -1;
+                if (!read_u_or_i(tmp_mask)) return false;
+                if (!has_explicit_dflash_mask) cfg.mask_id = tmp_mask;
+            }
             else if (k == "dflash.conv_group_size") { if (!read_u_or_i(cfg.gs)) return false; }
             else if (k == "dflash.conv_kernel_size") { if (!read_u_or_i(cfg.ks)) return false; }
             else if (k == "dflash.selector_rank") { if (!read_u_or_i(cfg.rank)) return false; }
             else if (k == "dflash.selector_top_k") { if (!read_u_or_i(cfg.top_k)) return false; }
             else if (k == "dflash.rope.freq_base") { if (!read_f(cfg.theta)) return false; }
             else if (k == "dflash.attention.layer_norm_rms_epsilon") { if (!read_f(cfg.eps)) return false; }
+            else if (k == "dflash.logit_scale") { if (!read_f(cfg.logit_scale)) return false; cfg.has_logit_scale = true; }
+            else if (k == "dflash.final_logit_softcapping") { if (!read_f(cfg.softcap)) return false; cfg.has_softcap = true; }
+            else if (k == "dflash.selector_softcap_after_correction" && vt == 7) {
+                uint8_t b = 0; if (!r.get(b)) return false;
+                cfg.softcap_post = (b != 0);
+                cfg.has_softcap_post = true;
+            }
             else if (k == "dflash.attention.causal" && vt == 7) {
                 uint8_t b = 0; if (!r.get(b)) return false; cfg.is_causal = (b != 0);
                 if (const char* ec = std::getenv("GX_DF2_CAUSAL"); ec != nullptr)
@@ -1306,7 +1600,10 @@ struct MappedWeightFile {
                     else if (et == 10) { uint64_t t; if (!r.get(t)) return false; v = (int)t; }
                     else if (et == 11) { int64_t t; if (!r.get(t)) return false; v = (int)t; }
                     else if (!r.skip_val(et)) return false;
-                    // GGUF dflash.target_layers is 1-based ([6,16,26,36,46]); convert to 0-based!
+                    // GGUF dflash.target_layers is already +1 pre-layer-input shifted
+                    // (e.g. [6,16,26,36,46] on QFN, [2,14,26,38,50] on Muse-Glimmer-1.5);
+                    // store 0-based post-layer output IDs (v - 1) so df2_init maps
+                    // df2_tap_entry[i] = C.taps[i] + 1 identically for GGUF and HF config.json!
                     if (j < (uint64_t)kMaxTaps) cfg.taps[j] = v - 1;
                 }
             } else {
@@ -1346,16 +1643,27 @@ struct MappedWeightFile {
 
     bool open(const std::string& path, const std::string& cfg_path, std::string& err) {
         close();
-        fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) { err = "open failed: " + path; return false; }
+        std::string resolved = path;
         struct stat st {};
+        if (::stat(resolved.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            while (resolved.size() > 1 && resolved.back() == '/') resolved.pop_back();
+            const std::string st_cand = resolved + "/model.safetensors";
+            if (::stat(st_cand.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                resolved = st_cand;
+            } else {
+                err = "directory contains no model.safetensors: " + path;
+                return false;
+            }
+        }
+        fd = ::open(resolved.c_str(), O_RDONLY);
+        if (fd < 0) { err = "open failed: " + resolved; return false; }
         if (fstat(fd, &st) != 0) { err = "fstat failed"; close(); return false; }
         file_size = (size_t)st.st_size;
         base = (const uint8_t*)mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (base == MAP_FAILED) { base = nullptr; err = "mmap failed"; close(); return false; }
         const bool is_gguf = (file_size >= 4 && std::memcmp(base, "GGUF", 4) == 0);
         if (is_gguf) return open_gguf(err);
-        return open_safetensors(path, cfg_path, err);
+        return open_safetensors(resolved, cfg_path, err);
     }
 };
 
@@ -1431,12 +1739,16 @@ struct DFlash2Model {
     // Pinned host staging (GUARDRAILS.md §1.9)
     int* h_s_pin = nullptr;             // [1]
     float* h_hp_pin = nullptr;          // [8, rank]
-    float* h_tval_pin = nullptr;        // [8, 16]
-    int* h_tid_pin = nullptr;           // [8, 16]
-    float* d_tk_v1 = nullptr;           // [8, kTopKBlk, 16]
-    int* d_tk_i1 = nullptr;             // [8, kTopKBlk, 16]
-    float* d_tk_v2 = nullptr;           // [8, 16]
-    int* d_tk_i2 = nullptr;             // [8, 16]
+    float* h_tval_pin = nullptr;        // [kMaxBlock, 16]
+    int* h_tid_pin = nullptr;           // [kMaxBlock, 16]
+    float* h_lse_pin = nullptr;         // [kMaxBlock, 2] (v0.4.5 T1: row max, sum_exp)
+    float* d_tk_v1 = nullptr;           // [kMaxBlock, kTopKBlk, 16]
+    int* d_tk_i1 = nullptr;             // [kMaxBlock, kTopKBlk, 16]
+    float* d_tk_v2 = nullptr;           // [kMaxBlock, 16]
+    int* d_tk_i2 = nullptr;             // [kMaxBlock, 16]
+    float* d_tk_bm = nullptr;           // [kMaxBlock, kTopKBlk] (v0.4.5 T1: block max)
+    float* d_tk_bs = nullptr;           // [kMaxBlock, kTopKBlk] (v0.4.5 T1: block sum_exp)
+    float* d_tk_lse = nullptr;          // [kMaxBlock, 2]        (v0.4.5 T1: row max, sum_exp)
 
     // Per-B captured HIP graphs for zero-overhead 5-layer forward_block
     hipGraphExec_t fwd_exec[kMaxBlock + 1] = {};
@@ -1608,8 +1920,10 @@ struct DFlash2Model {
         if (h_hp_pin) (void)hipHostFree(h_hp_pin);
         if (h_tval_pin) (void)hipHostFree(h_tval_pin);
         if (h_tid_pin) (void)hipHostFree(h_tid_pin);
+        if (h_lse_pin) (void)hipHostFree(h_lse_pin);
         if (h_ctx_pos_pin) (void)hipHostFree(h_ctx_pos_pin);
         h_s_pin = nullptr; h_hp_pin = nullptr; h_tval_pin = nullptr; h_tid_pin = nullptr;
+        h_lse_pin = nullptr; d_tk_bm = nullptr; d_tk_bs = nullptr; d_tk_lse = nullptr;
         h_ctx_pos_pin = nullptr; d_ctx_pos_map = nullptr; d_ctx_pos = nullptr;
         d_tap_t1_ref = nullptr; d_tap_bt_ref = nullptr;
         d_xq = nullptr; d_xsc = nullptr; d_xq2 = nullptr; d_xsc2 = nullptr;
@@ -1628,6 +1942,10 @@ struct DFlash2Model {
         if (hipSetDevice(dev) != hipSuccess) { err = "hipSetDevice failed"; return false; }
         if (!wfile.open(path, cfg_path, err)) return false;
         cfg = wfile.cfg;
+        if (cfg.HD == 256) {
+            err = "DFly2 checkpoint (head_dim=256) requires DFly2 runtime (--dfly2)";
+            return false;
+        }
         if (cfg.L <= 0 || cfg.L > kMaxLayers || cfg.HD != 128 || cfg.win > kRingSize ||
             cfg.rank <= 0 || cfg.rank > 512) {
             err = "unsupported DFlash2 geometry"; return false;
@@ -1721,8 +2039,11 @@ struct DFlash2Model {
         d_tk_i1 = (int*)dev_alloc((size_t)kMaxBlock * kTopKBlk * 16u * sizeof(int));
         d_tk_v2 = (float*)dev_alloc((size_t)kMaxBlock * 16u * sizeof(float));
         d_tk_i2 = (int*)dev_alloc((size_t)kMaxBlock * 16u * sizeof(int));
+        d_tk_bm = (float*)dev_alloc((size_t)kMaxBlock * kTopKBlk * sizeof(float));
+        d_tk_bs = (float*)dev_alloc((size_t)kMaxBlock * kTopKBlk * sizeof(float));
+        d_tk_lse = (float*)dev_alloc((size_t)kMaxBlock * 2u * sizeof(float));
 
-        if (!kc_ring || !vc_ring || !d_h || !d_att_part || !d_xq || !d_xsc || !d_xq2 || !d_xsc2 || !d_s_pos || !d_ctx_pos || !d_tk_i2) {
+        if (!kc_ring || !vc_ring || !d_h || !d_att_part || !d_xq || !d_xsc || !d_xq2 || !d_xsc2 || !d_s_pos || !d_ctx_pos || !d_tk_i2 || !d_tk_bm || !d_tk_bs || !d_tk_lse) {
             err = "hipMalloc scratch failed"; free_all(); return false;
         }
         if (hipHostMalloc(&h_s_pin, sizeof(int), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess ||
@@ -1731,6 +2052,8 @@ struct DFlash2Model {
             hipHostMalloc(&h_tval_pin, (size_t)kMaxBlock * 16u * sizeof(float),
                           hipHostMallocPortable | hipHostMallocMapped) != hipSuccess ||
             hipHostMalloc(&h_tid_pin, (size_t)kMaxBlock * 16u * sizeof(int),
+                          hipHostMallocPortable | hipHostMallocMapped) != hipSuccess ||
+            hipHostMalloc(&h_lse_pin, (size_t)kMaxBlock * 2u * sizeof(float),
                           hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) {
             err = "hipHostMalloc pin failed"; free_all(); return false;
         }
@@ -1751,6 +2074,8 @@ struct DFlash2Model {
                 dl.down_proj.type != gx::kT_Q8_0) s50_q8_ready = false;
         }
         (void)hipHostGetDevicePointer((void**)&d_s_map, h_s_pin, 0);
+        cfg.resolve_logit_transform(gx::ActiveSpec::kOutputMultiplier,
+                                    gx::ActiveSpec::kFinalLogitSoftcap);
         ctx_len = 0;
         loaded = true;
         return true;
@@ -1768,8 +2093,11 @@ struct DFlash2Model {
         if (fast_q8) {
             df2_s50::k_df2_quant_q8f32_s50<<<(B * (fk >> 5) + 7) >> 3, 256, 0, st>>>(
                 fp, d_xq, d_xsc, B, fk);
-            df2_s50::launch_gemm_q8((const int8_t*)fc.ptr, (const uint16_t*)fc.aux,
-                                    d_xq, d_xsc, d_ctx_tmp, cfg.H, fk, B, st);
+            if (!gx::v04::df2::launch_df2_gemm_wmma((const int8_t*)fc.ptr, (const uint16_t*)fc.aux,
+                                                    d_xq, d_xsc, d_ctx_tmp, cfg.H, fk, B, st)) {
+                df2_s50::launch_gemm_q8((const int8_t*)fc.ptr, (const uint16_t*)fc.aux,
+                                        d_xq, d_xsc, d_ctx_tmp, cfg.H, fk, B, st);
+            }
             df2_s50::k_df2_rmsnorm_q8f32_s50<<<B, 256, 0, st>>>(
                 d_ctx_tmp, hidden_norm, nullptr, d_xq, d_xsc, cfg.H, cfg.eps);
         } else {
@@ -1847,35 +2175,65 @@ struct DFlash2Model {
                 d_h, layers[0].in_norm, d_x, d_xq, d_xsc, cfg.H, cfg.eps);
             for (int l = 0; l < cfg.L; ++l) {
                 const auto& dl = layers[l];
-                df2_s50::launch_convproj_dyn_q8((const int8_t*)dl.attn_conv_proj.ptr,
-                                                (const uint16_t*)dl.attn_conv_proj.aux,
-                                                d_xq, d_xsc, d_x, dl.attn_conv_base,
-                                                d_dyn, d_xq2, d_xsc2, cfg.H, cfg.gs, B, st);
-                df2_s50::launch_qkv_q8((const int8_t*)dl.q_proj.ptr, (const uint16_t*)dl.q_proj.aux,
-                                       (const int8_t*)dl.k_proj.ptr, (const uint16_t*)dl.k_proj.aux,
-                                       (const int8_t*)dl.v_proj.ptr, (const uint16_t*)dl.v_proj.aux,
-                                       d_xq2, d_xsc2, d_q, d_k, d_v,
-                                       cfg.NH * cfg.HD, cfg.NKV * cfg.HD, cfg.NKV * cfg.HD, cfg.H, B, st);
+                if (!gx::v04::df2::launch_df2_convproj_dyn_q8_wmma(
+                        (const int8_t*)dl.attn_conv_proj.ptr, (const uint16_t*)dl.attn_conv_proj.aux,
+                        d_xq, d_xsc, d_x, dl.attn_conv_base, d_dyn, d_xq2, d_xsc2,
+                        cfg.H, cfg.gs, B, st)) {
+                    df2_s50::launch_convproj_dyn_q8((const int8_t*)dl.attn_conv_proj.ptr,
+                                                    (const uint16_t*)dl.attn_conv_proj.aux,
+                                                    d_xq, d_xsc, d_x, dl.attn_conv_base,
+                                                    d_dyn, d_xq2, d_xsc2, cfg.H, cfg.gs, B, st);
+                }
+                if (!gx::v04::df2::launch_df2_qkv_wmma(
+                        (const int8_t*)dl.q_proj.ptr, (const uint16_t*)dl.q_proj.aux,
+                        (const int8_t*)dl.k_proj.ptr, (const uint16_t*)dl.k_proj.aux,
+                        (const int8_t*)dl.v_proj.ptr, (const uint16_t*)dl.v_proj.aux,
+                        d_xq2, d_xsc2, d_q, d_k, d_v,
+                        cfg.NH * cfg.HD, cfg.NKV * cfg.HD, cfg.NKV * cfg.HD, cfg.H, B, st)) {
+                    df2_s50::launch_qkv_q8((const int8_t*)dl.q_proj.ptr, (const uint16_t*)dl.q_proj.aux,
+                                           (const int8_t*)dl.k_proj.ptr, (const uint16_t*)dl.k_proj.aux,
+                                           (const int8_t*)dl.v_proj.ptr, (const uint16_t*)dl.v_proj.aux,
+                                           d_xq2, d_xsc2, d_q, d_k, d_v,
+                                           cfg.NH * cfg.HD, cfg.NKV * cfg.HD, cfg.NKV * cfg.HD, cfg.H, B, st);
+                }
                 df2_s50::k_df2_qk_norm_rope_s50<<<dim3((unsigned)(cfg.NH + cfg.NKV), (unsigned)B), 128, 0, st>>>(
                     d_q, dl.q_norm, d_k, dl.k_norm, cfg.NH, cfg.NKV, cfg.HD, cfg.theta, cfg.eps, d_s, s_imm);
                 df2_s50::launch_attn_s50(d_q, kc_ring + (size_t)l * kv_l_stride,
                                          vc_ring + (size_t)l * kv_l_stride, d_k, d_v, d_att_part,
                                          nullptr, d_xq, d_xsc, cfg.NH, cfg.NKV, B,
                                          d_s, s_imm, cfg.win, cfg.is_causal, st);
-                df2_s50::launch_gemm_q8((const int8_t*)dl.o_proj.ptr, (const uint16_t*)dl.o_proj.aux,
-                                        d_xq, d_xsc, d_o, cfg.H, cfg.NH * cfg.HD, B, st);
+                if (!gx::v04::df2::launch_df2_gemm_wmma(
+                        (const int8_t*)dl.o_proj.ptr, (const uint16_t*)dl.o_proj.aux,
+                        d_xq, d_xsc, d_o, cfg.H, cfg.NH * cfg.HD, B, st)) {
+                    df2_s50::launch_gemm_q8((const int8_t*)dl.o_proj.ptr, (const uint16_t*)dl.o_proj.aux,
+                                            d_xq, d_xsc, d_o, cfg.H, cfg.NH * cfg.HD, B, st);
+                }
                 df2_s50::k_df2_postconv_rms_q8f32_s50<<<B, 256, 0, st>>>(
                     d_o, d_dyn, dl.attn_conv_base, d_h, dl.post_norm, d_x, d_xq, d_xsc,
                     cfg.H, cfg.gs, cfg.eps);
-                df2_s50::launch_convproj_dyn_q8((const int8_t*)dl.mlp_conv_proj.ptr,
-                                                (const uint16_t*)dl.mlp_conv_proj.aux,
-                                                d_xq, d_xsc, d_x, dl.mlp_conv_base,
-                                                d_dyn, d_xq2, d_xsc2, cfg.H, cfg.gs, B, st);
-                df2_s50::launch_gu_silu_quant_q8((const int8_t*)dl.gate_proj.ptr, (const uint16_t*)dl.gate_proj.aux,
-                                                 (const int8_t*)dl.up_proj.ptr, (const uint16_t*)dl.up_proj.aux,
-                                                 d_xq2, d_xsc2, mid_fb, d_xq, d_xsc, cfg.inter, cfg.H, B, st);
-                df2_s50::launch_gemm_q8((const int8_t*)dl.down_proj.ptr, (const uint16_t*)dl.down_proj.aux,
-                                        d_xq, d_xsc, d_o, cfg.H, cfg.inter, B, st);
+                if (!gx::v04::df2::launch_df2_convproj_dyn_q8_wmma(
+                        (const int8_t*)dl.mlp_conv_proj.ptr, (const uint16_t*)dl.mlp_conv_proj.aux,
+                        d_xq, d_xsc, d_x, dl.mlp_conv_base, d_dyn, d_xq2, d_xsc2,
+                        cfg.H, cfg.gs, B, st)) {
+                    df2_s50::launch_convproj_dyn_q8((const int8_t*)dl.mlp_conv_proj.ptr,
+                                                    (const uint16_t*)dl.mlp_conv_proj.aux,
+                                                    d_xq, d_xsc, d_x, dl.mlp_conv_base,
+                                                    d_dyn, d_xq2, d_xsc2, cfg.H, cfg.gs, B, st);
+                }
+                if (!gx::v04::df2::launch_df2_gu_silu_quant_wmma(
+                        (const int8_t*)dl.gate_proj.ptr, (const uint16_t*)dl.gate_proj.aux,
+                        (const int8_t*)dl.up_proj.ptr, (const uint16_t*)dl.up_proj.aux,
+                        d_xq2, d_xsc2, mid_fb, d_xq, d_xsc, cfg.inter, cfg.H, B, st)) {
+                    df2_s50::launch_gu_silu_quant_q8((const int8_t*)dl.gate_proj.ptr, (const uint16_t*)dl.gate_proj.aux,
+                                                     (const int8_t*)dl.up_proj.ptr, (const uint16_t*)dl.up_proj.aux,
+                                                     d_xq2, d_xsc2, mid_fb, d_xq, d_xsc, cfg.inter, cfg.H, B, st);
+                }
+                if (!gx::v04::df2::launch_df2_gemm_wmma(
+                        (const int8_t*)dl.down_proj.ptr, (const uint16_t*)dl.down_proj.aux,
+                        d_xq, d_xsc, d_o, cfg.H, cfg.inter, B, st)) {
+                    df2_s50::launch_gemm_q8((const int8_t*)dl.down_proj.ptr, (const uint16_t*)dl.down_proj.aux,
+                                            d_xq, d_xsc, d_o, cfg.H, cfg.inter, B, st);
+                }
                 const float* next_w = (l + 1 < cfg.L) ? layers[l + 1].in_norm : out_norm;
                 float* next_out = (l + 1 < cfg.L) ? d_x : d_out;
                 df2_s50::k_df2_postconv_rms_q8f32_s50<<<B, 256, 0, st>>>(
@@ -1883,9 +2241,14 @@ struct DFlash2Model {
                     cfg.H, cfg.gs, cfg.eps);
             }
             if (B > 1) {
-                df2_s50::launch_gemm_q8((const int8_t*)sel_hidden.ptr, (const uint16_t*)sel_hidden.aux,
-                                        d_xq + (size_t)cfg.H, d_xsc + (size_t)(cfg.H >> 5),
-                                        d_hp, cfg.rank, cfg.H, B - 1, st);
+                if (!gx::v04::df2::launch_df2_gemm_wmma(
+                        (const int8_t*)sel_hidden.ptr, (const uint16_t*)sel_hidden.aux,
+                        d_xq + (size_t)cfg.H, d_xsc + (size_t)(cfg.H >> 5),
+                        d_hp, cfg.rank, cfg.H, B - 1, st)) {
+                    df2_s50::launch_gemm_q8((const int8_t*)sel_hidden.ptr, (const uint16_t*)sel_hidden.aux,
+                                            d_xq + (size_t)cfg.H, d_xsc + (size_t)(cfg.H >> 5),
+                                            d_hp, cfg.rank, cfg.H, B - 1, st);
+                }
             }
             return;
         }
@@ -1962,11 +2325,15 @@ struct DFlash2Model {
     }
 
     void extract_topk16(const float* logits_dev, int nrows, int rows_v, int row_base,
-                        hipStream_t st, const int32_t* vid_map = nullptr) {
+                        hipStream_t st, const int32_t* vid_map = nullptr,
+                        float* out_lse = nullptr, float lse_softcap = 0.0f) {
+        float* bm = out_lse ? d_tk_bm : nullptr;
+        float* bs = out_lse ? d_tk_bs : nullptr;
         k_df2_topk16_s1<<<dim3((unsigned)kTopKBlk, (unsigned)nrows), 256, 0, st>>>(
-            logits_dev, rows_v, row_base, vid_map, d_tk_v1, d_tk_i1);
+            logits_dev, rows_v, row_base, vid_map, d_tk_v1, d_tk_i1, bm, bs, lse_softcap);
         k_df2_topk16_s2<<<nrows, 256, 0, st>>>(
-            d_tk_v1, d_tk_i1, kTopKBlk * 16, d_tk_v2, d_tk_i2);
+            d_tk_v1, d_tk_i1, kTopKBlk * 16, d_tk_v2, d_tk_i2, bm, bs,
+            out_lse ? kTopKBlk : 0, out_lse);
     }
 
     void run_selector_host(int32_t anchor, int n_draft, int pos_anchor,
@@ -2046,7 +2413,10 @@ struct DFlash2Model {
                         for (int r = 0; r < R; ++r) dot += b_row[r] * ah[r];
                     }
                 }
-                const float raw_s = unary_top16[i * 16 + j] + dot;
+                float raw_s = unary_top16[i * 16 + j] + dot;
+                if (cfg.eff_softcap > 0.0f && cfg.eff_softcap_post) {
+                    raw_s = cfg.eff_softcap * std::tanh(raw_s / cfg.eff_softcap);
+                }
                 sc[j] = raw_s;
                 float pk = raw_s;
                 if (use_dice && cid >= 0) {

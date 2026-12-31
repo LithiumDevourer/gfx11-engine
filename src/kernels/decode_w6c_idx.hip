@@ -377,6 +377,10 @@ k_qsa_attn_gqa12_w6c(Args P, int host_thr) {
 
 template <typename Spec>
 static inline bool launch_qsa_attn_auto_w6c(const Args& P, int g12, hipStream_t s) {
+    if constexpr (Spec::kQsaHeadDim != 256) {
+        (void)P; (void)g12; (void)s;
+        return false;
+    } else {
     if (!(w6c_mask() & 1)) return false;
     const dim3 sq((unsigned)Spec::kLocQHeads, (unsigned)kQsaSplits);
     const dim3 sgqa((unsigned)kQsaSplits, (unsigned)Spec::kLocKvHeads);
@@ -396,6 +400,7 @@ static inline bool launch_qsa_attn_auto_w6c(const Args& P, int g12, hipStream_t 
     k_qsa_attn_split_comb_w6c<Spec><<<sq, Spec::kQsaHeadDim, kQsaTile * (int)sizeof(float), s>>>(
         P, 0);
     return true;
+    }
 }
 
 // ============================================================================

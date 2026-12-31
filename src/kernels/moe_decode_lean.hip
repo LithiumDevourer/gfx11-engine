@@ -238,6 +238,10 @@ k_moe_down_plus_sh_lean(Args P) {
 // Host launch dispatchers - specialize by compile-time quant type so hot kernels stay <= 64 VGPR!
 template <bool USE_XQ8>
 static inline void launch_moe_gu_plus_sh_lean(const LayerAddr& A, const Args& P, hipStream_t s) {
+    if constexpr (gx::ActiveSpec::kFamily != gx::ModelFamily::kQwen4) {
+        (void)A; (void)P; (void)s;
+        return;
+    } else {
     const dim3 grid((unsigned)((kFfn + 7) / 8), (unsigned)(kTopK + 1));
     if (!A.ex_gb) {
         k_moe_gu_plus_sh_lean<-1, USE_XQ8><<<grid, 256, 0, s>>>(P);
@@ -258,10 +262,15 @@ static inline void launch_moe_gu_plus_sh_lean(const LayerAddr& A, const Args& P,
         case (int)gx::kT_Q6_K:    k_moe_gu_plus_sh_lean<(int)gx::kT_Q6_K,    USE_XQ8><<<grid, 256, 0, s>>>(P); break;
         default:                  k_moe_gu_plus_sh_lean<0,                    USE_XQ8><<<grid, 256, 0, s>>>(P); break;
     }
+    }
 }
 
 template <bool FUSE_AR>
 static inline void launch_moe_down_plus_sh_lean(const LayerAddr& A, const Args& P, hipStream_t s) {
+    if constexpr (gx::ActiveSpec::kFamily != gx::ModelFamily::kQwen4) {
+        (void)A; (void)P; (void)s;
+        return;
+    } else {
     const unsigned grid = (unsigned)((kEmbd + 7) / 8);
     if (!A.ex_gb) {
         k_moe_down_plus_sh_lean<-1, FUSE_AR><<<grid, 256, 0, s>>>(P);
@@ -280,6 +289,7 @@ static inline void launch_moe_down_plus_sh_lean(const LayerAddr& A, const Args& 
         case (int)gx::kT_Q5_K:    k_moe_down_plus_sh_lean<(int)gx::kT_Q5_K,    FUSE_AR><<<grid, 256, 0, s>>>(P); break;
         case (int)gx::kT_Q6_K:    k_moe_down_plus_sh_lean<(int)gx::kT_Q6_K,    FUSE_AR><<<grid, 256, 0, s>>>(P); break;
         default:                  k_moe_down_plus_sh_lean<0,                  FUSE_AR><<<grid, 256, 0, s>>>(P); break;
+    }
     }
 }
 

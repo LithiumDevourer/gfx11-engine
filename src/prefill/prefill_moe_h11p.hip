@@ -24,6 +24,7 @@
 
 #include "common/iq_decode.hpp"
 #include "common/iq_tables.hpp"
+#include "common/model_spec.hpp"
 #include "common/quant_all.hpp"
 
 namespace gx_h11p {
@@ -125,7 +126,7 @@ __device__ __forceinline__ const uint8_t* resolve_ex_base(const H11pArgs& A, int
     if (is_q2soa) return A.ex_vram ? ((const uint8_t*)A.ex_vram + (int64_t)j * A.q2_ex_bytes) : nullptr;
     const int s = A.ex_loc ? A.ex_loc[j] : j;
     const int64_t stride = A.ex_gb + A.ex_ub + A.ex_db;
-    if (s >= 256) return A.ex_ovf ? ((const uint8_t*)A.ex_ovf + (int64_t)(s - 256) * stride) : nullptr;
+    if (s >= gx::kExOvfBase) return A.ex_ovf ? ((const uint8_t*)A.ex_ovf + (int64_t)(s - gx::kExOvfBase) * stride) : nullptr;
     if (s >= 0)   return A.ex_vram ? ((const uint8_t*)A.ex_vram + (int64_t)s * stride) : nullptr;
     return A.ex_host ? ((const uint8_t*)A.ex_host + (int64_t)(-s - 1) * stride) : nullptr;
 }

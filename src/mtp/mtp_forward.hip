@@ -287,6 +287,7 @@ __global__ void k_mtp_attn_d(const float* __restrict__ qfull, const float* __res
 
 // S2 Q2_0 gate/up: inter[2r] = gate row r, inter[2r+1] = up row r; scales live at kS2InterScales.
 // Same math as tp2::q2soa_gu4 (sum q*x - sum x == sum (q-1)*x), different plane strides.
+#if !GX_ACTIVE_IS_GLIMMER15
 __device__ __forceinline__ void mtp_gu4_s2(const uint8_t* __restrict__ ex, const float* __restrict__ x,
                                            int lane, int64_t r0, float* __restrict__ g,
                                            float* __restrict__ u) {
@@ -487,6 +488,7 @@ __global__ void k_mtp_head_dvocab(const uint8_t* __restrict__ W, const float* __
 }
 
 #include "mtp/decode_d3_mtp.hip"
+#endif  // !GX_ACTIVE_IS_GLIMMER15
 
 // ---------------------------------------------------------------- host side
 
@@ -549,6 +551,20 @@ struct Mtp {
     NgramDrafter ngram;
     int32_t last_tok2 = -1;   // Wave D4A: free top-2 draft candidate
     float last_prob2 = 0.0f;
+    // v0.6.0-rc2 (F5): Native blk.40 .gguf MTP runtime state for NemoChonk-Nano-95B
+    bool is_nc_gguf = false;
+    bool nc_chain_ready = false;
+    bool nc_hid_primed = false;
+    gx::Shard nc_mtp_shard;
+    std::vector<void*> nc_mtp_allocs[2];
+    float* d_nc_emb[2] = {nullptr, nullptr};
+    float* d_nc_hid[2] = {nullptr, nullptr};
+    float* d_nc_out[2] = {nullptr, nullptr};
+    float* d_nc_logits[2] = {nullptr, nullptr};
+    float* h_nc_logits_pin = nullptr;
+    int nc_head_rows[2] = {0, 0};
+    int nc_head_off[2]  = {0, 0};
+    int nc_rt_vocab     = 0;
 };
 
 // §45.5: lazy GDN verify is on by default; GX_LAZY_GDN=0 restores the §45.4 snapshot path (A/B).
@@ -618,6 +634,7 @@ static inline double evict_med5(const double* buf, int n) {
     return a[k / 2];
 }
 
+#if !GX_ACTIVE_IS_GLIMMER15
 static inline void mtp_launch_head(const Dev& d, hipStream_t s) {
     if (mtp_dvhead_on() && d.dv_n > 0 && d.dv_gid != nullptr && (tp2::kEmbd % 256) == 0) {
         const uint8_t* W = (const uint8_t*)d.P.head_rows;
@@ -686,6 +703,7 @@ static inline bool mtp_launch_head_fused_scan(const Mtp& M, int r, hipStream_t s
     d3_mtp::k_mtp_head_reduce<<<1, 256, 0, s>>>(M.hblk[r], blocks, d.hscan, M.d_dice[r]);
     return true;
 }
+#endif  // !GX_ACTIVE_IS_GLIMMER15
 
 static inline void mtp_die(const char* what) {
     std::fprintf(stderr, "mtp: %s failed\n", what);
@@ -823,8 +841,186 @@ static inline bool mtp_filter_dvocab(const Pack& pk, int r, Dev& d, const char* 
     return true;
 }
 
+static inline bool mtp_is_gguf_path(const char* path) {
+    if (!path || !path[0]) return false;
+    const size_t n = std::strlen(path);
+    if (n >= 5 && std::strcmp(path + n - 5, ".gguf") == 0) return true;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    uint32_t magic = 0;
+    const size_t nr = std::fread(&magic, 1, 4, f);
+    std::fclose(f);
+    return (nr == 4 && magic == 0x46554747u);  // "GGUF"
+}
+
 static inline bool mtp_init(Engine& E, Mtp& M, const char* dir, std::string* err) {
     std::string e2;
+    // v0.6.0-rc2 (F5): Native blk.40 .gguf MTP dispatch for NemoChonk-Nano-95B
+    if (mtp_is_gguf_path(dir)) {
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+        if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+            if (!M.nc_mtp_shard.open(dir, e2)) {
+                if (err) *err = "mtp gguf open: " + e2;
+                return false;
+            }
+            gx::tp2::ShardSet ss{};
+            ss.s[0] = &M.nc_mtp_shard;
+            ss.n = 1;
+            const int target_vocab = (int)engine_vocab_size(E);
+            M.hR.resize(tp2::kD);
+            M.hEmb.resize(tp2::kEmbd);
+            int max_end_row = target_vocab;
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (hipSetDevice(E.c[r].dev) != hipSuccess) { if (err) *err = "mtp: hipSetDevice"; return false; }
+                size_t f0 = 0, t0 = 0;
+                if (hipMemGetInfo(&f0, &t0) != hipSuccess) f0 = t0 = 0;
+                gx::tp2::LayerBlob blob{};
+                if (!mtp::load_mtp_gguf_nemochonk(ss, r, target_vocab, blob, e2)) {
+                    if (err) *err = e2;
+                    return false;
+                }
+                auto up_raw = [&](const std::vector<uint8_t>& v) -> void* {
+                    if (v.empty()) return nullptr;
+                    void* p = nullptr;
+                    if (hipMalloc(&p, v.size()) != hipSuccess) return nullptr;
+                    if (hipMemcpy(p, v.data(), v.size(), hipMemcpyHostToDevice) != hipSuccess) { (void)hipFree(p); return nullptr; }
+                    M.nc_mtp_allocs[r].push_back(p);
+                    return p;
+                };
+                auto up_f32_raw = [&](const std::vector<uint8_t>& v) -> const float* {
+                    return (const float*)up_raw(v);
+                };
+
+                auto& NC = gx::nemochonk::nc_ctx(r);
+                auto& LM = NC.h_layers[gx::nemochonk::kMtpBlockIndex];
+                std::memset(&LM, 0, sizeof(LM));
+                LM.is_mtp      = 1;
+                LM.is_mqa      = 1;
+                LM.ffn_kind    = 2;
+                LM.rec_slot    = -1;
+                LM.gkv_slot    = -1;
+                LM.moe_slot    = -1;
+                LM.mtp_eh_proj = up_raw(blob.nc_mtp_eh_proj);
+                LM.t_mtp_eh    = blob.t_nc_mtp_eh;
+                LM.mtp_enorm   = up_f32_raw(blob.nc_mtp_enorm);
+                LM.mtp_hnorm   = up_f32_raw(blob.nc_mtp_hnorm);
+                LM.mtp_sh_norm = up_f32_raw(blob.nc_mtp_sh_norm);
+                LM.attn_norm   = up_f32_raw(blob.nc_attn_norm);
+                LM.ffn_norm    = up_f32_raw(blob.nc_ffn_norm);
+                LM.pre_exp_norm= up_f32_raw(blob.nc_pre_exp_norm);
+                LM.mqa_q       = up_raw(blob.qg);             LM.t_mqa_q   = blob.t_qg;
+                LM.mqa_k       = up_raw(blob.k);              LM.t_mqa_k   = blob.t_k;
+                LM.mqa_v       = up_raw(blob.v);              LM.t_mqa_v   = blob.t_v;
+                LM.mqa_out     = up_raw(blob.aout);           LM.t_mqa_out = blob.t_aout;
+                LM.idx_qn_w    = up_f32_raw(blob.idx_qn);     LM.idx_qn_b  = up_f32_raw(blob.nc_idx_qb);
+                LM.idx_kn_w    = up_f32_raw(blob.idx_kn);     LM.idx_kn_b  = up_f32_raw(blob.nc_idx_kb);
+                LM.idx_qb      = up_raw(blob.idxq);           LM.t_idx_qb  = blob.t_idxq;
+                LM.idx_k       = up_raw(blob.idxk);           LM.t_idx_k   = blob.t_idxk;
+                LM.idx_proj    = (const uint16_t*)up_raw(blob.nc_idx_proj);
+                LM.router_w    = (const uint16_t*)up_raw(blob.router);
+                LM.exp_probs_b = up_f32_raw(blob.nc_exp_probs_b);
+                LM.latent_down = up_raw(blob.nc_latent_down); LM.t_lat_dn  = blob.t_nc_lat_dn;
+                LM.latent_up   = up_raw(blob.nc_latent_up);   LM.t_lat_up  = blob.t_nc_lat_up;
+                LM.routed_norm = up_f32_raw(blob.nc_routed_norm);
+                LM.sh_up       = up_raw(blob.sh_up);          LM.t_sh_up   = blob.t_shu;
+                LM.sh_down     = up_raw(blob.sh_down);        LM.t_sh_down = blob.t_shd;
+                if (blob.ex_native && blob.ex_ub > 0 && blob.ex_db > 0) {
+                    const gx::tp2::Ref rue = gx::tp2::ref(ss, "blk.40.ffn_up_exps.weight", &e2);
+                    const gx::tp2::Ref rde = gx::tp2::ref(ss, "blk.40.ffn_down_exps.weight", &e2);
+                    if (!rue.ok() || !rde.ok()) {
+                        if (err) *err = "mtp: blk.40 routed expert tensors missing: " + e2;
+                        return false;
+                    }
+                    constexpr int kTP = gx::ActiveSpec::kTP;
+                    constexpr int kLocE = gx::nemochonk::SpecTP2::kNExperts / kTP;
+                    const size_t stride = (size_t)(blob.ex_ub + blob.ex_db);
+                    std::vector<uint8_t> ex_pack((size_t)kLocE * stride);
+                    for (int li = 0; li < kLocE; ++li) {
+                        const int e = (kTP > 1) ? (li * kTP + r) : li;
+                        uint8_t* dst = ex_pack.data() + (size_t)li * stride;
+                        std::memcpy(dst, rue.p + (size_t)e * (size_t)blob.ex_ub, (size_t)blob.ex_ub);
+                        std::memcpy(dst + (size_t)blob.ex_ub, rde.p + (size_t)e * (size_t)blob.ex_db, (size_t)blob.ex_db);
+                    }
+                    LM.ex_vram = (const uint8_t*)up_raw(ex_pack);
+                    if (!LM.ex_vram) {
+                        if (err) *err = "mtp: blk.40 routed expert VRAM upload failed";
+                        return false;
+                    }
+                    LM.ex_loc  = nullptr;  // identity slot == local expert index [0..kLocE-1]
+                    LM.ex_ut   = blob.ex_ut;
+                    LM.ex_dt   = blob.ex_dt;
+                    LM.ex_ub   = blob.ex_ub;
+                    LM.ex_db   = blob.ex_db;
+                    LM.ex_rbu  = blob.ex_rbu;
+                    LM.ex_rbd  = blob.ex_rbd;
+                    LM.ex_nres = kLocE;
+                }
+                if (!gx::nemochonk::nc_init_mtp_blk40_kv(r, E.c[r].P.kv_max, E.st[r])) {
+                    if (err) *err = "mtp: nc_init_mtp_blk40_kv failed";
+                    return false;
+                }
+                gx::nemochonk::nc_sync_layers_dev(r, E.st[r]);
+                auto dalloc_f = [&](float*& ptr, size_t cnt) -> bool {
+                    if (hipMalloc((void**)&ptr, cnt * sizeof(float)) != hipSuccess) return false;
+                    M.nc_mtp_allocs[r].push_back(ptr);
+                    return true;
+                };
+                const int rows_loc = (NC.h_dev.head_row_cnt > 0)
+                                         ? NC.h_dev.head_row_cnt
+                                         : engine_head_rows_loc(E, r);
+                const int row_off  = (NC.h_dev.head_row_cnt > 0)
+                                         ? NC.h_dev.head_row_off
+                                         : engine_head_row_off(E, r);
+                M.nc_head_rows[r] = rows_loc;
+                M.nc_head_off[r]  = row_off;
+                if (row_off + rows_loc > max_end_row) max_end_row = row_off + rows_loc;
+                const size_t scan_floats = (size_t)std::max(32, 2 * (int)tp2::kMaxT);
+                if (!dalloc_f(M.d_nc_emb[r], (size_t)tp2::kEmbd) ||
+                    !dalloc_f(M.d_nc_hid[r], (size_t)tp2::kEmbd) ||
+                    !dalloc_f(M.d_nc_out[r], (size_t)tp2::kEmbd) ||
+                    !dalloc_f(M.d_nc_logits[r], (size_t)std::max((int)tp2::kHeadRowsLoc, rows_loc)) ||
+                    !dalloc_f(M.c[r].hscan, scan_floats)) {
+                    if (err) *err = "mtp: blk.40 scratch alloc failed";
+                    return false;
+                }
+                if (!M.c[r].hfold) {
+                    if (hipHostMalloc((void**)&M.c[r].hfold, scan_floats * sizeof(float),
+                                      hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) {
+                        if (err) *err = "mtp: blk.40 hfold alloc failed";
+                        return false;
+                    }
+                    std::memset(M.c[r].hfold, 0, scan_floats * sizeof(float));
+                }
+                size_t f1 = 0, t1 = 0;
+                if (hipMemGetInfo(&f1, &t1) == hipSuccess && f0 > f1) M.c[r].vram = f0 - f1;
+            }
+            if (!M.h_emb_pin &&
+                hipHostMalloc((void**)&M.h_emb_pin, (size_t)kPinSlots * (size_t)tp2::kEmbd * sizeof(float), hipHostMallocPortable) != hipSuccess)
+                mtp_die("h_emb_pin alloc");
+            if (!M.h_R_pin &&
+                hipHostMalloc((void**)&M.h_R_pin, (size_t)kPinSlots * (size_t)tp2::kD * sizeof(float), hipHostMallocPortable) != hipSuccess)
+                mtp_die("h_R_pin alloc");
+            const size_t nc_pin_floats = std::max<size_t>((size_t)tp2::kNVocab, (size_t)max_end_row);
+            if (!M.h_nc_logits_pin &&
+                hipHostMalloc((void**)&M.h_nc_logits_pin, nc_pin_floats * sizeof(float),
+                              hipHostMallocPortable | hipHostMallocMapped) != hipSuccess)
+                mtp_die("h_nc_logits_pin alloc");
+            M.nc_rt_vocab = target_vocab;
+            M.is_nc_gguf = true;
+            M.nc_chain_ready = false;
+            M.nc_hid_primed = false;
+            M.ready = true;
+            std::printf("mtp: loaded NemoChonk blk.40 native GGUF (%s), %.1f MB/card, vocab %d (loc=%d/%d off=%d/%d)\n",
+                        dir, (double)(M.c[0].vram >> 20), target_vocab,
+                        M.nc_head_rows[0], M.nc_head_rows[1], M.nc_head_off[0], M.nc_head_off[1]);
+            std::fflush(stdout);
+            return true;
+        }
+#endif
+        if (err) *err = "mtp: .gguf MTP loader is only supported for NemoChonk-Nano-95B";
+        return false;
+    }
+
     if (!load(dir, M.pack, &e2)) { if (err) *err = e2; return false; }
     M.hR.resize(tp2::kD);
     M.hEmb.resize(tp2::kEmbd);
@@ -899,6 +1095,20 @@ static inline bool mtp_init(Engine& E, Mtp& M, const char* dir, std::string* err
 // §47.1 Wave D0: update ring-buffer lower bound on both cards (pinned H2D, 0 syncs).
 static inline void mtp_set_start(Engine& E, Mtp& M, int start_cell) {
     if (start_cell < 0) start_cell = 0;
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        if (M.is_nc_gguf) {
+            M.nc_chain_ready = false;
+            M.nc_hid_primed = false;
+            if (start_cell == 0) {
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    gx::nemochonk::nc_reset_mtp_blk40_kv(r, E.st[r]);
+                }
+            }
+            return;
+        }
+    }
+#endif
     if (!M.h_start_pin) return;
     *M.h_start_pin = start_cell;
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
@@ -924,6 +1134,11 @@ static inline int mtp_prime_win() {
 // Enqueue one card's MTP cell (front or full) using device d_cell and in-stream tp2_ar.
 // 100% single-stream per card -> cleanly HIP-graph capturable with zero host syncs.
 static inline void mtp_enqueue_card(Engine& E, Mtp& M, int r, bool full) {
+    if (M.is_nc_gguf) return;
+#if GX_ACTIVE_IS_GLIMMER15 || GX_ACTIVE_IS_HY41
+    (void)E; (void)M; (void)r; (void)full;
+    return; // Glimmer-1.5 / Hy4.1-Flash do not use Qwen4 MTP!
+#else
     Dev& d = M.c[r];
     hipStream_t s = E.st[r];
     // e2 = fc_embedding * rmsnorm(emb)
@@ -990,9 +1205,11 @@ static inline void mtp_enqueue_card(Engine& E, Mtp& M, int r, bool full) {
         mtp_launch_head(d, s);
         k_mtp_head_scan<<<1, 256, 0, s>>>(d.logits, d.dv_gid, d.dv_idx, d.dv_n, d.rowbase, d.hscan);
     }
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 }
 
 static inline bool mtp_capture(Engine& E, Mtp& M) {
+    if (M.is_nc_gguf) return true;
     if (!mtp_graph_on()) return true;
     if (M.graph_ready && M.graph_pos_off == g_pos_off) return true;
     // Safe teardown with device bind + stream drain (GUARDRAILS §1.12)
@@ -1029,6 +1246,23 @@ static inline bool mtp_capture(Engine& E, Mtp& M) {
 }
 
 static inline bool mtp_copy_R_d2d(Engine& E, Mtp& M, const float* dR0, const float* dR1) {
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        if (M.is_nc_gguf) {
+            const float* src[2] = {dR0, dR1};
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (hipSetDevice(E.c[r].dev) != hipSuccess) mtp_die("hipSetDevice");
+                auto& NC = gx::nemochonk::nc_ctx(r);
+                const float* srcR = src[r] ? src[r] : E.c[r].P.R;
+                gx::hc4::k_wide_res3_head<gx::nemochonk::kEmbd><<<1, 256, 0, E.st[r]>>>(
+                    srcR, NC.h_dev.hc_head_read, NC.h_dev.output_norm, gx::nemochonk::kRmsEps, 1, M.d_nc_hid[r]);
+            }
+            M.nc_hid_primed = true;
+            M.nc_chain_ready = false;
+            return true;
+        }
+    }
+#endif
     const float* src[2] = {dR0, dR1};
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         if (hipSetDevice(E.c[r].dev) != hipSuccess) mtp_die("hipSetDevice");
@@ -1161,7 +1395,11 @@ static inline bool mtp_cell_ex(Engine& E, Mtp& M, const float* hEmb, const float
     int32_t idx[2] = {-1, -1};
     float mx2[2] = {-INFINITY, -INFINITY};
     int32_t idx2[2] = {-1, -1};
+#if GX_ACTIVE_IS_GLIMMER15
+    const bool have_top2 = false;
+#else
     const bool have_top2 = d3_mtp::mtp_fuse_scan_on() && mtp_dvhead_on() && M.hblk[0] != nullptr;
+#endif
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         mx[r] = M.c[r].hfold[0];
         lse[r] = M.c[r].hfold[1];
@@ -1221,7 +1459,8 @@ static inline bool mtp_ready(const Mtp& M) { return M.ready; }
 
 // Host-side token embedding gather (token_embd stays mmap'd; same dequant as push_token).
 static inline bool mtp_emb(Engine& E, int64_t tok, float* out) {
-    if (tok < 0 || tok >= gx::tp2::kNVocab) return false;
+    const int64_t nv = engine_vocab_size(E);
+    if (tok < 0 || tok >= nv) return false;
     const size_t rb = gx::row_bytes(E.tok_emb.type, gx::tp2::kEmbd);
     gx::dequant_row(E.tok_emb.type, E.tok_emb.p + (size_t)tok * rb, out, gx::tp2::kEmbd);
     return true;
@@ -1231,20 +1470,249 @@ static inline bool mtp_emb(Engine& E, int64_t tok, float* out) {
 // Pass hR = nullptr to chain on the residual the previous step left in the card (draft j -> j+1).
 static inline bool mtp_step(Engine& E, Mtp& M, const float* hR, int32_t tok, int cell, int32_t* out,
                             float* prob) {
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        if (!M.is_nc_gguf) return false;
+        if (!mtp_emb(E, tok, M.hEmb.data())) return false;
+        if (M.pin_inflight >= kPinSlots) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+                if (hipStreamSynchronize(E.st[r]) != hipSuccess) return false;
+            }
+            M.pin_inflight = 0;
+        }
+        const int slot = (M.pin_slot++) & (kPinSlots - 1);
+        ++M.pin_inflight;
+        float* emb_pin = M.h_emb_pin + (size_t)slot * (size_t)tp2::kEmbd;
+        float* R_pin   = M.h_R_pin   + (size_t)slot * (size_t)tp2::kD;
+        std::memcpy(emb_pin, M.hEmb.data(), (size_t)tp2::kEmbd * sizeof(float));
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+            if (hipMemcpyAsync(M.d_nc_emb[r], emb_pin, (size_t)tp2::kEmbd * sizeof(float),
+                               hipMemcpyHostToDevice, E.st[r]) != hipSuccess) return false;
+            if (hR != nullptr) {
+                auto& NC = gx::nemochonk::nc_ctx(r);
+                const float r0 = NC.h_dev.hc_head_read.w[0];
+                const float r1 = NC.h_dev.hc_head_read.w[1];
+                const float r2 = NC.h_dev.hc_head_read.w[2];
+                float* r_dst = R_pin + (size_t)r * (size_t)tp2::kEmbd;
+                for (int d = 0; d < tp2::kEmbd; ++d) {
+                    r_dst[d] = r0 * hR[d] + r1 * hR[tp2::kEmbd + d] + r2 * hR[2 * tp2::kEmbd + d];
+                }
+                if (hipMemcpyAsync(M.d_nc_out[r], r_dst, (size_t)tp2::kEmbd * sizeof(float),
+                                   hipMemcpyHostToDevice, E.st[r]) != hipSuccess) return false;
+                gx::nemochonk::k_nc_rmsnorm_f32<<<1, 256, 0, E.st[r]>>>(
+                    M.d_nc_out[r], NC.h_dev.output_norm, gx::nemochonk::kRmsEps, 1, tp2::kEmbd, M.d_nc_hid[r]);
+            } else if (M.nc_chain_ready) {
+                if (hipMemcpyAsync(M.d_nc_hid[r], M.d_nc_out[r], (size_t)tp2::kEmbd * sizeof(float),
+                                   hipMemcpyDeviceToDevice, E.st[r]) != hipSuccess) return false;
+            } else if (M.nc_hid_primed) {
+                // M.d_nc_hid[r] already populated by mtp_copy_R_d2d!
+            } else {
+                auto& NC = gx::nemochonk::nc_ctx(r);
+                gx::hc4::k_wide_res3_head<gx::nemochonk::kEmbd><<<1, 256, 0, E.st[r]>>>(
+                    E.c[r].P.R, NC.h_dev.hc_head_read, NC.h_dev.output_norm, gx::nemochonk::kRmsEps, 1, M.d_nc_hid[r]);
+            }
+        }
+        bool need_ar0 = false;
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+            need_ar0 = gx::nemochonk::nc_mtp_blk40_phase(
+                r, 0, 1, cell, M.d_nc_emb[r], M.d_nc_hid[r], E.c[r].P.block_out, M.d_nc_out[r], E.st[r], false);
+        }
+        if (need_ar0) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+                tp2_ar(E.c[r].P, E.c[r].P.block_out, E.c[r].P.block_out, tp2::kEmbd, 0, 0, E.st[r]);
+            }
+        }
+        bool need_ar1 = false;
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+            need_ar1 = gx::nemochonk::nc_mtp_blk40_phase(
+                r, 1, 1, cell, M.d_nc_emb[r], M.d_nc_hid[r], E.c[r].P.block_out, M.d_nc_out[r], E.st[r], false);
+        }
+        if (need_ar1) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+                tp2_ar(E.c[r].P, E.c[r].P.block_out, E.c[r].P.block_out, tp2::kEmbd, 0, 0, E.st[r]);
+            }
+        }
+        int tot_rows = 0;
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+            (void)gx::nemochonk::nc_mtp_blk40_phase(
+                r, 2, 1, cell, M.d_nc_emb[r], M.d_nc_hid[r], E.c[r].P.block_out, M.d_nc_out[r], E.st[r], false);
+            const auto& NC = gx::nemochonk::nc_ctx(r).h_dev;
+            const int rows_loc = (NC.head_row_cnt > 0) ? NC.head_row_cnt : engine_head_rows_loc(E, r);
+            const int row_off  = (NC.head_row_cnt > 0) ? NC.head_row_off : engine_head_row_off(E, r);
+            tot_rows += rows_loc;
+            gxi::BlockQ8_1* q8s = reinterpret_cast<gxi::BlockQ8_1*>(
+                NC.x_q8_buf ? NC.x_q8_buf : E.c[r].P.x_q8);
+            const bool head_ok =
+                (E.c[r].P.head_type == gx::kT_BF16)
+                    ? gx::nemochonk::launch_nc_bf16_gemm(E.c[r].P.head_rows, M.d_nc_out[r], M.d_nc_logits[r],
+                                                         rows_loc, tp2::kEmbd, /*T=*/1, 0, E.st[r])
+                    : gx::v04::w1::launch_v04_head_wmma(
+                          E.c[r].P.head_type, E.c[r].P.head_rows, M.d_nc_out[r], q8s, M.d_nc_logits[r],
+                          rows_loc, tp2::kEmbd, /*T=*/1, E.st[r]);
+            if (!head_ok) {
+                (void)gx::gemv_quant(E.c[r].P.head_type, E.c[r].P.head_rows, M.d_nc_out[r],
+                                     M.d_nc_logits[r], rows_loc, tp2::kEmbd, 0, E.st[r]);
+            }
+            if (hipMemcpyAsync(M.h_nc_logits_pin + (size_t)row_off, M.d_nc_logits[r],
+                               (size_t)rows_loc * sizeof(float), hipMemcpyDeviceToHost, E.st[r]) != hipSuccess)
+                return false;
+        }
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+            if (hipStreamSynchronize(E.st[r]) != hipSuccess) return false;
+        }
+        M.pin_inflight = 0;
+        M.nc_hid_primed = false;
+        M.nc_chain_ready = true;
+        const int nv = std::min((int)engine_vocab_size(E), tot_rows);
+        if (nv <= 0) return false;
+        const bool dice_active = g_dice_cfg.is_stochastic() && gx_dice::dice_drafter_enabled();
+        int best_i = 0;
+        float best_v = -INFINITY;
+        if (!dice_active) {
+            best_v = M.h_nc_logits_pin[0];
+            for (int i = 1; i < nv; ++i) {
+                if (M.h_nc_logits_pin[i] > best_v) { best_v = M.h_nc_logits_pin[i]; best_i = i; }
+            }
+            if (prob) {
+                double den = 0.0;
+                for (int i = 0; i < nv; ++i) den += std::exp((double)M.h_nc_logits_pin[i] - (double)best_v);
+                *prob = (float)(1.0 / (den > 0.0 ? den : 1.0));
+            }
+        } else {
+            const float alpha   = gx_dice::dice_alpha_cfg();
+            const float temp    = g_dice_cfg.temp;
+            const double inv_s  = 1.0 / (double)gx_dice::dice_sigma_cfg(temp);
+            const uint64_t seed = g_dice_cfg.seed;
+            const int abs_pos   = cell + 2;
+            best_v = alpha * M.h_nc_logits_pin[0] + temp * gx_dice::dice_gumbel(seed, abs_pos, 0);
+            for (int i = 1; i < nv; ++i) {
+                const float sc = alpha * M.h_nc_logits_pin[i] + temp * gx_dice::dice_gumbel(seed, abs_pos, i);
+                if (sc > best_v) { best_v = sc; best_i = i; }
+            }
+            if (prob) {
+                double den = 0.0;
+                for (int i = 0; i < nv; ++i) {
+                    const float sc = alpha * M.h_nc_logits_pin[i] + temp * gx_dice::dice_gumbel(seed, abs_pos, i);
+                    den += std::exp(((double)sc - (double)best_v) * inv_s);
+                }
+                *prob = (float)(1.0 / (den > 0.0 ? den : 1.0));
+            }
+        }
+        if (out) *out = (int32_t)best_i;
+        M.last_tok2 = -1;
+        M.last_prob2 = 0.0f;
+        return true;
+    } else if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        // DeepSeek-V4.1 uses DSpark (`dflash`, 3L, B=5, NORM RoPE), not QFN MTP.
+        (void)E; (void)M; (void)hR; (void)tok; (void)cell; (void)out; (void)prob;
+        return false;
+    } else
+#endif
+    {
     if (!mtp_emb(E, tok, M.hEmb.data())) return false;
     return mtp_cell(E, M, M.hEmb.data(), hR, cell, true, out, prob);
+    }
 }
 
 // Front-only cell: fill the MTP KV slot for (residual at `cell`, token at cell+1) plus the
 // attention-site hyper-connection read, without running the layer.  Used to prime the prompt cells
 // and to catch the drafter up after a verify window.
 static inline bool mtp_front(Engine& E, Mtp& M, const float* hR, int32_t tok, int cell) {
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        if (M.is_nc_gguf) {
+            if (!mtp_emb(E, tok, M.hEmb.data())) return false;
+            if (M.pin_inflight >= kPinSlots) {
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+                    if (hipStreamSynchronize(E.st[r]) != hipSuccess) return false;
+                }
+                M.pin_inflight = 0;
+            }
+            const int slot = (M.pin_slot++) & (kPinSlots - 1);
+            ++M.pin_inflight;
+            float* emb_pin = M.h_emb_pin + (size_t)slot * (size_t)tp2::kEmbd;
+            float* R_pin   = M.h_R_pin   + (size_t)slot * (size_t)tp2::kD;
+            std::memcpy(emb_pin, M.hEmb.data(), (size_t)tp2::kEmbd * sizeof(float));
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+                if (hipMemcpyAsync(M.d_nc_emb[r], emb_pin, (size_t)tp2::kEmbd * sizeof(float),
+                                   hipMemcpyHostToDevice, E.st[r]) != hipSuccess) return false;
+                auto& NC = gx::nemochonk::nc_ctx(r);
+                if (hR != nullptr) {
+                    const float r0 = NC.h_dev.hc_head_read.w[0];
+                    const float r1 = NC.h_dev.hc_head_read.w[1];
+                    const float r2 = NC.h_dev.hc_head_read.w[2];
+                    float* r_dst = R_pin + (size_t)r * (size_t)tp2::kEmbd;
+                    for (int d = 0; d < tp2::kEmbd; ++d) {
+                        r_dst[d] = r0 * hR[d] + r1 * hR[tp2::kEmbd + d] + r2 * hR[2 * tp2::kEmbd + d];
+                    }
+                    if (hipMemcpyAsync(M.d_nc_out[r], r_dst, (size_t)tp2::kEmbd * sizeof(float),
+                                       hipMemcpyHostToDevice, E.st[r]) != hipSuccess) return false;
+                    gx::nemochonk::k_nc_rmsnorm_f32<<<1, 256, 0, E.st[r]>>>(
+                        M.d_nc_out[r], NC.h_dev.output_norm, gx::nemochonk::kRmsEps, 1, tp2::kEmbd, M.d_nc_hid[r]);
+                } else if (M.nc_hid_primed) {
+                    // Reuse M.d_nc_hid[r] preserved by prior mtp_copy_R_d2d (e.g. !j0_ran catch-up)
+                } else {
+                    gx::hc4::k_wide_res3_head<gx::nemochonk::kEmbd><<<1, 256, 0, E.st[r]>>>(
+                        E.c[r].P.R, NC.h_dev.hc_head_read, NC.h_dev.output_norm, gx::nemochonk::kRmsEps, 1, M.d_nc_hid[r]);
+                }
+                (void)gx::nemochonk::nc_mtp_blk40_phase(
+                    r, 0, 1, cell, M.d_nc_emb[r], M.d_nc_hid[r], E.c[r].P.block_out, M.d_nc_out[r], E.st[r], /*front_only=*/true);
+            }
+            M.nc_hid_primed = false;
+            M.nc_chain_ready = false;
+            return true;
+        }
+    }
+#endif
     if (!mtp_emb(E, tok, M.hEmb.data())) return false;
     return mtp_cell(E, M, M.hEmb.data(), hR, cell, false, nullptr, nullptr);
 }
 
 static inline bool mtp_front_d2d(Engine& E, Mtp& M, const float* dR0, const float* dR1,
                                  int32_t tok, int cell) {
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        if (M.is_nc_gguf) {
+            if (!mtp_emb(E, tok, M.hEmb.data())) return false;
+            if (M.pin_inflight >= kPinSlots) {
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+                    if (hipStreamSynchronize(E.st[r]) != hipSuccess) return false;
+                }
+                M.pin_inflight = 0;
+            }
+            const int slot = (M.pin_slot++) & (kPinSlots - 1);
+            ++M.pin_inflight;
+            float* emb_pin = M.h_emb_pin + (size_t)slot * (size_t)tp2::kEmbd;
+            std::memcpy(emb_pin, M.hEmb.data(), (size_t)tp2::kEmbd * sizeof(float));
+            const float* dR[2] = {dR0, dR1};
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                if (hipSetDevice(E.c[r].dev) != hipSuccess) return false;
+                if (hipMemcpyAsync(M.d_nc_emb[r], emb_pin, (size_t)tp2::kEmbd * sizeof(float),
+                                   hipMemcpyHostToDevice, E.st[r]) != hipSuccess) return false;
+                auto& NC = gx::nemochonk::nc_ctx(r);
+                const float* srcR = dR[r] ? dR[r] : E.c[r].P.R;
+                gx::hc4::k_wide_res3_head<gx::nemochonk::kEmbd><<<1, 256, 0, E.st[r]>>>(
+                    srcR, NC.h_dev.hc_head_read, NC.h_dev.output_norm, gx::nemochonk::kRmsEps, 1, M.d_nc_hid[r]);
+                (void)gx::nemochonk::nc_mtp_blk40_phase(
+                    r, 0, 1, cell, M.d_nc_emb[r], M.d_nc_hid[r], E.c[r].P.block_out, M.d_nc_out[r], E.st[r], /*front_only=*/true);
+            }
+            M.nc_hid_primed = false;
+            M.nc_chain_ready = false;
+            return true;
+        }
+    }
+#endif
     if (!mtp_emb(E, tok, M.hEmb.data())) return false;
     return mtp_cell_ex(E, M, M.hEmb.data(), nullptr, dR0, dR1, cell, false, nullptr, nullptr);
 }
@@ -1252,6 +1720,41 @@ static inline bool mtp_front_d2d(Engine& E, Mtp& M, const float* dR0, const floa
 // Debug: fold both cards' draft logits on the host and print the top-k of the draft distribution
 // (global token ids, probabilities), so a misaligned drafter can be seen instead of guessed at.
 static inline bool mtp_probe_topk(Engine& E, Mtp& M, int k, const int32_t* extra, int nextra) {
+    if (M.is_nc_gguf) {
+        const int nv = (M.nc_rt_vocab > 0) ? M.nc_rt_vocab : (int)engine_vocab_size(E);
+        if (!M.h_nc_logits_pin || nv <= 0) return false;
+        const float* lg = M.h_nc_logits_pin;
+        float gmax = lg[0];
+        for (int i = 1; i < nv; ++i) if (lg[i] > gmax) gmax = lg[i];
+        double den = 0.0;
+        for (int i = 0; i < nv; ++i) den += std::exp((double)lg[i] - (double)gmax);
+        std::printf("mtp: probe top-%d (nc-gguf, nv=%d, den %.6g):", k, nv, den);
+        std::vector<int> picked;
+        picked.reserve((size_t)std::max(0, k));
+        for (int j = 0; j < k; ++j) {
+            int bi = -1;
+            float bv = -INFINITY;
+            for (int i = 0; i < nv; ++i) {
+                bool seen = false;
+                for (int p : picked) if (p == i) { seen = true; break; }
+                if (seen) continue;
+                if (lg[i] > bv) { bv = lg[i]; bi = i; }
+            }
+            if (bi < 0) break;
+            picked.push_back(bi);
+            std::printf(" %d(%.3f)", bi, std::exp((double)bv - (double)gmax) / den);
+        }
+        for (int e = 0; e < nextra; ++e) {
+            const int32_t want = extra[e];
+            if (want >= 0 && want < nv)
+                std::printf(" %d=%.3f", (int)want, std::exp((double)lg[want] - (double)gmax) / den);
+            else
+                std::printf(" %d=absent", (int)want);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+        return true;
+    }
     const int rows = tp2::kHeadRowsLoc;
     M.fold.resize((size_t)2 * rows);
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
@@ -1321,11 +1824,13 @@ static inline bool mtp_selftest(Engine& E, Mtp& M, const std::vector<int64_t>& p
         if (prompt.empty()) prompt = prompt_in;
         std::printf("mtp: prompt override, %d ids\n", (int)prompt.size());
     }
-    std::string det;
-    const int bad = scan_nonfinite(M.pack, &det);
-    std::printf("mtp: nonfinite scan -> %d bad %s\n", bad, (det.empty() ? "(none)" : det.c_str()));
-    std::fflush(stdout);
-    if (bad) return false;
+    if (!M.is_nc_gguf) {
+        std::string det;
+        const int bad = scan_nonfinite(M.pack, &det);
+        std::printf("mtp: nonfinite scan -> %d bad %s\n", bad, (det.empty() ? "(none)" : det.c_str()));
+        std::fflush(stdout);
+        if (bad) return false;
+    }
 
     if (const char* po = std::getenv("GX_MTP_POS_OFF")) g_pos_off = std::atoi(po);
     const int tk = std::getenv("GX_MTP_PROBE_TOPK") ? std::atoi(std::getenv("GX_MTP_PROBE_TOPK")) : 0;
@@ -1359,7 +1864,9 @@ static inline bool mtp_selftest(Engine& E, Mtp& M, const std::vector<int64_t>& p
                 probe_tok, pred, pp, pred == probe_expect ? "OK" : "(differs)", ms0);
     std::fflush(stdout);
     if (tk > 0) {
-        const int32_t extra[3] = {(int32_t)probe_expect, 248046, 271};
+        const int64_t nv_st = engine_vocab_size(E);
+        const int32_t extra_eos = (nv_st > 248046) ? 248046 : (int32_t)(248046 % nv_st);
+        const int32_t extra[3] = {(int32_t)probe_expect, extra_eos, 271};
         if (!mtp_probe_topk(E, M, tk, extra, 3)) return false;
     }
 
@@ -1530,16 +2037,18 @@ static inline bool spec_profile_evict(Engine& E, Mtp& M, int K, bool use_graph, 
     for (int T = 2; T <= maxT; ++T) {
         for (int rep = 0; rep < 4; ++rep) {
             const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
-                if (hipSetDevice(E.c[r].dev) != hipSuccess) mtp_die("hipSetDevice");
-                batch_snap_copy(g_snap[r], E.c[r].ssm_base, E.c[r].conv_base, E.c[r].P.ple_hist,
-                                true, E.st[r], E.c[r].P.idx_tail, E.c[r].P.idx_dead,
-                                E.c[r].ssm_q8_base, E.c[r].ssm_sc_base);
+            if (!M.is_nc_gguf) {
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    if (hipSetDevice(E.c[r].dev) != hipSuccess) mtp_die("hipSetDevice");
+                    batch_snap_copy(g_snap[r], E.c[r].ssm_base, E.c[r].conv_base, E.c[r].P.ple_hist,
+                                    true, E.st[r], E.c[r].P.idx_tail, E.c[r].P.idx_dead,
+                                    E.c[r].ssm_q8_base, E.c[r].ssm_sc_base);
+                }
             }
             if (!run_batch_fast(E, kProfToks, T, 10, use_graph, false, lazy)) return false;
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
                 if (hipSetDevice(E.c[r].dev) != hipSuccess) mtp_die("hipSetDevice");
-                k_mtp_row_argmax<<<T, 256, 0, E.st[r]>>>(E.c[r].bs.logits_loc, tp2::kHeadRowsLoc,
+                k_mtp_row_argmax<<<T, 256, 0, E.st[r]>>>(E.c[r].bs.logits_loc, engine_head_rows_loc(E, r),
                                                         M.c[r].hscan);
                 if (hipMemcpyAsync(M.c[r].hfold, M.c[r].hscan, (size_t)T * 2 * sizeof(float),
                                    hipMemcpyDeviceToHost, E.st[r]) != hipSuccess)
@@ -1623,7 +2132,7 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
     const bool use_evict = spec_evict_on();
     if (!snap_ensure(E, !lazy)) return false;   // §45.5: lazy verify -> no ssm snapshot
 
-    const bool use_treewy = treewy_enabled() && !E.c[0].P.gdn_i8 && !gx::tp2::Q_kv_paged(E.c[0].P) &&
+    const bool use_treewy = treewy_enabled() && !M.is_nc_gguf && !E.c[0].P.gdn_i8 && !gx::tp2::Q_kv_paged(E.c[0].P) &&
                             !std::getenv("GX_SPEC_FAKE_D") && !std::getenv("GX_SPEC_D0") &&
                             !std::getenv("GX_SPEC_HOSTARG");
     const bool use_evict_med = use_evict && spec_evict_med_on();
@@ -1635,9 +2144,9 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
     // stop at prof_K = K (chain verify/rollback never exceed K+1; avoids cold T=6..8 pre-prefill distortion).
     const bool pre_chunk_pf = (g_prefill_chunk >= 32 && (int)prompt.size() >= 2 &&
                                std::getenv("GX_SPEC_NO_CHUNK_PF") == nullptr);
-    if (pre_chunk_pf && !prefill::pfch::pf_is_preallocated(g_prefill_chunk) &&
+    if (pre_chunk_pf && !M.is_nc_gguf && !prefill::pfch::pf_is_preallocated(g_prefill_chunk) &&
         !std::getenv("GX_PF_NO_PREALLOC")) {
-        prefill::pfch::pf_prealloc(E, g_prefill_chunk);
+        prefill::pfch::pf_prealloc(E, g_prefill_chunk, (int)prompt.size(), false);
     }
     if (use_graph) {
         if (!spec_prewarm_graphs(E, prof_K, lazy)) return false;
@@ -1675,6 +2184,53 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
                                std::getenv("GX_SPEC_NO_CHUNK_PF") == nullptr);
     if (use_chunk_pf) {
         if (!kv_fits_or_die(E, (size_t)P, "spec chunked prefill")) return false;
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+        if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+            if (M.is_nc_gguf) {
+                mtp_set_start(E, M, 0);
+                const int tile_cap = std::max(1, std::min(gx::nemochonk::kDefaultPrefillMaxT,
+                                                          gx::nemochonk::nc_ctx(0).h_dev.max_t));
+                for (int off = 0; off < P - 1; off += tile_cap) {
+                    const int nt = std::min(tile_cap, (P - 1) - off);
+                    const int prc = gx::nemochonk::nc_prefill_run_at(E, prompt.data() + off, nt, off, g_nlayers, nullptr);
+                    if (prc != 0) {
+                        std::printf("!! spec_decode[nc-mtp]: nc_prefill_run_at failed (rc=%d, off=%d, nt=%d)\n",
+                                    prc, off, nt);
+                        return false;
+                    }
+                    const float* dR0 = gx::nemochonk::nc_ctx(0).d_pf_R;
+                    const float* dR1 = (gx::ActiveSpec::kTP > 1) ? gx::nemochonk::nc_ctx(1).d_pf_R : nullptr;
+                    if (!dR0 || (gx::ActiveSpec::kTP > 1 && !dR1)) return false;
+                    for (int t = 0; t < nt; ++t) {
+                        const int c = off + t;
+                        if (c + 1 >= P) break;
+                        if (!mtp_front_d2d(E, M, dR0 + (size_t)t * (size_t)tp2::kD,
+                                           dR1 ? (dR1 + (size_t)t * (size_t)tp2::kD) : nullptr,
+                                           (int32_t)prompt[(size_t)(c + 1)], c)) {
+                            return false;
+                        }
+                    }
+                    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                        if (hipSetDevice(E.c[r].dev) != hipSuccess ||
+                            hipStreamSynchronize(E.st[r]) != hipSuccess) return false;
+                    }
+                    M.pin_inflight = 0;
+                }
+                pool_after_prefill(E);
+                const auto pf_t1_0 = std::chrono::steady_clock::now();
+                if (use_graph) {
+                    if (!run_token_graph(E, prompt[(size_t)(P - 1)], P - 1, nullptr)) return false;
+                } else {
+                    if (!run_token(E, prompt[(size_t)(P - 1)], P - 1, false, nullptr)) return false;
+                }
+                t1_post_pf = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - pf_t1_0).count();
+                M.pin_inflight = 0;
+                pos = P;
+            }
+        }
+#endif
+        if (pos == 0) {
         const int pwin = mtp_prime_win();
         const int pbeg = (P - 1 > pwin) ? (P - 1 - pwin) : 0;
         mtp_set_start(E, M, pbeg);
@@ -1735,6 +2291,7 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
                          std::chrono::steady_clock::now() - pf_t1_0).count();
         M.pin_inflight = 0;
         pos = P;
+        }
     } else {
         pool_borrow_idle(E);
         mtp_set_start(E, M, 0);
@@ -2084,11 +2641,13 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
             toks[0] = (int64_t)tok_prev;
             for (int j = 0; j < D; ++j) toks[(size_t)j + 1] = (int64_t)drafts[j];
             for (int b = 0; b < tree_B; ++b) toks[(size_t)(C + b)] = (int64_t)drafts2[b];
-            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
-                if (hipSetDevice(E.c[r].dev) != hipSuccess) { mtp_die("hipSetDevice"); return false; }
-                batch_snap_copy(g_snap[r], E.c[r].ssm_base, E.c[r].conv_base, E.c[r].P.ple_hist,
-                                true, E.st[r], E.c[r].P.idx_tail, E.c[r].P.idx_dead,
-                                E.c[r].ssm_q8_base, E.c[r].ssm_sc_base);
+            if (!M.is_nc_gguf) {
+                for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    if (hipSetDevice(E.c[r].dev) != hipSuccess) { mtp_die("hipSetDevice"); return false; }
+                    batch_snap_copy(g_snap[r], E.c[r].ssm_base, E.c[r].conv_base, E.c[r].P.ple_hist,
+                                    true, E.st[r], E.c[r].P.idx_tail, E.c[r].P.idx_dead,
+                                    E.c[r].ssm_q8_base, E.c[r].ssm_sc_base);
+                }
             }
             const double w_snap = lap();
             s.snap_ms += w_snap;
@@ -2105,18 +2664,20 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
             if (filt_dice) ensure_topk_batch_pin();
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {   // enqueue both cards, pay ONE rendezvous below
                 if (hipSetDevice(E.c[r].dev) != hipSuccess) { mtp_die("hipSetDevice"); return false; }
+                const int rloc = engine_head_rows_loc(E, r);
+                const int roff = engine_head_row_off(E, r);
                 if (filt_dice) {
                     k_head_topk<<<T, 1024, 2 * 1024 * sizeof(float), E.st[r]>>>(
-                        E.c[r].bs.logits_loc, tp2::kHeadRowsLoc,
-                        g_topk_pin_b + (size_t)r * (size_t)tp2::kMaxT, 1.0f / g_dice_cfg.temp);
+                        E.c[r].bs.logits_loc, rloc,
+                        g_topk_pin_b_dev + (size_t)r * (size_t)kPinMaxT, 1.0f / g_dice_cfg.temp);
                 } else if (pure_dice) {
                     if (is_tree) {
                         gx_dice::k_row_gumbel_argmax_pos<<<T, 256, 0, E.st[r]>>>(
-                            E.c[r].bs.logits_loc, tp2::kHeadRowsLoc, r * tp2::kHeadRowsLoc,
+                            E.c[r].bs.logits_loc, rloc, roff,
                             g_dice_cfg.seed, E.c[r].bs.pos, 1.0f / g_dice_cfg.temp, M.c[r].hscan);
                     } else {
                         gx_dice::k_row_gumbel_argmax<<<T, 256, 0, E.st[r]>>>(
-                            E.c[r].bs.logits_loc, tp2::kHeadRowsLoc, r * tp2::kHeadRowsLoc,
+                            E.c[r].bs.logits_loc, rloc, roff,
                             g_dice_cfg.seed, pos + 1, 1.0f / g_dice_cfg.temp, M.c[r].hscan);
                     }
                     if (hipMemcpyAsync(M.c[r].hfold, M.c[r].hscan, (size_t)T * 2 * sizeof(float),
@@ -2125,7 +2686,7 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
                         return false;
                     }
                 } else {
-                    k_mtp_row_argmax<<<T, 256, 0, E.st[r]>>>(E.c[r].bs.logits_loc, tp2::kHeadRowsLoc,
+                    k_mtp_row_argmax<<<T, 256, 0, E.st[r]>>>(E.c[r].bs.logits_loc, rloc,
                                                             M.c[r].hscan);
                     if (hipMemcpyAsync(M.c[r].hfold, M.c[r].hscan, (size_t)T * 2 * sizeof(float),
                                        hipMemcpyDeviceToHost, E.st[r]) != hipSuccess) {
@@ -2168,18 +2729,19 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
                 int ibuf[2 * kHeadTopkOut];
                 for (int t = 0; t < T; ++t) {
                     const TkPin* a0 = g_topk_pin_b + t;
-                    const TkPin* b0 = (gx::ActiveSpec::kTP > 1) ? (g_topk_pin_b + tp2::kMaxT + t) : nullptr;
+                    const TkPin* b0 = (gx::ActiveSpec::kTP > 1) ? (g_topk_pin_b + kPinMaxT + t) : nullptr;
                     const double mx = (b0 && b0->mx > a0->mx) ? (double)b0->mx : (double)a0->mx;
                     double sum = (double)a0->sum * std::exp((double)a0->mx - mx);
                     if (b0) sum += (double)b0->sum * std::exp((double)b0->mx - mx);
                     int nc = 0;
                     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
                         const TkPin* p = (r == 0) ? a0 : b0;
+                        const int roff = engine_head_row_off(E, r);
                         const int lim = p->n < 0 ? 0 : (p->n > kHeadTopkOut ? kHeadTopkOut : p->n);
                         for (int i = 0; i < lim; ++i) {
                             if (p->idx[i] < 0) break;
                             vbuf[nc] = p->val[i];
-                            ibuf[nc] = r * tp2::kHeadRowsLoc + p->idx[i];
+                            ibuf[nc] = roff + p->idx[i];
                             ++nc;
                         }
                     }
@@ -2187,21 +2749,26 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
                     vg[t] = gx_dice::dice_select_topk(vbuf, ibuf, nc, mx, sum, g_dice_cfg, pos + 1 + depth_t);
                 }
             } else {
+                const int off0 = engine_head_row_off(E, 0);
+                const int off1 = (gx::ActiveSpec::kTP > 1) ? engine_head_row_off(E, 1) : 0;
                 for (int t = 0; t < T; ++t) {
                     const int i0 = (int)M.c[0].hfold[(size_t)(t * 2) + 1];
                     if constexpr (gx::ActiveSpec::kTP > 1) {
                         const float v0 = M.c[0].hfold[(size_t)(t * 2) + 0];
                         const float v1 = M.c[1].hfold[(size_t)(t * 2) + 0];
                         const int i1 = (int)M.c[1].hfold[(size_t)(t * 2) + 1];
-                        vg[t] = (v1 > v0) ? (tp2::kHeadRowsLoc + i1) : i0;
+                        vg[t] = (v1 > v0) ? (off1 + i1) : (off0 + i0);
                     } else {
-                        vg[t] = i0;
+                        vg[t] = off0 + i0;
                     }   // ties -> lower global id
                 }
             }
             if (env_trace && win == 1) {
+                int max_rloc = engine_head_rows_loc(E, 0);
+                if constexpr (gx::ActiveSpec::kTP > 1)
+                    max_rloc = std::max(max_rloc, engine_head_rows_loc(E, 1));
                 float* row_pin = nullptr;
-                if (hipHostMalloc((void**)&row_pin, (size_t)tp2::kHeadRowsLoc * sizeof(float),
+                if (hipHostMalloc((void**)&row_pin, (size_t)max_rloc * sizeof(float),
                                   hipHostMallocPortable) != hipSuccess || !row_pin) {
                     mtp_die("row dump pin");
                     return false;
@@ -2210,15 +2777,17 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
                     float* p;
                     ~RowPinGuard() { if (p) (void)hipHostFree(p); }
                 } row_pin_guard{row_pin};
-                std::vector<float> row((size_t)tp2::kHeadRowsLoc, 0.0f);
+                std::vector<float> row((size_t)max_rloc, 0.0f);
                 for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                    const int rloc = engine_head_rows_loc(E, r);
+                    const int roff = engine_head_row_off(E, r);
                     if (hipSetDevice(E.c[r].dev) != hipSuccess) { mtp_die("hipSetDevice"); return false; }
-                    if (hipMemcpy(row_pin, E.c[r].bs.logits_loc, (size_t)tp2::kHeadRowsLoc * 4,
+                    if (hipMemcpy(row_pin, E.c[r].bs.logits_loc, (size_t)rloc * 4,
                                   hipMemcpyDeviceToHost) != hipSuccess) { mtp_die("row dump"); return false; }
-                    std::memcpy(row.data(), row_pin, (size_t)tp2::kHeadRowsLoc * sizeof(float));
+                    std::memcpy(row.data(), row_pin, (size_t)rloc * sizeof(float));
                     int bi[5] = {-1, -1, -1, -1, -1};
                     float bv[5] = {-3e38f, -3e38f, -3e38f, -3e38f, -3e38f};
-                    for (int i = 0; i < tp2::kHeadRowsLoc; ++i)
+                    for (int i = 0; i < rloc; ++i)
                         if (row[(size_t)i] > bv[4]) {
                             int q = 4;
                             while (q > 0 && row[(size_t)i] > bv[q - 1]) {
@@ -2230,10 +2799,11 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
                             bi[q] = i;
                         }
                     std::printf("[spec] dump card %d row0: top %d(%.3f) %d(%.3f) %d(%.3f) | logits[13618]=%.3f logits[24145]=%.3f\n",
-                                r, bi[0], bv[0], bi[1], bv[1], bi[2], bv[2], row[13618], row[24145]);
+                                r, bi[0], bv[0], bi[1], bv[1], bi[2], bv[2],
+                                rloc > 13618 ? row[13618] : 0.0f, rloc > 24145 ? row[24145] : 0.0f);
                     if (r == 1) {
                         std::printf("[spec] dump card 1 row0 global: top %d(%.3f) %d(%.3f)\n",
-                                    tp2::kHeadRowsLoc + bi[0], bv[0], tp2::kHeadRowsLoc + bi[1], bv[1]);
+                                    roff + bi[0], bv[0], roff + bi[1], bv[1]);
                     }
                     std::fflush(stdout);
                 }
@@ -2250,9 +2820,10 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
             if (env_hostarg) {   // diagnosis: fold the full logits rows on the host instead
                 for (int t = 0; t < T; ++t) {
                     const float* row = lg[(size_t)t].data();
+                    const int nv_row = (int)lg[(size_t)t].size();
                     int bi = 0;
-                    float bv = row[0];
-                    for (int i = 1; i < kNVocab; ++i)
+                    float bv = nv_row > 0 ? row[0] : -INFINITY;
+                    for (int i = 1; i < nv_row; ++i)
                         if (row[i] > bv) { bv = row[i]; bi = i; }
                     vg[t] = bi;
                 }
@@ -2398,7 +2969,7 @@ static inline bool spec_decode(Engine& E, Mtp& M, const std::vector<int64_t>& pr
         if (env_win)
             std::printf("[win] win %d pos %d a %d D %d size %zu tok %d\n", win, pos, a, D,
                         out->size(), (int)out->back());
-        pool_adapt(E, win);
+        if (!pool_det_adapt_on()) pool_adapt(E, win);
         s.other_ms += lap();
     }
     pool_det_drain();
@@ -2446,7 +3017,7 @@ static inline bool spec_greedy(Engine& E, const std::vector<int64_t>& prompt, in
     for (size_t i = 0; i < prompt.size(); ++i, ++pos)
         if (!run_token(E, prompt[i], pos, false, nullptr)) return false;
     for (int k = 0; k < ngen; ++k) {
-        pool_adapt(E, k + 1);
+        if (!pool_det_adapt_on()) pool_adapt(E, k + 1);
         const int nx = pick_tok(E);
         out->push_back((int32_t)nx);
         if (k + 1 == ngen) break;

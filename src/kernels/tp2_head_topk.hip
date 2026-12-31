@@ -41,12 +41,13 @@ __device__ __forceinline__ float tk_block_max(float* sh, int nt, int tid, float 
 }
 
 __global__ void k_head_topk(const float* __restrict__ lg, int n, TkPin* out, float inv_t) {
+    GX_KACQ();
     const int row_id = (int)blockIdx.x;
     lg += (size_t)row_id * (size_t)n;
     out += row_id;
     extern __shared__ float sh[];   // [nt] reduction scratch, then [nt] candidate values
     __shared__ int hist[kHeadTopkHist];
-    __shared__ int cand[kHeadTopkHist];   // candidate row indices (values live in sh+nt)
+    __shared__ int cand[kHeadTopkOut];   // candidate row indices (values live in sh+nt)
     __shared__ int sn;
     __shared__ int sb;
     __shared__ double sdsum;
@@ -120,11 +121,13 @@ __global__ void k_head_topk(const float* __restrict__ lg, int n, TkPin* out, flo
             out->idx[k] = -1;
         }
     }
+    __syncthreads();
     if (tid == 0) {
         out->mx = mx * inv_t;
         out->sum = (float)sdsum;
         out->n = sn > kHeadTopkOut ? kHeadTopkOut : sn;
     }
+    __threadfence_system();
 }
 
 // Roadmap v6 Phase 4 (§54): multi-slot per-row top-k + exact LSE where each active slot `row_id`
@@ -132,6 +135,7 @@ __global__ void k_head_topk(const float* __restrict__ lg, int n, TkPin* out, flo
 // Identical arithmetic to `k_head_topk` so filtered DICE / Sampler matches B==1 to 0 ULP.
 __global__ void k_head_topk_ms(const float* __restrict__ lg, int n, TkPin* out,
                                const float* __restrict__ inv_t_arr) {
+    GX_KACQ();
     const int row_id = (int)blockIdx.x;
     const float inv_t = inv_t_arr[row_id];
     if (!(inv_t > 0.0f)) return;
@@ -204,9 +208,11 @@ __global__ void k_head_topk_ms(const float* __restrict__ lg, int n, TkPin* out,
             out->idx[k] = -1;
         }
     }
+    __syncthreads();
     if (tid == 0) {
         out->mx = mx * inv_t;
         out->sum = (float)sdsum;
         out->n = sn > kHeadTopkOut ? kHeadTopkOut : sn;
     }
+    __threadfence_system();
 }

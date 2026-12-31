@@ -507,11 +507,21 @@ static inline bool active_for_layer(const Args& A) {
 }
 
 static inline bool active_for_qsa(const Args& P, const LayerAddr& A) {
+    if constexpr (gx::ActiveSpec::kKvLayoutKind != gx::KvLayoutKind::kSplitGqa) {
+        (void)P;
+        (void)A;
+        return false;
+    }
     if (!enabled() || A.idx_on != 0 || P.idx_on != 0) return false;
     return rank_ready(P.rank);
 }
 
 static inline bool active_for_prefill(const Args& A, int r) {
+    if constexpr (gx::ActiveSpec::kKvLayoutKind != gx::KvLayoutKind::kSplitGqa) {
+        (void)A;
+        (void)r;
+        return false;
+    }
     if (!enabled() || A.idx_on != 0) return false;
     return rank_ready(r);
 }
@@ -530,7 +540,7 @@ static inline uint64_t estimate_vram_bytes(int kv_max) {
     if (!enabled() || kv_max <= 0) return 0ull;
     const uint64_t max_pg = (uint64_t)((kv_max + kPageToks - 1) / kPageToks);
     const uint64_t sc_str = (max_pg + 3ull) & ~3ull;
-    const uint64_t box_b  = (uint64_t)Spec::kQsaLayers * max_pg * (uint64_t)Spec::kLocKvHeads *
+    const uint64_t box_b  = (uint64_t)Spec::kGlobalKvLayers * max_pg * (uint64_t)Spec::kLocKvHeads *
                             (uint64_t)sizeof(DcBoxPageD<Spec::kQsaHeadDim>);
     const uint64_t scr_b  =
         (uint64_t)kMaxBatchT * (uint64_t)Spec::kLocQHeads * sizeof(float) +
@@ -596,7 +606,7 @@ static inline bool alloc_rank(int rank, int dev_id, int kv_max, int vram_pages) 
         return true;
     };
 
-    const size_t n_boxes = (size_t)Spec::kQsaLayers * (size_t)max_pg * (size_t)Spec::kLocKvHeads;
+    const size_t n_boxes = (size_t)Spec::kGlobalKvLayers * (size_t)max_pg * (size_t)Spec::kLocKvHeads;
     const bool ok =
         ga(D.boxes,   n_boxes) &&
         ga(D.ref_max, (size_t)kMaxBatchT * (size_t)Spec::kLocQHeads) &&
@@ -621,7 +631,7 @@ static inline bool alloc_rank(int rank, int dev_id, int kv_max, int vram_pages) 
     sl.ready = true;
     const double mib = (double)estimate_vram_bytes<Spec>(eff_kv) / (1024.0 * 1024.0);
     std::printf("  rank %d dc-box indexer: pages %d (kvh=%d, qsa_L=%d, vram_pg=%d) -> %.1f MiB\n",
-                rank, max_pg, Spec::kLocKvHeads, Spec::kQsaLayers, vram_pages, mib);
+                rank, max_pg, Spec::kLocKvHeads, Spec::kGlobalKvLayers, vram_pages, mib);
     return true;
 }
 
@@ -631,7 +641,7 @@ static inline void reset_rank(int rank, int dev_id) {
     using Spec = gx::ActiveSpec;
     using DevT = DcBoxDev<Spec>;
     (void)hipSetDevice(dev_id);
-    const size_t n_boxes = (size_t)Spec::kQsaLayers * (size_t)sl.dev_ctx.max_pages *
+    const size_t n_boxes = (size_t)Spec::kGlobalKvLayers * (size_t)sl.dev_ctx.max_pages *
                            (size_t)Spec::kLocKvHeads;
     (void)hipMemset(sl.dev_ctx.boxes, 0, n_boxes * sizeof(typename DevT::PageT));
     (void)hipMemset(sl.dev_ctx.nsel_t, 0, (size_t)kMaxBatchT * sizeof(int32_t));
@@ -680,7 +690,8 @@ k_dcbox_q_norm_rope_t1(Args P) {
     __syncthreads();
     if (tid < (kNrot >> 1)) {
         const int i = tid;
-        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const int rpos = Spec::kUsesMrope ? (pos + g_mrope_dev.delta) : pos;
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = qv[i], bb = qv[i + (kNrot >> 1)];
         qv[i] = a * cs - bb * sn;
@@ -709,7 +720,8 @@ k_dcbox_k_norm_rope_store_t1(Args P) {
     __syncthreads();
     if (tid < (kNrot >> 1)) {
         const int i = tid;
-        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const int rpos = Spec::kUsesMrope ? (pos + g_mrope_dev.delta) : pos;
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = x[i], bb = x[i + (kNrot >> 1)];
         x[i] = a * cs - bb * sn;
@@ -781,7 +793,7 @@ __global__ void __launch_bounds__(Spec::kQsaHeadDim, 4)
 k_dcbox_update_range(Args A, DcBoxDev<Spec> D, int qsa_layer, int pos0, int nt) {
     GX_KACQ();
     static constexpr int HD = Spec::kQsaHeadDim;
-    if (nt <= 0 || qsa_layer < 0 || qsa_layer >= Spec::kQsaLayers) return;
+    if (nt <= 0 || qsa_layer < 0 || qsa_layer >= Spec::kGlobalKvLayers) return;
     const int pg0 = pos0 >> 3;
     const int pg = pg0 + (int)blockIdx.x;
     const int kvh = (Spec::kLocKvHeads == 1) ? 0 : (int)blockIdx.y;
@@ -800,7 +812,7 @@ k_dcbox_update_devpos(Args A, DcBoxDev<Spec> D, int qsa_layer,
                       const int* __restrict__ pos_t, int T) {
     GX_KACQ();
     static constexpr int HD = Spec::kQsaHeadDim;
-    if (T <= 0 || !pos_t || qsa_layer < 0 || qsa_layer >= Spec::kQsaLayers) return;
+    if (T <= 0 || !pos_t || qsa_layer < 0 || qsa_layer >= Spec::kGlobalKvLayers) return;
     const int pos_lo = pos_t[0];
     const int pos_hi = pos_t[T - 1];
     if (pos_lo < 0 || pos_hi < pos_lo) return;
@@ -828,7 +840,7 @@ k_dcbox_rollback_all(Args P0, DcBoxDev<Spec> D, const int* __restrict__ pos_t,
     static constexpr int HD = Spec::kQsaHeadDim;
     const int ql  = (int)blockIdx.x;
     const int kvh = (Spec::kLocKvHeads == 1) ? 0 : (int)blockIdx.y;
-    if (ql < 0 || ql >= Spec::kQsaLayers) return;
+    if (ql < 0 || ql >= Spec::kGlobalKvLayers) return;
     const int pos_last = (pos_t != nullptr) ? pos_t[a - 1] : pos_override;
     if (pos_last < 0) return;
     const int pg = pos_last >> 3;
@@ -1892,7 +1904,7 @@ template <typename Spec>
 static inline void launch_rollback_all(const Args& P0, const int* pos_t, int a, hipStream_t s) {
     if (!enabled() || P0.idx_on != 0 || !rank_ready(P0.rank) || a <= 0 || !pos_t) return;
     const DcBoxDev<Spec>& D = rank_slot(P0.rank).dev_ctx;
-    k_dcbox_rollback_all<Spec><<<dim3((unsigned)Spec::kQsaLayers, (unsigned)Spec::kLocKvHeads),
+    k_dcbox_rollback_all<Spec><<<dim3((unsigned)Spec::kGlobalKvLayers, (unsigned)Spec::kLocKvHeads),
                                  (unsigned)Spec::kQsaHeadDim, 0, s>>>(P0, D, pos_t, a, -1);
 }
 
@@ -1902,7 +1914,7 @@ static inline void launch_rewind_all(const Args& P0, int new_pos, hipStream_t s)
     // Rebuild partial tail page when rewinding to a non-page-aligned token boundary.
     if (new_pos > 0 && (new_pos & (kPageToks - 1)) != 0) {
         const DcBoxDev<Spec>& D = rank_slot(P0.rank).dev_ctx;
-        k_dcbox_rollback_all<Spec><<<dim3((unsigned)Spec::kQsaLayers, (unsigned)Spec::kLocKvHeads),
+        k_dcbox_rollback_all<Spec><<<dim3((unsigned)Spec::kGlobalKvLayers, (unsigned)Spec::kLocKvHeads),
                                      (unsigned)Spec::kQsaHeadDim, 0, s>>>(P0, D, nullptr, 0, new_pos - 1);
     }
 }
@@ -1912,6 +1924,11 @@ static inline void launch_select_common(int rank, int qsa_layer, const float* qg
                                         const int* pos_t, int pos0, int T,
                                         int* sel_out, int* nsel_out, int sel_stride,
                                         hipStream_t s) {
+    if constexpr (Spec::kKvLayoutKind != gx::KvLayoutKind::kSplitGqa) {
+        (void)rank; (void)qsa_layer; (void)qg_base; (void)pos_t; (void)pos0;
+        (void)T; (void)sel_out; (void)nsel_out; (void)sel_stride; (void)s;
+        return;
+    } else {
     if (!rank_ready(rank) || T <= 0 || T > kMaxBatchT) return;
     const DcBoxRankSlot& sl = rank_slot(rank);
     const DcBoxDev<Spec>& D = sl.dev_ctx;
@@ -1930,6 +1947,7 @@ static inline void launch_select_common(int rank, int qsa_layer, const float* qg
     k_dcbox_gvr_select<Spec><<<dim3((unsigned)T, 2u), 256u, 0, s>>>(D, pos_t, pos0, T);
     k_dcbox_merge_halo_emit<Spec><<<(unsigned)T, 256u, 0, s>>>(
         D, pos_t, pos0, T, sel_out, nsel_out, sel_stride);
+    }
 }
 
 template <typename Spec>

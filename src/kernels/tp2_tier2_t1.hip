@@ -438,7 +438,7 @@ __global__ void k_hc_read_q_fused(Args P) {
 
     // ---- Phase C: hc_up_{q8,q4} [kD=10240][kLR=320] -> P.gate[10240] (P.lo staged in LDS)
     {
-        __shared__ float slo[kLR];
+        __shared__ float slo[kLR > 0 ? kLR : 1];
         __shared__ float red[8 * 32];
         for (int i = tid; i < kLR; i += 256) slo[i] = P.lo[i];
         __syncthreads();
@@ -943,6 +943,10 @@ static __device__ unsigned g_qsa_gqa_done[4] = {0u, 0u, 0u, 0u};
 // Reuses P.qsa_part [kLocQHeads * kQsaSplits * (2 + kHeadDim)] (0 extra VRAM) + per-KV-head atomic merge.
 __global__ void k_qsa_attn_gqa12_comb(Args P) {
     GX_KACQ();
+    if constexpr (gx::ActiveSpec::kKvLayoutKind != gx::KvLayoutKind::kSplitGqa) {
+        (void)P;
+        return;
+    } else {
     static_assert(kLocKvHeads <= 4, "k_qsa_attn_gqa12_comb supports up to 4 local KV heads");
     constexpr int NH = gx::ActiveSpec::kGqaRatio;
     const int si = (int)blockIdx.x;
@@ -1088,6 +1092,7 @@ __global__ void k_qsa_attn_gqa12_comb(Args P) {
         P.attn_o[gi] = ao;
         if ((P.s2_mask & 2) && P.attn_o_q8)
             gxi::ibq_make_reg_warp(ao, (gxi::BlockQ8_1*)P.attn_o_q8 + (gi >> 5), tid & 31);
+    }
     }
 }
 
@@ -1855,7 +1860,7 @@ __global__ void k_head_hc_bf16_fused(Args P) {
 
     // ---- Phase C: o_hc_up BF16 [kD=10240][kLR=320] -> P.gate[10240]
     {
-        __shared__ float slo[kLR];
+        __shared__ float slo[kLR > 0 ? kLR : 1];
         for (int i = tid; i < kLR; i += 256) slo[i] = P.lo[i];
         __syncthreads();
         const uint16_t* Wu = (const uint16_t*)P.o_hc_up;

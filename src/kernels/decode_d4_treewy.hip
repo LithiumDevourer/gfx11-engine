@@ -385,6 +385,7 @@ __global__ void k_qsa_prep_tree_b(Args P, float* __restrict__ qg_t, float* __res
     const int t = (int)blockIdx.y;
     const int tid = (int)threadIdx.x;
     const int pos = pos_t[t];
+    const int rpos = pos + g_mrope_dev.delta;
     const int kvslot = pos_t[0] + t;
     if (b >= Spec::kLocQHeads) {
         const int kvh = b - Spec::kLocQHeads;
@@ -401,7 +402,7 @@ __global__ void k_qsa_prep_tree_b(Args P, float* __restrict__ qg_t, float* __res
         __syncthreads();
         if (tid < (kNrot >> 1)) {
             const int i = tid;
-            const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+            const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
             const float a = x[i], bb = x[i + (kNrot >> 1)];
             x[i] = a * cs - bb * sn;
@@ -439,7 +440,7 @@ __global__ void k_qsa_prep_tree_b(Args P, float* __restrict__ qg_t, float* __res
     __syncthreads();
     if (tid < (kNrot >> 1)) {
         const int i = tid;
-        const float th = (float)pos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
+        const float th = (float)rpos * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float a = qv[i], bb = qv[i + (kNrot >> 1)];
         qv[i] = a * cs - bb * sn;
@@ -482,7 +483,10 @@ __global__ void k_idx_k_append_tree_b(TreeDesc tree, const float* __restrict__ k
         __syncthreads();
         if (tid < (kNrot >> 1)) {
             const int i = tid, j = tid + (kNrot >> 1);
-            const int rp = (pos == 0) ? 0 : (4 * (pos >> 2));
+            const int rp = (pos == 0)
+                               ? 0
+                               : gx::vis::mrope_idx_grp_pos(pos >> 2, i, g_mrope_dev.delta,
+                                                            g_mrope_dev.open_grp);
             const float th = (float)rp * __powf(kRopeBase, -2.0f * (float)i / (float)kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
             const float a0 = sm[i], b0 = sm[j];
@@ -698,6 +702,10 @@ __global__ void k_qsa_attn_split_tree_b(Args P, const float* __restrict__ qg_t,
 template <typename Spec>
 static inline bool launch_qsa_tree_b(Args* Pt, TreeDesc tree, const LayerAddr& A, BatchSpace& S,
                                      int L, hipStream_t s) {
+    if constexpr (Spec::kQsaHeadDim != 256 || Spec::kIdxHeads != 4 || Spec::kIdxDim != 128) {
+        (void)Pt; (void)tree; (void)A; (void)S; (void)L; (void)s;
+        return false;
+    } else {
     if (!tree.valid()) return false;
     const int T = tree.T();
     k_qsa_prep_tree_b<Spec><<<dim3(Spec::kLocQHeads + Spec::kLocKvHeads, T), Spec::kQsaHeadDim, 0, s>>>(
@@ -712,7 +720,7 @@ static inline bool launch_qsa_tree_b(Args* Pt, TreeDesc tree, const LayerAddr& A
             return false;
         const int qdim = Spec::kIdxHeads * Spec::kIdxDim;
         const int kdim = Spec::kIdxDim;
-        const int isl = L / Spec::kQsaInterval;
+        const int isl = Spec::global_kv_slot(L);
         float* ktmp_L = S.idx_ktmp_t + (size_t)isl * (size_t)S.maxt * (size_t)kdim;
         if (!tq8_b(A.idxq8, S.mixed, S.idx_q_t, qdim, Spec::kEmbd, T, Spec::kEmbd, qdim, s))
             return false;
@@ -760,6 +768,7 @@ static inline bool launch_qsa_tree_b(Args* Pt, TreeDesc tree, const LayerAddr& A
         S.qsa_part_b, S.qg, S.attn_o);
     GXH(hipGetLastError());
     return true;
+    }
 }
 
 }  // namespace d4_tree

@@ -26,7 +26,25 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "vision/vis_types.hpp"
+
 namespace gx_w6d4 {
+
+__device__ __forceinline__ int w6d4_mrope_pos(
+    int logical_pos, int i_pair,
+    const gx::vis::MropePos3D* pos3d, int pos3d_base, int n_pos3d,
+    int32_t prev_delta, gx::vis::MropeOpenGrp prev_open) {
+    if (pos3d && logical_pos >= pos3d_base && logical_pos < pos3d_base + n_pos3d) {
+        const gx::vis::MropePos3D p = pos3d[logical_pos - pos3d_base];
+        const int ax = gx::vis::mrope_axis_for_pair(i_pair);
+        return (ax == 0) ? p.t : ((ax == 1) ? p.h : p.w);
+    }
+    if (prev_open.blk >= 0 && (logical_pos >> 2) == prev_open.blk && (logical_pos & 3) == 0) {
+        const int ax = gx::vis::mrope_axis_for_pair(i_pair);
+        return (ax == 0) ? prev_open.pos_t : ((ax == 1) ? prev_open.pos_h : prev_open.pos_w);
+    }
+    return logical_pos + prev_delta;
+}
 
 using v16f16_t = _Float16 __attribute__((ext_vector_type(16)));
 using v8f32_t  = float    __attribute__((ext_vector_type(8)));
@@ -92,7 +110,10 @@ template <int KNROT>
 __global__ void __launch_bounds__(128, 4)
 k_w6d4_idxk_append_blk(const float* __restrict__ kraw, const float* __restrict__ gamma,
                        __half* __restrict__ pool, const float* __restrict__ tail,
-                       int pos0, int blk_first, float rms_eps, float rope_base) {
+                       int pos0, int blk_first, float rms_eps, float rope_base,
+                       const gx::vis::MropePos3D* __restrict__ pos3d = nullptr,
+                       int pos3d_base = 0, int n_pos3d = 0, int32_t prev_delta = 0,
+                       gx::vis::MropeOpenGrp prev_open = gx::vis::kInactiveOpenGrp) {
     const int blk = blk_first + (int)blockIdx.x;
     const int t = (int)threadIdx.x;  // 0..127
     const int pbase = blk * 4;
@@ -122,7 +143,8 @@ k_w6d4_idxk_append_blk(const float* __restrict__ kraw, const float* __restrict__
     __syncthreads();
     if (t < (KNROT >> 1)) {
         const int a = t, b = t + (KNROT >> 1);
-        const int rp = 4 * blk;
+        const int rp = w6d4_mrope_pos(4 * blk, t, pos3d, pos3d_base, n_pos3d,
+                                      prev_delta, prev_open);
         const float th = (float)rp * __powf(rope_base, -2.0f * (float)t / (float)KNROT);
         const float cs = __cosf(th), sn = __sinf(th);
         const float xa = sm[a], xb = sm[b];
@@ -150,10 +172,14 @@ k_w6d4_idxk_append_tail(const float* __restrict__ kraw, float* __restrict__ tail
 }
 
 template <int KNROT>
-static inline void launch_w6d4_idxk_append(const float* kraw, const float* gamma,
-                                           __half* pool, float* dead, float* tail,
-                                           int pos0, int nt, float rms_eps, float rope_base,
-                                           hipStream_t s) {
+static inline void launch_w6d4_idxk_append(
+    const float* kraw, const float* gamma,
+    __half* pool, float* dead, float* tail,
+    int pos0, int nt, float rms_eps, float rope_base,
+    hipStream_t s,
+    const gx::vis::MropePos3D* pos3d = nullptr,
+    int pos3d_base = 0, int n_pos3d = 0, int32_t prev_delta = 0,
+    gx::vis::MropeOpenGrp prev_open = gx::vis::kInactiveOpenGrp) {
     if (!kraw || !gamma || !pool || !dead || !tail || nt <= 0) return;
     if (pos0 == 0) {
         k_w6d4_idxk_pos0<KNROT><<<1, 128, 0, s>>>(kraw, gamma, pool, dead, rms_eps, rope_base);
@@ -164,7 +190,8 @@ static inline void launch_w6d4_idxk_append(const float* kraw, const float* gamma
     const int nblk = blk_last_excl - blk_first;
     if (nblk > 0) {
         k_w6d4_idxk_append_blk<KNROT><<<nblk, 128, 0, s>>>(
-            kraw, gamma, pool, tail, pos0, blk_first, rms_eps, rope_base);
+            kraw, gamma, pool, tail, pos0, blk_first, rms_eps, rope_base,
+            pos3d, pos3d_base, n_pos3d, prev_delta, prev_open);
     }
     k_w6d4_idxk_append_tail<<<1, 128, 0, s>>>(kraw, tail, pos0, nt);
 }

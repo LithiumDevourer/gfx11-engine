@@ -10,6 +10,498 @@
 //   * `--prefill-gemm-test N`: dequantise layer 0's attention QKV blob, run the GEMM, validate it
 //     against the shipped I8SoA GEMV and report the achievable GFLOPS + equivalent prefill rate.
 #pragma once
+#if GX_ACTIVE_IS_GLIMMER15
+#include <algorithm>
+#include <chrono>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+#include <vector>
+#include "vision/vis_types.hpp"
+
+namespace prefill {
+
+static inline double pf_now() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+static inline int pf_shexp_test(Engine& E, int reps) {
+    (void)E; (void)reps;
+    std::printf("prefill shexp test: skipped on dense Muse-Glimmer-1.5\n");
+    return 0;
+}
+static inline int pf_selftest(Engine& E, int reps) {
+    (void)E; (void)reps;
+    std::printf("prefill selftest: dense Muse-Glimmer-1.5 uses W2 iu8 WMMA chunked prefill\n");
+    return 0;
+}
+
+namespace pfch {
+
+struct PfMmapLayer {
+    const uint8_t* g_ptr = nullptr;
+    const uint8_t* u_ptr = nullptr;
+    const uint8_t* d_ptr = nullptr;
+    int g_fd = -1, u_fd = -1, d_fd = -1;
+    int64_t g_off = 0, u_off = 0, d_off = 0;
+};
+
+struct PfBorrowSeg {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+};
+
+struct PfDf2Tap {
+    __half* dst = nullptr;
+    int start = 0;
+    int cap = 0;
+    int n_taps = 0;
+    bool block_input = false;
+    int entry[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+};
+
+static PfDf2Tap g_pf_df2_tap{};
+static inline void pf_df2_tap_set(__half* dst, int start, int cap, int n_taps,
+                                  const int entry[8], bool block_input = false) {
+    g_pf_df2_tap.dst = dst;
+    g_pf_df2_tap.start = start;
+    g_pf_df2_tap.cap = cap;
+    g_pf_df2_tap.n_taps = n_taps;
+    g_pf_df2_tap.block_input = block_input;
+    for (int i = 0; i < 8; ++i) g_pf_df2_tap.entry[i] = entry[i];
+}
+static inline void pf_df2_tap_clear() { g_pf_df2_tap.dst = nullptr; }
+
+static inline void pf_pread_all(int fd, void* dst, size_t nb, int64_t off) {
+    size_t got = 0;
+    while (got < nb) {
+        const ssize_t n = ::pread(fd, (uint8_t*)dst + got, nb - got, (off_t)(off + (int64_t)got));
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+}
+static inline bool pf_mmap_use_memcpy() { return false; }
+static inline void pf_set_ex_host(int, int, int64_t) {}
+static inline void pf_set_ex_host_layers(int, const int*, int) {}
+static inline void pf_set_ex_cpu_host(int, const void*, const int64_t*, int) {}
+static inline void pf_set_ex_cpu_mmap(int, bool, const PfMmapLayer*, const uint16_t*, int) {}
+static inline void pf_set_cal(void*) {}
+typedef void (*PfBalTap)(int, const int*, int);
+static inline void pf_set_bal_tap(PfBalTap) {}
+using PfPreAllocCb = void (*)(Engine&);
+static inline void pf_set_pre_alloc_cb(PfPreAllocCb) {}
+static inline const uint32_t* pf_last_ecnt(int) { return nullptr; }
+static inline int pf_get_borrow_segs(int, PfBorrowSeg*, int) { return 0; }
+static inline void pf_sync_before_borrow(Engine&) {}
+static inline hipStream_t pf_get_dma_stream(int) { return nullptr; }
+static inline hipStream_t pf_get_ar_stream(int) { return nullptr; }
+static inline void pf_fill_vis_borrow_info(int, gx::vis::PfBorrowInfo& out) { out = gx::vis::PfBorrowInfo{}; }
+static inline hipStream_t pf_vis_copy_stream(int) { return nullptr; }
+static inline void pf_reclaim_zero(Engine&, int) {}
+static inline bool pf_is_preallocated(int) { return true; }
+static inline void pf_prealloc(Engine&, int, int = 0, bool = false) {}
+static inline int pf_stage_test(Engine&, int) { return 0; }
+static inline int pf_loan_selftest(Engine&, void* const[2], const int[2][64],
+                                   const int64_t[2][64], const int64_t[2][64], int) { return 0; }
+using PfChunkHook = void (*)(Engine&, const int64_t*, int, int, int64_t);
+static PfChunkHook g_pf_chunk_hook = nullptr;
+static inline void pf_set_chunk_hook(PfChunkHook h) { g_pf_chunk_hook = h; }
+static inline const float* pf_chunk_residual_card(Engine& E, int r) {
+    (void)E; (void)r;
+    return nullptr;
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_g15_pf_tap_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst,
+                        int64_t src_tok_off, int64_t dst_tok_off, int n_tok, int row_elems) {
+    GX_KACQ();
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= n_tok || i >= row_elems) return;
+    dst[(dst_tok_off + t) * row_elems + i] = __float2half_rn(src[(src_tok_off + t) * row_elems + i]);
+}
+
+// Muse-Glimmer-1.5 dense chunked prefill (tiled T<=128 W2 iu8 WMMA CT=2 + Wave32 Split-KV SWA
+// + chunked 16-group FP32 AR + Global NoPE KV/DC-Box + optional DFlash-2 prefill taps).
+// Zero MoE/GDN/HC/PLE/Indexer allocations; uses lazily-allocated `RT.pf` scratch so decode
+// `BatchSpace::R` (kMaxT=16) and captured decode HIP graph pointers are never overrun or invalidated!
+static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int pos0,
+                           double* ms, const gx::vis::VisPrefillView* vis_view = nullptr) {
+    (void)chunk; (void)vis_view;
+    if (n <= 0) { if (ms) *ms = 0.0; return 0; }
+    const double t0 = pf_now();
+    constexpr int kE = gx::ActiveSpec::kEmbd;
+    constexpr int kMaxPfTile = gx::v04::w2::kV04MaxT;  // 128
+
+    int want_tile = kMaxPfTile;
+    if (const char* et = std::getenv("GX_GL15_PF_TILE"); et && *et) {
+        const int v = std::atoi(et);
+        if (v >= 1 && v <= kMaxPfTile) want_tile = v;
+    }
+    const auto& rt0 = gx::glimmer15::g15_card_rt(0);
+    int kTile = gx::glimmer15::glimmer15_swa_max_safe_tile(
+        rt0.kv.swa_ring_cap, rt0.kv.swa_window, want_tile);
+
+    // Lazily allocate prefill-scoped scratch (`T <= kTile`) on each rank; clean fallback to kMaxVerifyT=16 on OOM.
+    bool use_pf_scratch = (kTile > gx::ActiveSpec::kMaxVerifyT) && (n > gx::ActiveSpec::kMaxVerifyT);
+    if (use_pf_scratch) {
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            if (!gx::glimmer15::g15_card_rt(r).ensure_pf_scratch<gx::ActiveSpec>(E.c[r].dev, kTile)) {
+                use_pf_scratch = false;
+                break;
+            }
+        }
+        if (!use_pf_scratch) {
+            kTile = gx::ActiveSpec::kMaxVerifyT;  // 16 fallback using decode scratch + E.c[r].bs.R
+        }
+    } else if (kTile > gx::ActiveSpec::kMaxVerifyT) {
+        kTile = gx::ActiveSpec::kMaxVerifyT;
+    }
+
+    const int64_t rb = gx::row_bytes(E.tok_emb.type, kE);
+    // Pinned host embedding staging buffer + per-rank H2D events for overlap without pageable stalls
+    float* emb_tile_pin = nullptr;
+    std::vector<float> emb_tile_vec;
+    float* emb_tile_ptr = nullptr;
+    GXH(hipSetDevice(E.c[0].dev));
+    if (hipHostMalloc((void**)&emb_tile_pin, (size_t)kTile * (size_t)kE * sizeof(float),
+                      hipHostMallocPortable) == hipSuccess) {
+        emb_tile_ptr = emb_tile_pin;
+    } else {
+        (void)hipGetLastError();
+        emb_tile_vec.resize((size_t)kTile * (size_t)kE);
+        emb_tile_ptr = emb_tile_vec.data();
+    }
+    hipEvent_t ev_h2d[2] = {nullptr, nullptr};
+    bool ev_h2d_recorded[2] = {false, false};
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipEventCreateWithFlags(&ev_h2d[r], hipEventDisableTiming));
+    }
+
+    // Optional Card-0 FP32 staging buffer for DFlash-2 prefill taps (sized for kTile!)
+    float* d_tap_f32 = nullptr;
+    const bool want_tap = (g_pf_df2_tap.dst != nullptr && g_pf_df2_tap.n_taps > 0 && g_pf_df2_tap.cap > 0);
+    if (want_tap) {
+        GXH(hipSetDevice(E.c[0].dev));
+        GXH(hipMalloc((void**)&d_tap_f32, (size_t)kTile * (size_t)g_pf_df2_tap.n_taps * (size_t)kE * sizeof(float)));
+    }
+
+    const int64_t n_vocab = (E.tok_emb.ne1 > 0) ? E.tok_emb.ne1 : (int64_t)gx::ActiveSpec::kVocab;
+    int off = 0;
+    while (off < n) {
+        const int c = (n - off > kTile) ? kTile : (n - off);
+        // Wait for prior tile's H2D copy to finish before overwriting emb_tile_ptr
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            if (ev_h2d_recorded[r]) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipEventSynchronize(ev_h2d[r]));
+                ev_h2d_recorded[r] = false;
+            }
+        }
+        for (int t = 0; t < c; ++t) {
+            int64_t tok = ids[off + t];
+            if (n_vocab > 0 && (tok < 0 || tok >= n_vocab)) {
+                tok = ((tok % n_vocab) + n_vocab) % n_vocab;
+            }
+            gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb,
+                            emb_tile_ptr + (size_t)t * (size_t)kE, kE);
+        }
+        float* r_buf_card[2] = {nullptr, nullptr};
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            auto& RT = gx::glimmer15::g15_card_rt(r);
+            r_buf_card[r] = (use_pf_scratch && RT.pf.r_buf != nullptr && RT.pf.max_t >= c)
+                ? RT.pf.r_buf : E.c[r].bs.R;
+            GXH(hipMemcpyAsync(r_buf_card[r], emb_tile_ptr,
+                               (size_t)c * (size_t)kE * sizeof(float),
+                               hipMemcpyHostToDevice, E.st[r]));
+            GXH(hipEventRecord(ev_h2d[r], E.st[r]));
+            ev_h2d_recorded[r] = true;
+        }
+
+        const int c_pos0 = pos0 + off;
+        const bool tile_has_tap = want_tap &&
+            (c_pos0 + c > g_pf_df2_tap.start) && (c_pos0 < g_pf_df2_tap.start + g_pf_df2_tap.cap);
+
+        gx::tp2::Args Ptap = E.c[0].P;
+        if (tile_has_tap) {
+            Ptap.df2_n_taps = g_pf_df2_tap.n_taps;
+            for (int ti = 0; ti < 8; ++ti) Ptap.df2_tap_entry[ti] = g_pf_df2_tap.entry[ti];
+        }
+
+        for (int L = 0; L < g_nlayers; ++L) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                const gx::tp2::Args& Pr = (r == 0 && tile_has_tap) ? Ptap : E.c[r].P;
+                float* tap_dst = (r == 0 && tile_has_tap) ? d_tap_f32 : nullptr;
+                (void)gx::glimmer15::glimmer15_layer_phase<gx::ActiveSpec>(
+                    Pr, E.c[r].lay_h[(size_t)L], gx::glimmer15::g15_card_rt(r),
+                    L, 0, c_pos0, c, r_buf_card[r], tap_dst,
+                    gx::tp2::kArSlotsB, gx::tp2::kArBatchStride, E.st[r], nullptr, nullptr);
+            }
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                (void)gx::glimmer15::glimmer15_layer_phase<gx::ActiveSpec>(
+                    E.c[r].P, E.c[r].lay_h[(size_t)L], gx::glimmer15::g15_card_rt(r),
+                    L, 1, c_pos0, c, r_buf_card[r], nullptr,
+                    gx::tp2::kArSlotsB, gx::tp2::kArBatchStride, E.st[r], nullptr, nullptr);
+            }
+        }
+
+        if (tile_has_tap) {
+            GXH(hipSetDevice(E.c[0].dev));
+            const int ov_lo = std::max(c_pos0, g_pf_df2_tap.start);
+            const int ov_hi = std::min(c_pos0 + c, g_pf_df2_tap.start + g_pf_df2_tap.cap);
+            const int ov_n  = ov_hi - ov_lo;
+            if (ov_n > 0) {
+                const int row_elems = g_pf_df2_tap.n_taps * kE;
+                k_g15_pf_tap_f32_to_f16<<<dim3((unsigned)((row_elems + 255) >> 8), (unsigned)ov_n), 256, 0, E.st[0]>>>(
+                    d_tap_f32, g_pf_df2_tap.dst,
+                    (int64_t)(ov_lo - c_pos0), (int64_t)(ov_lo - g_pf_df2_tap.start),
+                    ov_n, row_elems);
+            }
+        }
+
+        // Preserve final token residual in E.c[r].P.R for optional head inspection
+        if (off + c == n) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipMemcpyAsync(E.c[r].P.R,
+                                   r_buf_card[r] + (size_t)(c - 1) * (size_t)kE,
+                                   (size_t)kE * sizeof(float),
+                                   hipMemcpyDeviceToDevice, E.st[r]));
+            }
+        }
+        off += c;
+    }
+
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+        if (ev_h2d[r]) GXH(hipEventDestroy(ev_h2d[r]));
+    }
+    if (emb_tile_pin) {
+        GXH(hipSetDevice(E.c[0].dev));
+        GXH(hipHostFree(emb_tile_pin));
+    }
+    if (d_tap_f32) {
+        GXH(hipSetDevice(E.c[0].dev));
+        GXH(hipFree(d_tap_f32));
+    }
+    if (pos0 >= 0) {
+        E.hist.resize((size_t)pos0);
+        for (int i = 0; i < n; ++i) E.hist.push_back(ids[i]);
+    }
+    set_pos(E, pos0 + n);
+    if (ms) *ms = (pf_now() - t0) * 1000.0;
+    return 0;
+}
+
+static int pf_chunk_run(Engine& E, const int64_t* ids, int n, int chunk, double* ms,
+                        const gx::vis::VisPrefillView* vis_view = nullptr) {
+    return pf_chunk_run_at(E, ids, n, chunk, 0, ms, vis_view);
+}
+
+}  // namespace pfch
+
+using pfch::pf_fill_vis_borrow_info;
+using pfch::pf_vis_copy_stream;
+
+static int pf_chunk_run(Engine& E, const int64_t* ids, int n, int chunk, double* ms) {
+    return pfch::pf_chunk_run(E, ids, n, chunk, ms, nullptr);
+}
+static int pf_stage_test(Engine& E, int reps) { return pfch::pf_stage_test(E, reps); }
+
+}  // namespace prefill
+#elif GX_ACTIVE_IS_HY41
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+#include <vector>
+#include "vision/vis_types.hpp"
+
+namespace prefill {
+
+static inline double pf_now() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+static inline int pf_shexp_test(Engine& E, int reps) {
+    (void)E; (void)reps;
+    std::printf("prefill shexp test: Hy4.1-Flash uses hy41_forward chunked prefill\n");
+    return 0;
+}
+static inline int pf_selftest(Engine& E, int reps) {
+    (void)E; (void)reps;
+    return gx::hy41::hy41_run_selftest<gx::ActiveSpec>(E.c[0].dev);
+}
+
+namespace pfch {
+
+struct PfMmapLayer {
+    const uint8_t* g_ptr = nullptr;
+    const uint8_t* u_ptr = nullptr;
+    const uint8_t* d_ptr = nullptr;
+    int g_fd = -1, u_fd = -1, d_fd = -1;
+    int64_t g_off = 0, u_off = 0, d_off = 0;
+};
+
+struct PfBorrowSeg {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+};
+
+struct PfDf2Tap {
+    __half* dst = nullptr;
+    int start = 0;
+    int cap = 0;
+    int n_taps = 0;
+    bool block_input = false;
+    int entry[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+};
+
+static PfDf2Tap g_pf_df2_tap{};
+static inline void pf_df2_tap_set(__half* dst, int start, int cap, int n_taps,
+                                  const int entry[8], bool block_input = false) {
+    g_pf_df2_tap.dst = dst;
+    g_pf_df2_tap.start = start;
+    g_pf_df2_tap.cap = cap;
+    g_pf_df2_tap.n_taps = n_taps;
+    g_pf_df2_tap.block_input = block_input;
+    for (int i = 0; i < 8; ++i) g_pf_df2_tap.entry[i] = entry[i];
+}
+static inline void pf_df2_tap_clear() { g_pf_df2_tap.dst = nullptr; }
+
+static inline void pf_pread_all(int fd, void* dst, size_t nb, int64_t off) {
+    size_t got = 0;
+    while (got < nb) {
+        const ssize_t n = ::pread(fd, (uint8_t*)dst + got, nb - got, (off_t)(off + (int64_t)got));
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+}
+static inline bool pf_mmap_use_memcpy() { return false; }
+static inline void pf_set_ex_host(int, int, int64_t) {}
+static inline void pf_set_ex_host_layers(int, const int*, int) {}
+static inline void pf_set_ex_cpu_host(int, const void*, const int64_t*, int) {}
+static inline void pf_set_ex_cpu_mmap(int, bool, const PfMmapLayer*, const uint16_t*, int) {}
+static inline void pf_set_cal(void*) {}
+typedef void (*PfBalTap)(int, const int*, int);
+static inline void pf_set_bal_tap(PfBalTap) {}
+using PfPreAllocCb = void (*)(Engine&);
+static inline void pf_set_pre_alloc_cb(PfPreAllocCb) {}
+static inline const uint32_t* pf_last_ecnt(int) { return nullptr; }
+static inline int pf_get_borrow_segs(int, PfBorrowSeg*, int) { return 0; }
+static inline void pf_sync_before_borrow(Engine&) {}
+static inline hipStream_t pf_get_dma_stream(int) { return nullptr; }
+static inline hipStream_t pf_get_ar_stream(int) { return nullptr; }
+static inline void pf_fill_vis_borrow_info(int, gx::vis::PfBorrowInfo& out) { out = gx::vis::PfBorrowInfo{}; }
+static inline hipStream_t pf_vis_copy_stream(int) { return nullptr; }
+static inline void pf_reclaim_zero(Engine&, int) {}
+static inline bool pf_is_preallocated(int) { return true; }
+static inline void pf_prealloc(Engine&, int, int = 0, bool = false) {}
+static inline int pf_stage_test(Engine& E, int) {
+    return gx::hy41::hy41_run_selftest<gx::ActiveSpec>(E.c[0].dev);
+}
+static inline int pf_loan_selftest(Engine&, void* const[2], const int[2][64],
+                                   const int64_t[2][64], const int64_t[2][64], int) { return 0; }
+using PfChunkHook = void (*)(Engine&, const int64_t*, int, int, int64_t);
+static PfChunkHook g_pf_chunk_hook = nullptr;
+static inline void pf_set_chunk_hook(PfChunkHook h) { g_pf_chunk_hook = h; }
+static inline const float* pf_chunk_residual_card(Engine& E, int r) {
+    (void)E; (void)r;
+    return nullptr;
+}
+
+// Hy4.1-Flash chunked prefill driver: tiles T <= 16 micro-chunks through hy41_embed_and_prefetch
+// (pre-L0 async io_uring Engram prefetch) + 42L hy41_layer_phase (12 Sparse kpool=4 + 30 SWA-512).
+static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int pos0, double* ms,
+                           const gx::vis::VisPrefillView* vis_view = nullptr) {
+    (void)chunk; (void)vis_view;
+    const double t0 = pf_now();
+    if (n <= 0) { if (ms) *ms = 0.0; return 0; }
+    constexpr int kTile = gx::hy41::kMaxVerifyT;
+    std::vector<int32_t> h_hist((size_t)n);
+    for (int i = 0; i < n; ++i) h_hist[(size_t)i] = (int32_t)ids[i];
+
+    int32_t* d_toks[2] = {nullptr, nullptr};
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipMalloc((void**)&d_toks[r], (size_t)kTile * sizeof(int32_t)));
+    }
+
+    int off = 0;
+    while (off < n) {
+        const int c = (n - off > kTile) ? kTile : (n - off);
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipMemcpyAsync(d_toks[r], h_hist.data() + off,
+                               (size_t)c * sizeof(int32_t), hipMemcpyHostToDevice, E.st[r]));
+            gx::hy41::hy41_embed_and_prefetch<gx::ActiveSpec>(
+                gx::hy41::hy41_card_rt(r), d_toks[r],
+                h_hist.data(), n, off, pos0 + off, c, nullptr, E.st[r]);
+        }
+        for (int L = 0; L < g_nlayers; ++L) {
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                (void)gx::hy41::hy41_layer_phase<gx::ActiveSpec>(
+                    gx::hy41::hy41_card_rt(r), L, 0, pos0 + off, c, nullptr, E.st[r]);
+            }
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                (void)gx::hy41::hy41_layer_phase<gx::ActiveSpec>(
+                    gx::hy41::hy41_card_rt(r), L, 1, pos0 + off, c, nullptr, E.st[r]);
+            }
+        }
+        off += c;
+    }
+
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        GXH(hipSetDevice(E.c[r].dev));
+        GXH(hipStreamSynchronize(E.st[r]));
+        if (d_toks[r]) (void)hipFree(d_toks[r]);
+    }
+    if (pos0 >= 0) {
+        E.hist.resize((size_t)pos0);
+        for (int i = 0; i < n; ++i) E.hist.push_back(ids[i]);
+    }
+    set_pos(E, pos0 + n);
+    if (ms) *ms = (pf_now() - t0) * 1000.0;
+    return 0;
+}
+
+static int pf_chunk_run(Engine& E, const int64_t* ids, int n, int chunk, double* ms,
+                        const gx::vis::VisPrefillView* vis_view = nullptr) {
+    return pf_chunk_run_at(E, ids, n, chunk, 0, ms, vis_view);
+}
+
+}  // namespace pfch
+
+using pfch::pf_fill_vis_borrow_info;
+using pfch::pf_vis_copy_stream;
+
+static int pf_chunk_run(Engine& E, const int64_t* ids, int n, int chunk, double* ms) {
+    return pfch::pf_chunk_run(E, ids, n, chunk, ms, nullptr);
+}
+static int pf_stage_test(Engine& E, int reps) { return pfch::pf_stage_test(E, reps); }
+
+}  // namespace prefill
+#else
 #include <rocblas/rocblas.h>
 #include "kernels/f16_f32_wmma_fast.hip"   // 44.45
 #include "prefill/prefill_w6d_fast.hip"    // Roadmap v4 Wave 6D.1 (§48.4a)
@@ -20,10 +512,15 @@
 #include "loader/ostinato_ep2.hpp"   // Ã‚Â§45.1 CalStats (calibration tap)
 #include "prefill/prefill_idx_wmma.hip"     // 44.48: WMMA QSA indexer scoring
 #include "prefill/prefill_idx_select_v2.hip"  // 45.7i: exact 2-pass float4 selector
+#include "kernels/qsa_exact_prefilter_v055.hip"  // v0.5.5 Track P2: 0-ULP QSA_PREFILTER/QUAD/DPF
 #include "prefill/prefill_gdn_flashqla.hip"   // Wave 3B (s46.6): FlashQLA hybrid head-split GDN
 #include "prefill/prefill_s503_fast.hip"      // Stage 8 §50.3: 35B prefill overhaul (QFN untouched)
 #include "prefill/ple_iouring.hpp"
 #include "prefill/prefill_t4_stream_v03.hpp"
+#include "prefill/prefill_loan_v055.hpp"
+#include "prefill/hipblaslt_table_v055.hpp"
+#include "prefill/prefill_nemochonk.hip"   // v0.6.0 Wave N2: Mistral 5 Nano (NemoChonk) chunked prefill
+#include "vision/vis_types.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -54,6 +551,25 @@ __device__ __forceinline__ uint16_t pf_f2bf(float v) {
     memcpy(&u, &v, 4);
     u += 0x7fffu + ((u >> 16) & 1u);   // round-to-nearest-even
     return (uint16_t)(u >> 16);
+}
+
+// v0.3.5: 3D Interleaved M-RoPE [11, 11, 10] coordinate resolver for prefill Q/K and QSAIndexer.
+// Preserves exact 0-ULP arithmetic when pos3d == nullptr && prev_delta == 0 && prev_open.blk < 0.
+// Reads fields by value (never takes address of by-value prev_open) to avoid AMDGPUPromoteAlloca.
+__device__ __forceinline__ int pf_mrope_pos(
+    int logical_pos, int i_pair,
+    const gx::vis::MropePos3D* pos3d, int pos3d_base, int n_pos3d,
+    int32_t prev_delta, gx::vis::MropeOpenGrp prev_open) {
+    if (pos3d && logical_pos >= pos3d_base && logical_pos < pos3d_base + n_pos3d) {
+        const gx::vis::MropePos3D p = pos3d[logical_pos - pos3d_base];
+        const int ax = gx::vis::mrope_axis_for_pair(i_pair);
+        return (ax == 0) ? p.t : ((ax == 1) ? p.h : p.w);
+    }
+    if (prev_open.blk >= 0 && (logical_pos >> 2) == prev_open.blk && (logical_pos & 3) == 0) {
+        const int ax = gx::vis::mrope_axis_for_pair(i_pair);
+        return (ax == 0) ? prev_open.pos_t : ((ax == 1) ? prev_open.pos_h : prev_open.pos_w);
+    }
+    return logical_pos + prev_delta;
 }
 
 // I8SoA -> bf16.  The shipped GEMV applies  y = sum_groups ( dm.x * sum(q*x) - dm.y * sum(x) ),
@@ -702,7 +1218,7 @@ struct PfField { void** p; size_t bytes; const char* name; };
 // size), and it also kept ~1.1 GiB of dead or duplicated f16 buffers alive.  The 12 dead fields
 // (oh, y16, z16, s16, qg16, kv16, vv16, ld16, hb16, pkey, pval, iq) are gone, oh32 aliases hcu,
 // and the whole bundle is one hipMalloc so the allocator cannot fragment it.
-static constexpr bool kIs35B = (gx::ActiveSpec::kEmbd == 2048);
+static constexpr bool kIs35B = gx::ActiveSpec::kUseS50Fast35BPath;
 static inline int pf_lo_on();
 static inline int pf_f32_on();
 
@@ -1213,7 +1729,10 @@ static bool pf_qsa_alloc(PfQsa& Q, int Ccap, int nbmax, hipStream_t s, bool kv_i
 // part of k_qsa_prep_fused exactly).  grid (tokens, heads), W threads.
 template <int W>
 __global__ void k_pfc_qrope(const __half* __restrict__ src, float* __restrict__ dst,
-                            const float* __restrict__ gamma, int hstride, int tstride, int pos0) {
+                            const float* __restrict__ gamma, int hstride, int tstride, int pos0,
+                            const gx::vis::MropePos3D* __restrict__ pos3d = nullptr,
+                            int pos3d_base = 0, int n_pos3d = 0, int32_t prev_delta = 0,
+                            gx::vis::MropeOpenGrp prev_open = gx::vis::kInactiveOpenGrp) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int i = threadIdx.x;
@@ -1233,8 +1752,9 @@ __global__ void k_pfc_qrope(const __half* __restrict__ src, float* __restrict__ 
     __syncthreads();
     if (i < (gx::tp2::kNrot >> 1)) {
         const int a = i, b = i + (gx::tp2::kNrot >> 1);
+        const int rpos = pf_mrope_pos(pos, i, pos3d, pos3d_base, n_pos3d, prev_delta, prev_open);
         const float th =
-            (float)pos * __powf(gx::tp2::kRopeBase, -2.0f * (float)i / (float)gx::tp2::kNrot);
+            (float)rpos * __powf(gx::tp2::kRopeBase, -2.0f * (float)i / (float)gx::tp2::kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float xa = sm[a], xb = sm[b];
         sm[a] = xa * cs - xb * sn;
@@ -1247,7 +1767,10 @@ __global__ void k_pfc_qrope(const __half* __restrict__ src, float* __restrict__ 
 // k/v append for the single local kv head: block per token, 256 threads.  k is normed+roped in
 // shared memory (gamma = attn_k_norm), v is written raw; both honour the int8 two-tier layout.
 __global__ void k_pfc_kv_append(const Args A, const __half* __restrict__ k16,
-                                const __half* __restrict__ v16, int pos0) {
+                                const __half* __restrict__ v16, int pos0,
+                                const gx::vis::MropePos3D* __restrict__ pos3d = nullptr,
+                                int pos3d_base = 0, int n_pos3d = 0, int32_t prev_delta = 0,
+                                gx::vis::MropeOpenGrp prev_open = gx::vis::kInactiveOpenGrp) {
     constexpr int kLKV = gx::tp2::kLocKvHeads;
     const int t = blockIdx.x;
     const int kvh = (kLKV == 1) ? 0 : (int)blockIdx.y;
@@ -1270,8 +1793,9 @@ __global__ void k_pfc_kv_append(const Args A, const __half* __restrict__ k16,
     __syncthreads();
     if (i < (gx::tp2::kNrot >> 1)) {
         const int a = i, b = i + (gx::tp2::kNrot >> 1);
+        const int rpos = pf_mrope_pos(pos, i, pos3d, pos3d_base, n_pos3d, prev_delta, prev_open);
         const float th =
-            (float)pos * __powf(gx::tp2::kRopeBase, -2.0f * (float)i / (float)gx::tp2::kNrot);
+            (float)rpos * __powf(gx::tp2::kRopeBase, -2.0f * (float)i / (float)gx::tp2::kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float xa = sm[a], xb = sm[b];
         sm[a] = xa * cs - xb * sn;
@@ -1306,7 +1830,10 @@ __global__ void k_pfc_kv_append(const Args A, const __half* __restrict__ k16,
 // indexer k append + block-4 pool, sequential over the chunk (the 3-deep tail is a carry chain).
 __global__ void k_pfc_idxk_append(const float* __restrict__ kraw, const float* __restrict__ gamma,
                                   __half* __restrict__ pool, float* __restrict__ dead,
-                                  float* __restrict__ tail, int pos0, int nt) {
+                                  float* __restrict__ tail, int pos0, int nt,
+                                  const gx::vis::MropePos3D* __restrict__ pos3d = nullptr,
+                                  int pos3d_base = 0, int n_pos3d = 0, int32_t prev_delta = 0,
+                                  gx::vis::MropeOpenGrp prev_open = gx::vis::kInactiveOpenGrp) {
     const int t = (int)threadIdx.x;  // 128
     __shared__ float sm[128];
     if (!kraw || !gamma || !pool || !dead || !tail) return;
@@ -1333,7 +1860,10 @@ __global__ void k_pfc_idxk_append(const float* __restrict__ kraw, const float* _
         __syncthreads();
         if (t < (gx::tp2::kNrot >> 1)) {
             const int a = t, b = t + (gx::tp2::kNrot >> 1);
-            const int rp = (pos == 0) ? 0 : (4 * (pos >> 2));
+            const int rp = (pos == 0)
+                               ? 0
+                               : pf_mrope_pos(4 * (pos >> 2), t, pos3d, pos3d_base, n_pos3d,
+                                              prev_delta, prev_open);
             const float th =
                 (float)rp * __powf(gx::tp2::kRopeBase, -2.0f * (float)t / (float)gx::tp2::kNrot);
             const float cs = __cosf(th), sn = __sinf(th);
@@ -1643,11 +2173,11 @@ static inline bool pf_moe_plan_alloc(gx_s503::MoeTilePlan& pl, int64_t slots, hi
 // host-resident experts (slot i at i * stride), or null for the mapped host pool.
 __device__ __forceinline__ const uint8_t* pf_ex_ptr(const gx::tp2::LayerAddr& L, const void* host_vram,
                                                     int j) {
-    static_assert(gx::ActiveSpec::kLocExp <= 256,
-                  "Wave D0 ex_ovf sentinel 256 requires ActiveSpec::kLocExp <= 256");
+    static_assert(gx::ActiveSpec::kLocExp <= gx::kExOvfBase,
+                  "Wave D0 ex_ovf sentinel requires ActiveSpec::kLocExp <= kExOvfBase");
     const int s = L.ex_loc ? L.ex_loc[j] : j;
     const int64_t stride = L.ex_gb + L.ex_ub + L.ex_db;
-    if (s >= 256) return (const uint8_t*)L.ex_ovf + (int64_t)(s - 256) * stride;
+    if (s >= gx::kExOvfBase) return (const uint8_t*)L.ex_ovf + (int64_t)(s - gx::kExOvfBase) * stride;
     if (s >= 0) return (const uint8_t*)L.ex_vram + (int64_t)s * stride;
     const uint8_t* hb = host_vram ? (const uint8_t*)host_vram : (const uint8_t*)L.ex_host;
     if (!hb) return nullptr;
@@ -1779,10 +2309,16 @@ static constexpr size_t kLmTokB_s = (size_t)kDh * 4u + (size_t)kE * 10u + 4u + (
 static constexpr size_t kLmArB_s  = (kIs35B && gx::ActiveSpec::kTP == 1)
                                     ? 0u
                                     : ((size_t)kE * 36u + (size_t)kHc * 4u);
-static constexpr size_t kLmHeadroom_s = (size_t)128u * 1024u * 1024u;
+static constexpr size_t kLmHeadroom_s     = (size_t)512u * 1024u * 1024u;
+static constexpr size_t kLmHeadroomCuda_s = (size_t)768u * 1024u * 1024u;
+static bool g_pf_cuda_moe_pending = false;
+
+static inline size_t pf_vram_headroom_bytes() noexcept {
+    return g_pf_cuda_moe_pending ? kLmHeadroomCuda_s : kLmHeadroom_s;
+}
 
 static bool pf_lm_fits(const int* devs, int W, int C = 2048, size_t reclaim_b = 0) {
-    const size_t need = (size_t)W * kLmTokB_s + (size_t)C * kLmArB_s + kLmHeadroom_s;
+    const size_t need = (size_t)W * kLmTokB_s + (size_t)C * kLmArB_s + pf_vram_headroom_bytes();
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         if (hipSetDevice(devs[r]) != hipSuccess) return false;
         size_t fr = 0, tot = 0;
@@ -2523,7 +3059,7 @@ __global__ void k_pfc_ecnt_acc(uint32_t* __restrict__ acc, const int* __restrict
     if (i < n) acc[i] += (uint32_t)ecnt[i];
 }
 
-static constexpr int kPfCMax = (gx::ActiveSpec::kEmbd <= 2048) ? 8192 : 4096;   // 44.48 / W7A.2
+static constexpr int kPfCMax = gx::ActiveSpec::kPfChunkMax;   // 44.48 / W7A.2
 
 // 44.50: chunked-WY GDN (BT=32 exact decomposition + FP16->FP32 WMMA recurrence).
 #include "prefill/prefill_gdn_wy.hip"
@@ -2564,12 +3100,22 @@ struct PfRun {
     PfLm Lm;                 // 45.6c layer-major super-window state
     int dev[2] = {-1, -1};   // 45.7l: hip device of each rank (helpers hop devices mid-stage)
     gx_w6d::PfHipBlasLt lt[2]; // Wave 6D.1: cached per-shape hipBLASLt + WMMA hybrid
+    gx::v055::lt::TuningTable lt_table; // v0.5.5 P1: version-guarded static Tensile table (default OFF)
+    std::unique_ptr<gx::v055::loan::PfLoanSession> loan_sess; // v0.5.5 P1: borrowed-slot cold-MoE ring (default OFF)
     int Ccap, nbmax;
     bool ready;
     // §47.1 Wave D0: per-layer prefill router hit histogram (48 KiB/card) & reclaimable VRAM flag.
     uint32_t* pf_ecnt_dev[2] = {nullptr, nullptr};
     uint32_t* pf_ecnt_pin[2] = {nullptr, nullptr};
     bool vram_live = false;
+    // v0.3.5: Lazy per-rank device 3D M-RoPE coordinates (0 B allocated on text-only runs).
+    gx::vis::MropePos3D* d_pos3d[2] = {nullptr, nullptr};
+    int d_pos3d_cap[2] = {0, 0};
+    bool mrope_active = false;
+    int mrope_pos3d_base = 0;
+    int mrope_n_pos3d = 0;
+    int32_t mrope_prev_delta = 0;
+    gx::vis::MropeOpenGrp mrope_prev_open = gx::vis::kInactiveOpenGrp;
 };
 
 static PfRun* g_pfr = nullptr;
@@ -2675,9 +3221,37 @@ static inline hipStream_t pf_get_dma_stream(int r) {
     return g_pfr->dma_st[r];
 }
 
+static inline hipStream_t pf_get_ar_stream(int r) {
+    if (!g_pfr || !g_pfr->ready || r < 0 || r > 1) return nullptr;
+    return g_pfr->ar_st[r];
+}
+
+// v0.3.5 Phase-0 Vision Borrowing Helpers (0 new Card-0 HIP streams, 0 hipMalloc):
+inline void pf_fill_vis_borrow_info(int r, gx::vis::PfBorrowInfo& out) {
+    out = gx::vis::PfBorrowInfo{};
+    if (!g_pfr || !g_pfr->ready || r < 0 || r > 1) return;
+    PfBorrowSeg segs[gx::vis::kMaxVisBorrowSegs];
+    const int n = pf_get_borrow_segs(r, segs, gx::vis::kMaxVisBorrowSegs);
+    out.n_segs = n;
+    for (int i = 0; i < n; ++i) {
+        out.seg_ptr[i] = segs[i].ptr;
+        out.seg_bytes[i] = segs[i].bytes;
+    }
+    out.dma_pin[0] = g_pfr->dma_pin[r][0];
+    out.dma_pin[1] = g_pfr->dma_pin[r][1];
+    out.dma_pin_bytes = g_pfr->dma_pin_bytes[r];
+}
+
+inline hipStream_t pf_vis_copy_stream(int r) {
+    if (!g_pfr || !g_pfr->ready || r < 0 || r > 1) return nullptr;
+    return g_pfr->dma_st[r] ? g_pfr->dma_st[r] : g_pfr->ar_st[r];
+}
+
 static inline void pf_reclaim_zero(Engine& E, int r) {
     if (!g_pfr || !g_pfr->ready || r < 0 || r > 1) return;
     GXH(hipSetDevice(E.c[r].dev));
+    if (g_pfr->dma_st[r]) (void)hipStreamSynchronize(g_pfr->dma_st[r]);
+    if (g_pfr->ar_st[r]) (void)hipStreamSynchronize(g_pfr->ar_st[r]);
     hipStream_t s = E.st[r];
     if (g_pfr->C[r].arena && g_pfr->C[r].arena_bytes > 0)
         GXH(hipMemsetAsync(g_pfr->C[r].arena, 0, g_pfr->C[r].arena_bytes, s));
@@ -2707,6 +3281,10 @@ static inline void pf_reclaim_zero(Engine& E, int r) {
 static const LayerAddr* g_pf_lay = nullptr;
 
 static void pf_run_free(PfRun& R) {
+    if (R.loan_sess && R.loan_sess->active()) (void)R.loan_sess->restore_before_decode(false);
+    R.loan_sess.reset();
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) R.lt[r].table = nullptr;
+    R.lt_table.clear();
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) pf_gdn_wy_free(R.GdnWy[r]);
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         if (R.dev[r] >= 0) (void)hipSetDevice(R.dev[r]);
@@ -2750,8 +3328,15 @@ static void pf_run_free(PfRun& R) {
         if (R.P[r].h) { rocblas_destroy_handle(R.P[r].h); R.P[r].h = nullptr; }
         if (R.pf_ecnt_dev[r]) { hipFree(R.pf_ecnt_dev[r]); R.pf_ecnt_dev[r] = nullptr; }
         if (R.pf_ecnt_pin[r]) { hipHostFree(R.pf_ecnt_pin[r]); R.pf_ecnt_pin[r] = nullptr; }
+        if (R.d_pos3d[r]) { (void)hipFree(R.d_pos3d[r]); R.d_pos3d[r] = nullptr; }
+        R.d_pos3d_cap[r] = 0;
         R.P[r].ready = false;
     }
+    R.mrope_active = false;
+    R.mrope_pos3d_base = 0;
+    R.mrope_n_pos3d = 0;
+    R.mrope_prev_delta = 0;
+    R.mrope_prev_open = gx::vis::kInactiveOpenGrp;
     R.vram_live = false;
     R.ready = false;
     R.Ccap = 0;
@@ -2828,8 +3413,47 @@ static bool pf_run_alloc(PfRun& R, Engine& E, int Ccap) {
         const bool cpu_cold = (g_pf_cpu_host[r] != nullptr) || g_pf_mmap_on[r];
         const bool dma_opt_in = cpu_cold || !pf_env_on("GX_PF_NO_DMA");
         if (dma_opt_in && g_pf_nhost[r] > 0 && g_pf_stride_max[r] > 0) {
-            const size_t db = (size_t)g_pf_nhost[r] * (size_t)g_pf_stride_max[r];
-            if (hipMalloc(&R.dma_buf[r], db) == hipSuccess) {
+            // v0.6.0-rc2 (F2): size R.dma_buf[r] to exact max_L(nhost_l[L] * stride[L]) across
+            // spilled layers (never over-allocating using VRAM-only high-stride outlier layers),
+            // and check live free VRAM against the 512 MiB (768 MiB w/ --cuda-moe) floor.
+            size_t db_exact = 0;
+            for (int L = 0; L < g_nlayers && L < 64 && L < (int)E.c[r].lay_h.size(); ++L) {
+                const int nhl = g_pf_nhost_l[r][L];
+                if (nhl <= 0) continue;
+                const gx::tp2::LayerAddr& LH = E.c[r].lay_h[(size_t)L];
+                const int64_t st = LH.ex_gb + LH.ex_ub + LH.ex_db;
+                if (st > 0) {
+                    const size_t lb = (size_t)nhl * (size_t)st;
+                    if (lb > db_exact) db_exact = lb;
+                }
+            }
+            const size_t db_raw = (size_t)g_pf_nhost[r] * (size_t)g_pf_stride_max[r];
+            const size_t db = (db_exact > 0 && db_exact < db_raw) ? db_exact : db_raw;
+            size_t fr = 0, tot = 0;
+            const bool have_mem = (hipMemGetInfo(&fr, &tot) == hipSuccess);
+            const size_t headroom_b = pf_vram_headroom_bytes();
+            bool try_dma_alloc = true;
+            if (have_mem && !cpu_cold && fr < db + headroom_b) {
+                try_dma_alloc = false;
+                std::printf("prefill: card %d skipping expert DMA buffer (%.1f MiB) to preserve %.0f MiB VRAM floor (free %.1f MiB), using mapped host pool\n",
+                            r, db / 1048576.0, headroom_b / 1048576.0, fr / 1048576.0);
+            } else if (have_mem && cpu_cold) {
+                // GUARDRAILS §3.15: cpu_cold requires R.dma_buf[r] >= db_exact (no L.ex_host fallback).
+                // Enforce hard safety floor (256 MiB w/ --cuda-moe, 16 MiB non-CUDA) to prevent KFD
+                // 0x008012B0 SQC faults while preserving tight-VRAM non-CUDA IQ3_S compatibility.
+                const size_t hard_floor = g_pf_cuda_moe_pending ? ((size_t)256u << 20)
+                                                                : ((size_t)16u << 20);
+                if (fr < db + hard_floor) {
+                    std::printf("prefill: card %d FATAL: --cpu-moe-cold expert DMA buffer (%.1f MiB) would breach %.0f MiB free VRAM floor (free %.1f MiB); raise --expert-reserve\n",
+                                r, db / 1048576.0, hard_floor / 1048576.0, fr / 1048576.0);
+                    return false;
+                }
+                if (fr < db + headroom_b) {
+                    std::printf("prefill: card %d NOTE: expert DMA buffer %.1f MiB leaves %.1f MiB free (< %.0f MiB target; R.Lm/LT will stay gated)\n",
+                                r, db / 1048576.0, (double)(fr - db) / 1048576.0, headroom_b / 1048576.0);
+                }
+            }
+            if (try_dma_alloc && hipMalloc(&R.dma_buf[r], db) == hipSuccess) {
                 R.dma_bytes[r] = db;
                 if (hipStreamCreateWithFlags(&R.dma_st[r], hipStreamNonBlocking) != hipSuccess ||
                     hipEventCreateWithFlags(&R.dma_ready[r], hipEventDisableTiming) != hipSuccess ||
@@ -2837,9 +3461,11 @@ static bool pf_run_alloc(PfRun& R, Engine& E, int Ccap) {
                     std::printf("prefill: card %d expert DMA setup failed\n", r);
                     if (R.dma_buf[r]) { hipFree(R.dma_buf[r]); R.dma_buf[r] = nullptr; }
                     R.dma_bytes[r] = 0;
+                    if (cpu_cold) return false;
                 } else {
-                    std::printf("prefill: card %d async expert DMA buffer %.1f MiB (%d host experts)\n",
-                                r, db / 1048576.0, g_pf_nhost[r]);
+                    std::printf("prefill: card %d async expert DMA buffer %.1f MiB (%d host experts%s)\n",
+                                r, db / 1048576.0, g_pf_nhost[r],
+                                (db < db_raw) ? ", exact-layer-max" : "");
                     if (cpu_cold && !pf_env_on("GX_PF_NO_PIN_DMA")) {
                         const size_t pin_cap = pf_pin_tile_bytes();
                         const size_t pbytes = (pin_cap > 0u && db > pin_cap)
@@ -2869,7 +3495,7 @@ static bool pf_run_alloc(PfRun& R, Engine& E, int Ccap) {
                         }
                     }
                 }
-            } else {
+            } else if (try_dma_alloc) {
                 (void)hipGetLastError();
                 if (cpu_cold) {
                     std::printf("prefill: card %d FATAL: --cpu-moe-cold requires expert DMA buffer (%zu B)\n",
@@ -2916,7 +3542,8 @@ static bool pf_run_alloc(PfRun& R, Engine& E, int Ccap) {
         std::memset(R.pf_ecnt_pin[r], 0, ebytes);
     }
     const bool init_lt = ((gx_w6d::w6d_mask() & 4) != 0) &&
-                         (std::getenv("GX_PF_FORCE_LT") != nullptr && std::atoi(std::getenv("GX_PF_FORCE_LT")) != 0);
+                         ((std::getenv("GX_PF_FORCE_LT") != nullptr && std::atoi(std::getenv("GX_PF_FORCE_LT")) != 0) ||
+                          gx::v055::lt::lt_table_env_enabled());
     if (init_lt) {
         size_t min_fr = ~size_t(0);
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
@@ -2925,12 +3552,32 @@ static bool pf_run_alloc(PfRun& R, Engine& E, int Ccap) {
             if (hipMemGetInfo(&fr, &tot) != hipSuccess) { min_fr = 0; break; }
             if (fr < min_fr) min_fr = fr;
         }
-        if (min_fr >= (256ull << 20)) {
+        const size_t lt_min_free = g_pf_cuda_moe_pending ? pf_vram_headroom_bytes() : (256ull << 20);
+        if (min_fr >= lt_min_free) {
             const size_t xl_b = (!pf_lo_on())
                 ? std::max<size_t>(8ull << 20, (size_t)Ccap * (size_t)(kLRl + kE) * 2u)
                 : (size_t)Ccap * kDh * 2u;
             const size_t lt_ws = (xl_b < gx_w6d::PfHipBlasLt::kWsTarget) ? xl_b : gx_w6d::PfHipBlasLt::kWsTarget;
             for (int r = 0; r < gx::ActiveSpec::kTP; ++r) (void)R.lt[r].init(E.c[r].dev, R.C[r].xl, lt_ws);
+            if (gx::v055::lt::lt_table_env_enabled() && R.lt[0].h != nullptr) {
+                int lt_ver = 0;
+                hipDeviceProp_t prop{};
+                std::string lt_err;
+                const bool have_ver = gx::v055::lt::query_runtime_hipblaslt_version(R.lt[0].h, lt_ver);
+                const bool have_prop = (hipGetDeviceProperties(&prop, E.c[0].dev) == hipSuccess);
+                const std::string lt_path = gx::v055::lt::lt_table_env_path_for_ver(lt_ver);
+                if (have_ver && have_prop &&
+                    R.lt_table.load(lt_path, prop.gcnArchName, lt_ver, lt_err)) {
+                    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) R.lt[r].table = &R.lt_table;
+                    std::printf("prefill: loaded hipBLASLt table (%s ver=%d rows=%zu path=%s)\n",
+                                R.lt_table.arch().c_str(), R.lt_table.version(), R.lt_table.rows().size(),
+                                lt_path.c_str());
+                } else {
+                    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) R.lt[r].table = nullptr;
+                    std::printf("prefill: hipBLASLt table fallback (%s); using deterministic WMMA/static LT\n",
+                                lt_err.empty() ? "runtime query unavailable" : lt_err.c_str());
+                }
+            }
         } else {
             std::printf("prefill: hipBLASLt skipped (min_free %.1f MiB < 256 MiB); using WMMA fast\n",
                         min_fr / 1048576.0);
@@ -2971,14 +3618,15 @@ static Args pf_slice_args(const Args& P0, int L) {
         P.ssm_q8 = P0.ssm_q8 + (int64_t)L * (int64_t)gx::tp2::sq_gdn::SqLayout<gx::ActiveSpec>::kQ8LayerU32;
         P.ssm_sc = P0.ssm_sc + (int64_t)L * (int64_t)gx::tp2::sq_gdn::SqLayout<gx::ActiveSpec>::kScLayerU16;
     }
-    P.qsa_layer = (int)(L / gx::ActiveSpec::kQsaInterval);
-    P.kc = P0.kc + (int64_t)(L >> 2) * kKvSlotElems;
-    P.vc = P0.vc + (int64_t)(L >> 2) * kKvSlotElems;
+    const int gkv_slot = gx::ActiveSpec::global_kv_slot(L);
+    const int64_t ql = (gkv_slot >= 0) ? (int64_t)gkv_slot : 0ll;
+    P.qsa_layer = (int)ql;
+    P.kc = P0.kc + ql * kKvSlotElems;
+    P.vc = P0.vc + ql * kKvSlotElems;
     if (P0.kv_i8) {
         const int64_t kcs = (int64_t)gx::tp2::kv_code_stride(P0.kv_i8);
         const int64_t ksh = (int64_t)gx::tp2::kv_sc_halves(P0.kv_i8);
         if (P0.kv_page_slot != nullptr) {
-            const int64_t ql = (int64_t)(L >> 2);
             const int64_t pl = ql * (int64_t)P0.kv_pager.vram_pages * 8 * (int64_t)gx::tp2::kLocKvHeads;
             const int64_t sl = ql * (int64_t)P0.kv_max * (int64_t)gx::tp2::kLocKvHeads;
             P.qsa_layer = (int)ql;
@@ -2992,8 +3640,8 @@ static Args pf_slice_args(const Args& P0, int L) {
             P.vsh = nullptr;
             P.kv_page_slot = P0.pslot_pool + ql * (int64_t)P0.kv_pager.max_pages;
         } else {
-            const int64_t sl = (int64_t)(L >> 2) * (int64_t)P0.kv_res * (int64_t)gx::tp2::kLocKvHeads;
-            const int64_t hl = (int64_t)(L >> 2) * (int64_t)(P0.kv_max - P0.kv_res) * (int64_t)gx::tp2::kLocKvHeads;
+            const int64_t sl = ql * (int64_t)P0.kv_res * (int64_t)gx::tp2::kLocKvHeads;
+            const int64_t hl = ql * (int64_t)(P0.kv_max - P0.kv_res) * (int64_t)gx::tp2::kLocKvHeads;
             P.k8 = P0.k8 + sl * kcs;
             P.v8 = P0.v8 + sl * kcs;
             P.ks = P0.ks + sl * ksh;
@@ -3005,7 +3653,7 @@ static Args pf_slice_args(const Args& P0, int L) {
         }
     }
     if (P0.idx_pool) {
-        const int64_t isl = (int64_t)(L >> 2);
+        const int64_t isl = ql;
         P.idx_pool = P0.idx_pool + isl * (int64_t)(P0.idx_blocks + 1) * 128;
         P.idx_dead = P0.idx_dead + isl * 128;
         P.idx_tail = P0.idx_tail + isl * 3 * 128;
@@ -3173,7 +3821,11 @@ static inline bool pf_gemm_f32c(Pf& P, const void* A, const __half* B, float* Cf
                 return true;
             }
         }
-        if (((w7a_pf_mask() & 1) != 0) && (K & 63) == 0 &&
+        const bool lt_table_hit =
+            (lt != nullptr && lt->table != nullptr && lt->table->loaded() &&
+             Cn >= 1024 &&
+             lt->table->closest(gx::v055::lt::InputType::f16, M, K, M, Cn) != nullptr);
+        if (!lt_table_hit && ((w7a_pf_mask() & 1) != 0) && (K & 63) == 0 &&
             gx_w7a::launch_w7a_wmma_bk64((const __half*)A, B, Cf, M, Cn, K, beta, s)) {
             return true;
         }
@@ -3545,7 +4197,10 @@ __global__ void k_pfc_gdn_ssm32(const float* __restrict__ y, const float* __rest
 template <int W>
 __global__ void k_pfc_qrope32(const float* __restrict__ src, float* __restrict__ dst,
                               const float* __restrict__ gamma, int hstride, int tstride,
-                              int pos0) {
+                              int pos0,
+                              const gx::vis::MropePos3D* __restrict__ pos3d = nullptr,
+                              int pos3d_base = 0, int n_pos3d = 0, int32_t prev_delta = 0,
+                              gx::vis::MropeOpenGrp prev_open = gx::vis::kInactiveOpenGrp) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int i = (int)threadIdx.x;
@@ -3561,7 +4216,9 @@ __global__ void k_pfc_qrope32(const float* __restrict__ src, float* __restrict__
     __syncthreads();
     if (i < (gx::tp2::kNrot >> 1)) {
         const int a = i, b = i + (gx::tp2::kNrot >> 1);
-        const float th = (float)(pos0 + t) *
+        const int rpos = pf_mrope_pos(pos0 + t, i, pos3d, pos3d_base, n_pos3d,
+                                      prev_delta, prev_open);
+        const float th = (float)rpos *
                          __powf(gx::tp2::kRopeBase, -2.0f * (float)i / (float)gx::tp2::kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float xa = sm[a], xb = sm[b];
@@ -3584,7 +4241,10 @@ __global__ void k_pfc_qgate_copy32(const float* __restrict__ qg, float* __restri
 }
 
 __global__ void k_pfc_kv_append32(const Args A, const float* __restrict__ kf,
-                                  const float* __restrict__ vf, int pos0) {
+                                  const float* __restrict__ vf, int pos0,
+                                  const gx::vis::MropePos3D* __restrict__ pos3d = nullptr,
+                                  int pos3d_base = 0, int n_pos3d = 0, int32_t prev_delta = 0,
+                                  gx::vis::MropeOpenGrp prev_open = gx::vis::kInactiveOpenGrp) {
     constexpr int kLKV = gx::tp2::kLocKvHeads;
     const int t = blockIdx.x;
     const int kvh = (kLKV == 1) ? 0 : (int)blockIdx.y;
@@ -3603,8 +4263,9 @@ __global__ void k_pfc_kv_append32(const Args A, const float* __restrict__ kf,
     __syncthreads();
     if (i < (gx::tp2::kNrot >> 1)) {
         const int a = i, b = i + (gx::tp2::kNrot >> 1);
+        const int rpos = pf_mrope_pos(pos, i, pos3d, pos3d_base, n_pos3d, prev_delta, prev_open);
         const float th =
-            (float)pos * __powf(gx::tp2::kRopeBase, -2.0f * (float)i / (float)gx::tp2::kNrot);
+            (float)rpos * __powf(gx::tp2::kRopeBase, -2.0f * (float)i / (float)gx::tp2::kNrot);
         const float cs = __cosf(th), sn = __sinf(th);
         const float xa = sm[a], xb = sm[b];
         sm[a] = xa * cs - xb * sn;
@@ -3653,9 +4314,16 @@ __global__ void k_pfc_hc_mixed32(const float* __restrict__ xn, const float* __re
 }
 
 // ---------------------------------------------------------------- HC read / write (f32)
+template <typename Spec = gx::ActiveSpec>
 static bool pfc_hc_read(PfRun& R, int r, const Args& A, int site, int nt, hipStream_t s,
                         const float* fuse_bo = nullptr, const uint16_t* fuse_bnc_bf16 = nullptr,
                         const float* fuse_prev_inj = nullptr, __half* mixed_xh_out = nullptr) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)R; (void)r; (void)A; (void)site; (void)nt; (void)s;
+        (void)fuse_bo; (void)fuse_bnc_bf16; (void)fuse_prev_inj; (void)mixed_xh_out;
+        return true;
+    } else {
     Pf& P = R.P[r];
     PFDBG("  card %d hc_read site %d\n", r, site);
     PfC& C = R.C[r];
@@ -3757,6 +4425,7 @@ static bool pfc_hc_read(PfRun& R, int r, const Args& A, int site, int nt, hipStr
     }
     PFDONE("hc_read");
     return true;
+    }  // else (!kNemoChonk95B)
 }
 
 static inline void pfc_hc_write(PfC& C, int nt, hipStream_t s) {
@@ -3919,7 +4588,13 @@ __global__ void k_pfc_gdn_norm_gate(float* __restrict__ out,
     out[idx] = ov * inv_rms * ngam[tid] * sigm_f(z[idx]);
 }
 
+template <typename Spec = gx::ActiveSpec>
 static bool pfc_gdn_stage(PfRun& R, int r, const Args& A, int nt, hipStream_t s) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)R; (void)r; (void)A; (void)nt; (void)s;
+        return true;
+    } else {
     PFDBG("  card %d gdn\n", r);
     PfC& C = R.C[r];
     const LayerAddr& L = *g_pf_lay;
@@ -4051,6 +4726,7 @@ static bool pfc_gdn_stage(PfRun& R, int r, const Args& A, int nt, hipStream_t s)
     if (!pfc_gemm32(R, r, L.ssmout8, C.s32, kE, kGateW, nt, C.bo, s)) return false;
     PFDONE("gdn");
     return true;
+    }  // else (!kNemoChonk95B)
 }
 
 // ---------------------------------------------------------------- QSA half (f32)
@@ -4557,21 +5233,31 @@ static bool pfc_qsa_pre(PfRun& R, int r, const Args& A, int nt, int pos0, hipStr
     PFSTEP("qsa.v");
     if (!pfc_gemm32(R, r, L.qg8, C.mixed, kQW, kE, nt, C.qg32, s)) return false;
     PFSTEP("qsa.qg");
+    const gx::vis::MropePos3D* d_pos3d =
+        (R.mrope_active && R.mrope_n_pos3d > 0) ? R.d_pos3d[r] : nullptr;
+    const int pos3d_base = R.mrope_active ? R.mrope_pos3d_base : 0;
+    const int n_pos3d = R.mrope_active ? R.mrope_n_pos3d : 0;
+    const int32_t prev_delta = R.mrope_active ? R.mrope_prev_delta : 0;
+    const gx::vis::MropeOpenGrp prev_open =
+        R.mrope_active ? R.mrope_prev_open : gx::vis::kInactiveOpenGrp;
     // indexer query (4 heads x 128) and key (128)
     if (!pfc_gemm32(R, r, L.idxq8, C.mixed, 512, kE, nt, C.oh32, s)) return false;
     PFSTEP("qsa.idxq");
     k_pfc_qrope32<128><<<dim3(nt, 4), 128, 0, s>>>(C.oh32, Q.ik, (const float*)L.idx_qn, 128, 512,
-                                                   pos0);
+                                                   pos0, d_pos3d, pos3d_base, n_pos3d,
+                                                   prev_delta, prev_open);
     if (!pfc_gemm32(R, r, L.idxk8, C.mixed, 128, kE, nt, C.oh32 + (int64_t)nt * 128, s))
         return false;
     PFSTEP("qsa.idxk");
     if ((gx_s503::s503_mask() & 1) != 0 && kHD == 256) {
         gx_s503::k_s503_qrope_gate32<256, gx::tp2::kNrot><<<dim3(nt, kQH), 256, 0, s>>>(
-            C.qg32, Q.qf, (const float*)L.q_norm, 512, kQW, pos0, gx::tp2::kRmsEps, gx::tp2::kRopeBase);
+            C.qg32, Q.qf, (const float*)L.q_norm, 512, kQW, pos0, gx::tp2::kRmsEps, gx::tp2::kRopeBase,
+            d_pos3d, pos3d_base, n_pos3d, prev_delta, prev_open);
         PFSTEP("qsa.rope");
     } else {
         k_pfc_qrope32<256><<<dim3(nt, kQH), 256, 0, s>>>(C.qg32, Q.qf, (const float*)L.q_norm, 512,
-                                                         kQW, pos0);
+                                                         kQW, pos0, d_pos3d, pos3d_base, n_pos3d,
+                                                         prev_delta, prev_open);
         PFSTEP("qsa.rope");
         k_pfc_qgate_copy32<<<gx::tp2::grd(nt * kQH * kHD, 256), 256, 0, s>>>(C.qg32, Q.qf, nt * kQH * kHD);
         PFSTEP("qsa.qgate");
@@ -4583,7 +5269,8 @@ static bool pfc_qsa_pre(PfRun& R, int r, const Args& A, int nt, int pos0, hipStr
         gxt3::k_kv_pager_prefill_prep<<<1, 256, 0, s>>>(A.kv_pager, pg0, pg1, A.k8, A.v8,
                                                         A.errflag, A.qsa_layer, fetch_pg0);
     }
-    k_pfc_kv_append32<<<dim3(nt, gx::tp2::kLocKvHeads), 256, 0, s>>>(A, C.kv32, C.vv32, pos0);
+    k_pfc_kv_append32<<<dim3(nt, gx::tp2::kLocKvHeads), 256, 0, s>>>(
+        A, C.kv32, C.vv32, pos0, d_pos3d, pos3d_base, n_pos3d, prev_delta, prev_open);
     if (gx::tp2::dc_box::active_for_prefill(A, r)) {
         gx::tp2::dc_box::launch_update_range<gx::ActiveSpec>(A, r, A.qsa_layer, pos0, nt, s);
     }
@@ -4624,20 +5311,40 @@ static bool pfc_qsa_sub_idx(PfRun& R, int r, const Args& A, int nt, int sb, int 
         return false;
     }
     const int nbmax = A.idx_blocks > 0 ? A.idx_blocks : 1;
+    const gx::vis::MropePos3D* d_pos3d =
+        (R.mrope_active && R.mrope_n_pos3d > 0) ? R.d_pos3d[r] : nullptr;
+    const int pos3d_base = R.mrope_active ? R.mrope_pos3d_base : 0;
+    const int n_pos3d = R.mrope_active ? R.mrope_n_pos3d : 0;
+    const int32_t prev_delta = R.mrope_active ? R.mrope_prev_delta : 0;
+    const gx::vis::MropeOpenGrp prev_open =
+        R.mrope_active ? R.mrope_prev_open : gx::vis::kInactiveOpenGrp;
     PFSTEP("qsa.loop");
     if ((gx_w6d4::w6d4_mask() & 1) != 0) {
         gx_w6d4::launch_w6d4_idxk_append<gx::tp2::kNrot>(
             C.oh32 + (int64_t)nt * 128 + (int64_t)sb * 128,
             (const float*)L.idx_kn, A.idx_pool, A.idx_dead,
-            A.idx_tail, pos, ns, gx::tp2::kRmsEps, gx::tp2::kRopeBase, s);
+            A.idx_tail, pos, ns, gx::tp2::kRmsEps, gx::tp2::kRopeBase, s,
+            d_pos3d, pos3d_base, n_pos3d, prev_delta, prev_open);
     } else {
         k_pfc_idxk_append<<<1, 128, 0, s>>>(C.oh32 + (int64_t)nt * 128 + (int64_t)sb * 128,
                                             (const float*)L.idx_kn, A.idx_pool, A.idx_dead,
-                                            A.idx_tail, pos, ns);
+                                            A.idx_tail, pos, ns,
+                                            d_pos3d, pos3d_base, n_pos3d, prev_delta, prev_open);
     }
     PFSTEP("qsa.idkapp");
+    if (pos == 0 && sb == 0 && ::gx::v055_qsa::dpf_env_mode() > 0) {
+        ::gx::v055_qsa::dpf_reset_on_rewind(R.dev[r] >= 0 ? R.dev[r] : 0, s, true);
+    }
     if (tok_n > 0) {
         const int bend_max = std::min(nbmax, (pos + tok_off + tok_n + 3) >> 2);
+        if (!idx_sel_old() &&
+            ::gx::v055_qsa::launch_prefill_prefilter_v055(
+                A.idx_pool, A.idx_dead, Q.ik + (int64_t)(sb + tok_off) * 512,
+                pos + tok_off, tok_n, nbmax, kIdxW, Q.score,
+                C.isel + (int64_t)(sb + tok_off) * kIdxW, C.insel + (sb + tok_off), s)) {
+            PFSTEP("qsa.sel");
+            return true;
+        }
         static const bool use_idx_v2 = []() {
             const char* e = std::getenv("GX_PF_IDX_V2");
             return !(e && e[0] == '0');
@@ -4888,15 +5595,17 @@ static bool pfc_qsa_sub_attn_exec(PfRun& R, int r, const Args& A_in, int sb, int
             return true;
         }
     }
-    if (!pf_env_on("GX_PF_QSA_OLD") && ((gx_w6d4::w6d4_mask() & 4) != 0) &&
-        (ns >= 64 || force_nosplit)) {
-        gx_w6d4::k_w6d4_attn_gqa12_nosplit<kQH, kHD, kQW, kOW, kIdxW, kMaxPos, Args, gx::tp2::kLocKvHeads><<<dim3(ns, gx::tp2::kLocKvHeads), 256, 0, s>>>(
-            A, Q.qf + (int64_t)sb * kQW, use_idx ? C.isel + (int64_t)sb * kIdxW : nullptr,
-            use_idx ? C.insel + sb : nullptr, pos, ns,
-            R.ao[r] + (int64_t)sb * kOW, xh_out ? (xh_out + (int64_t)sb * kOW) : nullptr);
-        if (used_nosplit) *used_nosplit = true;
-        PFSTEP("qsa.nosplit");
-        return true;
+    if constexpr (kHD == 256 && (kQH / gx::tp2::kLocKvHeads) <= 16 && (kQH % gx::tp2::kLocKvHeads) == 0) {
+        if (!pf_env_on("GX_PF_QSA_OLD") && ((gx_w6d4::w6d4_mask() & 4) != 0) &&
+            (ns >= 64 || force_nosplit)) {
+            gx_w6d4::k_w6d4_attn_gqa12_nosplit<kQH, kHD, kQW, kOW, kIdxW, kMaxPos, Args, gx::tp2::kLocKvHeads><<<dim3(ns, gx::tp2::kLocKvHeads), 256, 0, s>>>(
+                A, Q.qf + (int64_t)sb * kQW, use_idx ? C.isel + (int64_t)sb * kIdxW : nullptr,
+                use_idx ? C.insel + sb : nullptr, pos, ns,
+                R.ao[r] + (int64_t)sb * kOW, xh_out ? (xh_out + (int64_t)sb * kOW) : nullptr);
+            if (used_nosplit) *used_nosplit = true;
+            PFSTEP("qsa.nosplit");
+            return true;
+        }
     }
     if (pf_env_on("GX_PF_QSA_OLD"))
         k_pfc_attn_split<<<dim3(ns, kQH, kSpl), 256, (size_t)gx::tp2::kQsaTile * 4, s>>>(
@@ -6538,7 +7247,9 @@ static bool pfc_ar(Engine& E, PfRun& R, int nt) {
 // runs: the caller only pushes the NEXT chunk's tokens after joining.
 // 45.7k: the pre-45.7k loader, kept verbatim for A/B under GX_PF_PLE_UNSORTED=1.
 static bool pf_fill_host_unsorted(Engine& E, PfRun& R, const int64_t* toks, int n, int slot,
-                                  int64_t base) {
+                                  int64_t base,
+                                  const gx::vis::VisPrefillView* vis_view = nullptr,
+                                  int32_t tok_pos0 = 0) {
     float* hs = R.hs[slot];
     float* hp = R.hp[slot];
     const int64_t rb = gx::row_bytes(E.tok_emb.type, kEmbd);
@@ -6547,6 +7258,12 @@ static bool pf_fill_host_unsorted(Engine& E, PfRun& R, const int64_t* toks, int 
     static std::atomic<int> s_ple_fadv_done(0);
     if (s_ple_fadv && E.ple_fd >= 0 && s_ple_fadv_done.exchange(1, std::memory_order_relaxed) == 0) {
         (void)posix_fadvise(E.ple_fd, 0, 0, POSIX_FADV_RANDOM);
+    }
+    const bool has_vis = (vis_view != nullptr && vis_view->has_images());
+    if (has_vis && vis_view->emb_dim != 0 && vis_view->emb_dim != kEmbd) {
+        std::printf("prefill: vis_view emb_dim mismatch (%d vs kEmbd=%d)\n",
+                    vis_view->emb_dim, kEmbd);
+        return false;
     }
     std::atomic<bool> bad(false);
     const int prb = E.ple_row_bytes;
@@ -6558,7 +7275,21 @@ static bool pf_fill_host_unsorted(Engine& E, PfRun& R, const int64_t* toks, int 
             if (bad.load(std::memory_order_relaxed)) return;
             const int64_t tok = toks[t];
             float* e = hs + (int64_t)t * kEmbd;
-            gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb, e, kEmbd);
+            const int32_t vis_row = has_vis ? vis_view->find_emb_row(tok_pos0 + t) : -1;
+            if (vis_row >= 0) {
+                if (tok != gx::vis::kTokImagePad) {
+                    if (!bad.exchange(true, std::memory_order_relaxed)) {
+                        std::printf("prefill: vis_view span mismatch at logical pos %d "
+                                    "(tok=%lld, expected %d)\n",
+                                    tok_pos0 + t, (long long)tok, (int)gx::vis::kTokImagePad);
+                    }
+                    return;
+                }
+                std::memcpy(e, vis_view->emb_f32 + (size_t)vis_row * (size_t)kEmbd,
+                            (size_t)kEmbd * sizeof(float));
+            } else {
+                gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb, e, kEmbd);
+            }
             const int64_t nh = base + (int64_t)t + 1;
             const int64_t c1 = (nh >= 2) ? E.hist[(size_t)(nh - 2)] : -1;
             const int64_t c2 = (nh >= 3) ? E.hist[(size_t)(nh - 3)] : -1;
@@ -6645,9 +7376,11 @@ static int pf_ple_readers() {
 
 static bool pf_fill_host(Engine& E, PfRun& R, const int64_t* toks, int n, int slot,
                          int64_t base, float* dst_hs = nullptr, float* dst_hp = nullptr,
-                         bool do_hs = true, bool do_hp = true) {
+                         bool do_hs = true, bool do_hp = true,
+                         const gx::vis::VisPrefillView* vis_view = nullptr,
+                         int32_t tok_pos0 = 0) {
     if (do_hs && do_hp && pf_env_on("GX_PF_PLE_UNSORTED") && !dst_hs && !dst_hp)
-        return pf_fill_host_unsorted(E, R, toks, n, slot, base);
+        return pf_fill_host_unsorted(E, R, toks, n, slot, base, vis_view, tok_pos0);
     float* hs = dst_hs ? dst_hs : R.hs[slot];
     float* hp = dst_hp ? dst_hp : R.hp[slot];
     const int64_t rb = gx::row_bytes(E.tok_emb.type, kEmbd);
@@ -6657,14 +7390,36 @@ static bool pf_fill_host(Engine& E, PfRun& R, const int64_t* toks, int n, int sl
         std::printf("PLE nslot overflow: %lld\n", (long long)nslot);
         return false;
     }
+    const bool has_vis = (do_hs && vis_view != nullptr && vis_view->has_images());
+    if (has_vis && vis_view->emb_dim != 0 && vis_view->emb_dim != kEmbd) {
+        std::printf("prefill: vis_view emb_dim mismatch (%d vs kEmbd=%d)\n",
+                    vis_view->emb_dim, kEmbd);
+        return false;
+    }
     // phase 1 (Wave 3A / A-20 + §50.5 Wave 2e packed uint64_t keys): parallel token emb dequant and/or PLE plan.
     std::vector<uint64_t> keys(do_hp ? (size_t)nslot : 0u);
+    std::atomic<bool> emb_bad(false);
     auto emb_work = [&](int t0, int t1) {
         for (int t = t0; t < t1; ++t) {
+            if (emb_bad.load(std::memory_order_relaxed)) return;
             const int64_t tok = toks[t];
             if (do_hs) {
                 float* e = hs + (int64_t)t * kEmbd;
-                gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb, e, kEmbd);
+                const int32_t vis_row = has_vis ? vis_view->find_emb_row(tok_pos0 + t) : -1;
+                if (vis_row >= 0) {
+                    if (tok != gx::vis::kTokImagePad) {
+                        if (!emb_bad.exchange(true, std::memory_order_relaxed)) {
+                            std::printf("prefill: vis_view span mismatch at logical pos %d "
+                                        "(tok=%lld, expected %d)\n",
+                                        tok_pos0 + t, (long long)tok, (int)gx::vis::kTokImagePad);
+                        }
+                        return;
+                    }
+                    std::memcpy(e, vis_view->emb_f32 + (size_t)vis_row * (size_t)kEmbd,
+                                (size_t)kEmbd * sizeof(float));
+                } else {
+                    gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb, e, kEmbd);
+                }
             }
             if (do_hp) {
                 const int64_t nh = base + (int64_t)t + 1;
@@ -6693,6 +7448,7 @@ static bool pf_fill_host(Engine& E, PfRun& R, const int64_t* toks, int n, int sl
                                          (int)((int64_t)n * (i + 1) / nth_emb));
         for (int i = 0; i < nth_emb; ++i) eth[(size_t)i].join();
     }
+    if (emb_bad.load(std::memory_order_relaxed)) return false;
     if (!do_hp) return true;
 
     // phase 2 (§50.5 Wave 2e): 4-thread parallel sort+merge on packed (row<<24)|slot (100% bit-exact order)
@@ -6734,7 +7490,7 @@ static bool pf_fill_host(Engine& E, PfRun& R, const int64_t* toks, int n, int sl
     std::atomic<bool> bad(false);
     const int nu = (int)urow.size();
 #if !defined(__HIP_DEVICE_COMPILE__) && defined(__linux__)
-    const int uring_mode = gx::ple_uring::ple_iouring_mode((gx::ActiveSpec::kEmbd > 2048) ? 4 : 16);
+    const int uring_mode = gx::ple_uring::ple_iouring_mode(gx::ActiveSpec::kPleUringCount);
     if (uring_mode > 0 && E.ple_fd >= 0 && nu > 0) {
         auto& pool = gx::ple_uring::pool();
         std::lock_guard<std::mutex> lk(pool.mu);
@@ -7203,8 +7959,10 @@ struct PfPinDmaPipe {
     }
 };
 
-static bool pf_chunk_one(Engine& E, PfRun& R, const int64_t* toks, int nt, int pos0, int slot) {
+static bool pf_chunk_one(Engine& E, PfRun& R, const int64_t* toks, int nt, int pos0, int slot,
+                         const gx::vis::VisPrefillView* vis_view = nullptr) {
     (void)toks;
+    (void)vis_view;
     const int NL = g_nlayers;
     gx::nvw4_pf::PfT4StreamSession t4_sess;
     t4_sess.init(E, R, NL, g_pf_nhost_l, g_pf_mmap_on, g_pf_cpu_host,
@@ -7247,6 +8005,11 @@ static bool pf_chunk_one(Engine& E, PfRun& R, const int64_t* toks, int nt, int p
                 pin_pipe.emit_next_tile(r, L, chunk_hs_done[r], nhl, st, 0u,
                                         /*wait_dma_free=*/true, /*wait_l3_ar=*/false, 0);
             } else {
+                if (nb > R.dma_bytes[r]) {
+                    std::printf("prefill: card %d FATAL: layer %d DMA size %zu B exceeds R.dma_bytes %zu B\n",
+                                r, L, nb, R.dma_bytes[r]);
+                    return false;
+                }
                 GXH(hipSetDevice(E.c[r].dev));
                 if (R.dma_free[r]) GXH(hipStreamWaitEvent(R.dma_st[r], R.dma_free[r], 0));
                 static std::vector<uint8_t> mmap_fb[2];
@@ -7613,7 +8376,7 @@ static int pf_lm_ensure(Engine& E, PfRun& R, int n, int Ccap) {
         }
         const int Wmin = (Ccap > 4096) ? Ccap : 4096;
         const double ar_mib = (double)Ccap * (double)kLmArB_s / 1048576.0;
-        const double hr_mib = (double)kLmHeadroom_s / 1048576.0;
+        const double hr_mib = (double)pf_vram_headroom_bytes() / 1048576.0;
         std::printf("prefill: LM skipped (free0=%.0f free1=%.0f MiB, min_need=%.0f MiB [W=%d], max_need=%.0f MiB [W=%d])\n",
                     (double)f0 / 1048576.0, (double)f1 / 1048576.0,
                     (double)Wmin * (double)kLmTokB_s / 1048576.0 + ar_mib + hr_mib, Wmin,
@@ -7625,7 +8388,8 @@ static int pf_lm_ensure(Engine& E, PfRun& R, int n, int Ccap) {
 static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap, int pos0,
                       float* pre_hs = nullptr, float* pre_hp = nullptr, int cur_wslot = -1,
                       const std::atomic<int>* hp_ready = nullptr,
-                      const std::atomic<bool>* hp_bad = nullptr) {
+                      const std::atomic<bool>* hp_bad = nullptr,
+                      const gx::vis::VisPrefillView* vis_view = nullptr) {
     const int W = R.Lm.W;
     const int S = (n + Ccap - 1) / Ccap;
     const int NL = g_nlayers;
@@ -7636,7 +8400,8 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
         const int64_t bh = (int64_t)E.hist.size();
         for (int t = 0; t < n; ++t) E.hist.push_back(toks[t]);
         const double tf0 = pf_now();
-        const bool fok = pf_fill_host(E, R, toks, n, 0, bh, win_hs, win_hp);
+        const bool fok = pf_fill_host(E, R, toks, n, 0, bh, win_hs, win_hp,
+                                      /*do_hs=*/true, /*do_hp=*/true, vis_view, pos0);
         pf_w_set(0, (pf_now() - tf0) * 1000.0);
         if (!fok) {
             std::printf("prefill: layer-major host fill failed\n");
@@ -7826,6 +8591,11 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
         }
         auto emit_dma_range = [&](int r, size_t b0, size_t b1) {
             if (b1 <= b0) return;
+            if (b1 > R.dma_bytes[r]) {
+                std::printf("prefill: card %d FATAL: LM DMA range %zu B exceeds R.dma_bytes %zu B\n",
+                            r, b1, R.dma_bytes[r]);
+                return;
+            }
             const size_t len = b1 - b0;
             if (dchk > 0 && len > dchk) {
                 for (size_t off_b = b0; off_b < b1; off_b += dchk) {
@@ -8395,10 +9165,29 @@ static bool pf_lm_run(Engine& E, PfRun& R, const int64_t* toks, int n, int Ccap,
 // §50.3: pre-allocate PfRun + PfLm + pinned LM double-buffers at startup so 1st-call prefill
 // incurs 0 ms lazy hipMalloc / hipHostMalloc / KFD page-pinning cliff (GX_PF_WALL <= 250 ms).
 static bool pf_is_preallocated(int chunk) {
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        return chunk > 1 && gx::nemochonk::nc_ctx(0).ready &&
+               gx::nemochonk::nc_ctx(0).d_pf_R != nullptr;
+    }
     return chunk > 1 && g_pfr != nullptr && g_pfr->ready;
 }
 
-static void pf_prealloc(Engine& E, int chunk) {
+static void pf_prealloc(Engine& E, int chunk, int prompt_n_hint = 0, bool cuda_moe_pending = false) {
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        // v0.6.0-rc2 Issue #5 / Trap 5A: NemoChonk uses its own 7.5 MiB/card T=128 WMMA tile
+        // buffers (`nc_prefill_ensure_bufs`), never Qwen4's 644.2 MiB/card `PfRun` chunk arena.
+        (void)chunk; (void)prompt_n_hint; (void)cuda_moe_pending;
+        const int max_t = gx::nemochonk::nc_ctx(0).h_dev.max_t;
+        const int tile_cap = (max_t > 0)
+                                 ? std::min(gx::nemochonk::kDefaultPrefillMaxT, max_t)
+                                 : gx::nemochonk::kDefaultPrefillMaxT;
+        for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            (void)gx::nemochonk::nc_prefill_ensure_bufs(r, tile_cap);
+        }
+        return;
+    }
+    if (cuda_moe_pending) g_pf_cuda_moe_pending = true;
     if (chunk <= 1) return;
     int Ccap = chunk < 32 ? 32 : chunk;
     if (Ccap > kPfCMax) Ccap = kPfCMax;
@@ -8414,7 +9203,13 @@ static void pf_prealloc(Engine& E, int chunk) {
     if (!R.ready || R.Ccap < Ccap) {
         if (!pf_run_alloc(R, E, Ccap)) return;
     }
-    const int n_hint = (E.c[0].P.kv_max > 0) ? E.c[0].P.kv_max : (int)gx::tp2::kMaxPos;
+    // v0.6.0-rc2 (F2): When initial prompt length is known and < 4096 (e.g. 4K eval trials),
+    // skip pf_lm_ensure completely so 0 B of R.Lm (355.7 MiB/card) is stranded unused in VRAM.
+    if (prompt_n_hint > 0 && prompt_n_hint < 4096) {
+        return;
+    }
+    const int kv_cap = (E.c[0].P.kv_max > 0) ? E.c[0].P.kv_max : (int)gx::tp2::kMaxPos;
+    const int n_hint = (prompt_n_hint >= 4096) ? std::min(kv_cap, prompt_n_hint) : kv_cap;
     if (n_hint > Ccap) {
         const int lm_W = pf_lm_ensure(E, R, n_hint, Ccap);
         if (lm_W > 0) {
@@ -8438,8 +9233,290 @@ static void pf_prealloc(Engine& E, int chunk) {
 }
 
 // 44.51: pos0 lets serve mode prefill a continuation of an already-resident prefix.
+template <typename Spec = gx::ActiveSpec>
 static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int pos0,
-                           double* ms) {
+                           double* ms, const gx::vis::VisPrefillView* vis_view = nullptr) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        (void)chunk; (void)vis_view;
+        if (n <= 0) { if (ms) *ms = 0.0; return 0; }
+        const bool want_tap = (g_pf_df2_tap.dst != nullptr && g_pf_df2_tap.n_taps > 0 &&
+                               g_pf_df2_tap.cap > 0);
+        if (!want_tap) {
+            // v0.6.0-rc2 Issue #5 / Trap 5A: forward directly to NemoChonk's 7.5 MiB/card T=128
+            // WMMA prefill (`nc_prefill_run_at`) so --eval-file, DFly2, MTP, and serve prefill
+            // never touch Qwen4's PfRun or drop to T<=16 tiling.
+            if (pos0 >= 0 && (int)E.hist.size() > pos0) E.hist.resize((size_t)pos0);
+            struct NcCalCtx { gx::ost::CalStats* cal; PfBalTap bal; };
+            NcCalCtx cctx{g_pf_cal, g_pf_bal_tap};
+            auto nc_cal_tramp = +[](int L_idx, const int* top_ids, int nt_in, void* u) {
+                auto* ctx = static_cast<NcCalCtx*>(u);
+                if (ctx->cal) ctx->cal->record_layer_batch(L_idx, top_ids, nt_in);
+                if (ctx->bal) ctx->bal(L_idx, top_ids, nt_in);
+            };
+            const bool want_cal = (g_pf_cal != nullptr || g_pf_bal_tap != nullptr);
+            const int rc = gx::nemochonk::nc_prefill_run_at(
+                E, ids, n, pos0, g_nlayers, ms, want_cal ? nc_cal_tramp : nullptr, &cctx);
+            if (rc == 0 && pos0 >= 0 && (int)E.hist.size() != pos0 + n) {
+                E.hist.resize((size_t)pos0);
+                for (int i = 0; i < n; ++i) E.hist.push_back(ids[i]);
+            }
+            return rc;
+        }
+        if (!ids || !E.tok_emb.p || !E.c[0].bs.mixed || !E.c[0].bs.R) return 2;
+        const double t0 = pf_now();
+        // Tap-capturing fallback for 5-tap DFlash-2 on NemoChonk (zero Qwen4 PfRun alloc)
+        const int bs_cap = (E.c[0].bs.maxt > 0) ? E.c[0].bs.maxt : gx::tp2::kMaxT;
+        const int nc_cap = std::max(1, gx::nemochonk::nc_ctx(0).h_dev.max_t);
+        const int max_tile = std::max(1, std::min(nc_cap, std::min(bs_cap, gx::tp2::kArMaxT)));
+        const int64_t rb = gx::row_bytes(E.tok_emb.type, kE);
+        const int64_t n_vocab = (E.tok_emb.ne1 > 0) ? E.tok_emb.ne1 : (int64_t)Spec::kVocab;
+
+        // Pinned host staging buffer + per-rank H2D events (GUARDRAILS §1.9, zero tile-reuse race)
+        float* emb_pin = nullptr;
+        GXH(hipHostMalloc((void**)&emb_pin, (size_t)max_tile * (size_t)kE * sizeof(float),
+                          hipHostMallocPortable));
+        hipEvent_t h2d_ev[2] = {nullptr, nullptr};
+        bool h2d_busy[2] = {false, false};
+        for (int r = 0; r < Spec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipEventCreateWithFlags(&h2d_ev[r], hipEventDisableTiming));
+        }
+
+        constexpr int kE2 = kE / 2;
+
+        for (int off = 0; off < n; off += max_tile) {
+            const int nt = std::min(max_tile, n - off);
+            const int c_pos0 = pos0 + off;
+            // Ensure prior tile's H2D copy finished before refilling emb_pin
+            for (int r = 0; r < Spec::kTP; ++r) {
+                if (h2d_busy[r]) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    GXH(hipEventSynchronize(h2d_ev[r]));
+                    h2d_busy[r] = false;
+                }
+            }
+            for (int t = 0; t < nt; ++t) {
+                int64_t tok = ids[off + t];
+                if (n_vocab > 0 && (tok < 0 || tok >= n_vocab)) {
+                    tok = ((tok % n_vocab) + n_vocab) % n_vocab;
+                }
+                gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb,
+                                emb_pin + (size_t)t * (size_t)kE, kE);
+            }
+            // Upload embeddings to bs.mixed and expand into WideResidual3 R[nt][3][3072] on each rank
+            for (int r = 0; r < Spec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipMemcpyAsync(E.c[r].bs.mixed, emb_pin,
+                                   (size_t)nt * (size_t)kE * sizeof(float),
+                                   hipMemcpyHostToDevice, E.st[r]));
+                GXH(hipEventRecord(h2d_ev[r], E.st[r]));
+                h2d_busy[r] = true;
+                gx::nemochonk::nc_prefill_expand_init(E.c[r].bs.mixed, nt, E.c[r].bs.R, E.st[r]);
+            }
+
+            const int tap_a = want_tap ? std::max(c_pos0, g_pf_df2_tap.start) : 0;
+            const int tap_b = want_tap ? std::min(c_pos0 + nt, g_pf_df2_tap.start + g_pf_df2_tap.cap) : 0;
+            const int tap_n = (tap_b > tap_a) ? (tap_b - tap_a) : 0;
+
+            for (int L = 0; L < Spec::kLayers; ++L) {
+                // Capture pre-block DFlash-2 / DFly2 tap at entry L (Card-0, 0 extra VRAM)
+                if (tap_n > 0) {
+                    for (int ti = 0; ti < g_pf_df2_tap.n_taps; ++ti) {
+                        if (g_pf_df2_tap.entry[ti] == L) {
+                            GXH(hipSetDevice(E.c[0].dev));
+                            gx::hc4::k_wide_res3_head<Spec::kEmbd><<<dim3(nt), dim3(256), 0, E.st[0]>>>(
+                                E.c[0].bs.R, gx::nemochonk::nc_ctx(0).h_layers[L].hc_attn_r,
+                                nullptr, gx::nemochonk::kRmsEps, nt, E.c[0].bs.mixed);
+                            k_pfc_df2_tap_mixed_f16<<<dim3((kE2 + 255) / 256, (unsigned)tap_n), 256, 0, E.st[0]>>>(
+                                E.c[0].bs.mixed, g_pf_df2_tap.dst,
+                                tap_a - c_pos0, tap_n, tap_a - g_pf_df2_tap.start,
+                                g_pf_df2_tap.n_taps, ti);
+                            break;
+                        }
+                    }
+                }
+                bool need_ar0 = false;
+                for (int r = 0; r < Spec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    need_ar0 = gx::nemochonk::nc_prefill_layer_phase_tile(
+                        r, L, 0, nt, c_pos0,
+                        E.c[r].bs.R, E.c[r].bs.mixed, E.c[r].bs.block_out, E.st[r]);
+                }
+                if (need_ar0 && Spec::kTP > 1) {
+                    for (int r = 0; r < Spec::kTP; ++r) {
+                        GXH(hipSetDevice(E.c[r].dev));
+                        gx::tp2::Args P_ar = E.c[r].P;
+                        P_ar.block_out = E.c[r].bs.block_out;
+                        gx::tp2::tp2_ar_b(P_ar, nt, E.st[r], nullptr);
+                    }
+                }
+                bool need_ar1 = false;
+                for (int r = 0; r < Spec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    need_ar1 = gx::nemochonk::nc_prefill_layer_phase_tile(
+                        r, L, 1, nt, c_pos0,
+                        E.c[r].bs.R, E.c[r].bs.mixed, E.c[r].bs.block_out, E.st[r]);
+                }
+                if (need_ar1 && Spec::kTP > 1) {
+                    for (int r = 0; r < Spec::kTP; ++r) {
+                        GXH(hipSetDevice(E.c[r].dev));
+                        gx::tp2::Args P_ar = E.c[r].P;
+                        P_ar.block_out = E.c[r].bs.block_out;
+                        gx::tp2::tp2_ar_b(P_ar, nt, E.st[r], nullptr);
+                    }
+                }
+                for (int r = 0; r < Spec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    (void)gx::nemochonk::nc_prefill_layer_phase_tile(
+                        r, L, 2, nt, c_pos0,
+                        E.c[r].bs.R, E.c[r].bs.mixed, E.c[r].bs.block_out, E.st[r]);
+                }
+            }
+            // Capture post-L39 (`entry == Spec::kLayers == 40`) 5-tap DFlash-2 residual tap
+            if (tap_n > 0) {
+                for (int ti = 0; ti < g_pf_df2_tap.n_taps; ++ti) {
+                    if (g_pf_df2_tap.entry[ti] == Spec::kLayers) {
+                        GXH(hipSetDevice(E.c[0].dev));
+                        gx::hc4::k_wide_res3_head<Spec::kEmbd><<<dim3(nt), dim3(256), 0, E.st[0]>>>(
+                            E.c[0].bs.R, gx::nemochonk::nc_ctx(0).h_dev.hc_head_read,
+                            nullptr, gx::nemochonk::kRmsEps, nt, E.c[0].bs.mixed);
+                        k_pfc_df2_tap_mixed_f16<<<dim3((kE2 + 255) / 256, (unsigned)tap_n), 256, 0, E.st[0]>>>(
+                            E.c[0].bs.mixed, g_pf_df2_tap.dst,
+                            tap_a - c_pos0, tap_n, tap_a - g_pf_df2_tap.start,
+                            g_pf_df2_tap.n_taps, ti);
+                        break;
+                    }
+                }
+            }
+            // Preserve final token residual in E.c[r].P.R for post-prefill head / logit inspection
+            if (off + nt == n) {
+                for (int r = 0; r < Spec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    GXH(hipMemcpyAsync(E.c[r].P.R,
+                                       E.c[r].bs.R + (size_t)(nt - 1) * (size_t)kDh,
+                                       (size_t)kDh * sizeof(float),
+                                       hipMemcpyDeviceToDevice, E.st[r]));
+                }
+            }
+        }
+        for (int r = 0; r < Spec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipStreamSynchronize(E.st[r]));
+            if (h2d_ev[r]) GXH(hipEventDestroy(h2d_ev[r]));
+        }
+        if (emb_pin) GXH(hipHostFree(emb_pin));
+        if (pos0 >= 0) {
+            E.hist.resize((size_t)pos0);
+            for (int i = 0; i < n; ++i) E.hist.push_back(ids[i]);
+        }
+        set_pos(E, pos0 + n);
+        if (ms) *ms = (pf_now() - t0) * 1000.0;
+        return 0;
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)chunk; (void)vis_view;
+        if (n <= 0) { if (ms) *ms = 0.0; return 0; }
+        if (!ids || !E.tok_emb.p || !E.c[0].bs.mixed || !E.c[0].bs.R) return 2;
+        const double t0 = pf_now();
+        // 40L CED prefill: L0..20 run all tokens, CED prunes to trailing SWA(128) after L20, L21..39 run n_kept!
+        const int bs_cap = (E.c[0].bs.maxt > 0) ? E.c[0].bs.maxt : gx::tp2::kMaxT;
+        const int ds_cap = std::max(1, gx::dsv41::g_dsv41_host[0].max_t);
+        const int max_tile = std::max(1, std::min(ds_cap, std::min(bs_cap, gx::tp2::kArMaxT)));
+        const int64_t rb = gx::row_bytes(E.tok_emb.type, kE);
+        const int64_t n_vocab = (E.tok_emb.ne1 > 0) ? E.tok_emb.ne1 : (int64_t)Spec::kVocab;
+
+        float* emb_pin = nullptr;
+        GXH(hipHostMalloc((void**)&emb_pin, (size_t)max_tile * (size_t)kE * sizeof(float),
+                          hipHostMallocPortable));
+        hipEvent_t h2d_ev[2] = {nullptr, nullptr};
+        bool h2d_busy[2] = {false, false};
+        for (int r = 0; r < Spec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipEventCreateWithFlags(&h2d_ev[r], hipEventDisableTiming));
+        }
+
+        for (int off = 0; off < n; off += max_tile) {
+            const int nt = std::min(max_tile, n - off);
+            const int c_pos0 = pos0 + off;
+            for (int r = 0; r < Spec::kTP; ++r) {
+                if (h2d_busy[r]) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    GXH(hipEventSynchronize(h2d_ev[r]));
+                    h2d_busy[r] = false;
+                }
+            }
+            for (int t = 0; t < nt; ++t) {
+                int64_t tok = ids[off + t];
+                if (n_vocab > 0 && (tok < 0 || tok >= n_vocab)) {
+                    tok = ((tok % n_vocab) + n_vocab) % n_vocab;
+                }
+                gx::dequant_row(E.tok_emb.type, E.tok_emb.p + tok * rb,
+                                emb_pin + (size_t)t * (size_t)kE, kE);
+            }
+            // Upload embeddings to bs.mixed and expand 4-stream HC into bs.R[nt][4][kE]
+            for (int r = 0; r < Spec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipMemcpyAsync(E.c[r].bs.mixed, emb_pin,
+                                   (size_t)nt * (size_t)kE * sizeof(float),
+                                   hipMemcpyHostToDevice, E.st[r]));
+                GXH(hipEventRecord(h2d_ev[r], E.st[r]));
+                h2d_busy[r] = true;
+                gx::hc4::k_hc4_expand_init<Spec::kEmbd><<<dim3((Spec::kEmbd / 4 + 255) / 256, nt), dim3(256), 0, E.st[r]>>>(
+                    E.c[r].bs.mixed, nt, E.c[r].bs.R);
+            }
+            for (int L = 0; L < Spec::kLayers; ++L) {
+                for (int r = 0; r < Spec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    (void)gx::dsv41::dsv41_forward_phase(
+                        r, L, 0, nt, c_pos0,
+                        E.c[r].bs.R, E.c[r].bs.mixed, E.c[r].bs.block_out, E.st[r]);
+                }
+                if constexpr (Spec::kTP > 1) {
+                    for (int r = 0; r < Spec::kTP; ++r) {
+                        GXH(hipSetDevice(E.c[r].dev));
+                        gx::tp2::Args P_ar = E.c[r].P;
+                        P_ar.block_out = E.c[r].bs.block_out;
+                        gx::tp2::tp2_ar_b(P_ar, nt, E.st[r], nullptr);
+                    }
+                }
+                for (int r = 0; r < Spec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    (void)gx::dsv41::dsv41_forward_phase(
+                        r, L, 1, nt, c_pos0,
+                        E.c[r].bs.R, E.c[r].bs.mixed, E.c[r].bs.block_out, E.st[r]);
+                }
+                if constexpr (Spec::kTP > 1) {
+                    for (int r = 0; r < Spec::kTP; ++r) {
+                        GXH(hipSetDevice(E.c[r].dev));
+                        gx::tp2::Args P_ar = E.c[r].P;
+                        P_ar.block_out = E.c[r].bs.block_out;
+                        gx::tp2::tp2_ar_b(P_ar, nt, E.st[r], nullptr);
+                    }
+                }
+            }
+            if (off + nt == n) {
+                for (int r = 0; r < Spec::kTP; ++r) {
+                    GXH(hipSetDevice(E.c[r].dev));
+                    GXH(hipMemcpyAsync(E.c[r].P.R,
+                                       E.c[r].bs.R + (size_t)(nt - 1) * (size_t)kDh,
+                                       (size_t)kDh * sizeof(float),
+                                       hipMemcpyDeviceToDevice, E.st[r]));
+                }
+            }
+        }
+        for (int r = 0; r < Spec::kTP; ++r) {
+            GXH(hipSetDevice(E.c[r].dev));
+            GXH(hipStreamSynchronize(E.st[r]));
+            if (h2d_ev[r]) GXH(hipEventDestroy(h2d_ev[r]));
+        }
+        if (emb_pin) GXH(hipHostFree(emb_pin));
+        if (pos0 >= 0) {
+            E.hist.resize((size_t)pos0);
+            for (int i = 0; i < n; ++i) E.hist.push_back(ids[i]);
+        }
+        set_pos(E, pos0 + n);
+        if (ms) *ms = (pf_now() - t0) * 1000.0;
+        return 0;
+    } else {
     if (n <= 0) {
         if (ms) *ms = 0.0;
         return 0;
@@ -8466,6 +9543,57 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
             std::printf("prefill: WMMA chunk allocation failed\n");
             return 3;
         }
+    }
+    // v0.3.5: RAII M-RoPE prefill state setup (0 B allocated on text-only runs).
+    struct PfMropeGuard {
+        PfRun& R;
+        ~PfMropeGuard() {
+            R.mrope_active = false;
+            R.mrope_pos3d_base = 0;
+            R.mrope_n_pos3d = 0;
+            R.mrope_prev_delta = 0;
+            R.mrope_prev_open = gx::vis::kInactiveOpenGrp;
+        }
+    } mrope_guard{R};
+    R.mrope_active = false;
+    R.mrope_pos3d_base = 0;
+    R.mrope_n_pos3d = 0;
+    R.mrope_prev_delta = 0;
+    R.mrope_prev_open = gx::vis::kInactiveOpenGrp;
+    if (vis_view != nullptr && vis_view->needs_mrope()) {
+        R.mrope_prev_delta = vis_view->prev_delta;
+        R.mrope_prev_open = vis_view->prev_open;
+        if (vis_view->pos3d != nullptr && vis_view->n_pos3d > 0) {
+            const size_t pbytes = (size_t)vis_view->n_pos3d * sizeof(gx::vis::MropePos3D);
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                if (R.d_pos3d_cap[r] < vis_view->n_pos3d) {
+                    if (R.d_pos3d[r]) {
+                        GXH(hipStreamSynchronize(E.st[r]));
+                        (void)hipFree(R.d_pos3d[r]);
+                        R.d_pos3d[r] = nullptr;
+                        R.d_pos3d_cap[r] = 0;
+                    }
+                    // Round up to 4096-token granularity (48 KiB) for 0 hipMalloc/hipFree across CUA turns.
+                    const int new_cap = std::max(4096, (vis_view->n_pos3d + 4095) & ~4095);
+                    const size_t alloc_bytes = (size_t)new_cap * sizeof(gx::vis::MropePos3D);
+                    if (hipMalloc((void**)&R.d_pos3d[r], alloc_bytes) != hipSuccess) {
+                        std::printf("prefill: d_pos3d allocation failed (%d tokens)\n", new_cap);
+                        return 3;
+                    }
+                    R.d_pos3d_cap[r] = new_cap;
+                }
+                GXH(hipMemcpyAsync(R.d_pos3d[r], vis_view->pos3d, pbytes,
+                                   hipMemcpyHostToDevice, E.st[r]));
+            }
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipStreamSynchronize(E.st[r]));
+            }
+            R.mrope_pos3d_base = vis_view->pos3d_base;
+            R.mrope_n_pos3d = vis_view->n_pos3d;
+        }
+        R.mrope_active = true;
     }
     {
         const size_t ebytes = (size_t)gx::ActiveSpec::kLayers * (size_t)kLocE * sizeof(uint32_t);
@@ -8534,8 +9662,9 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
                 }
                 float* dhs = wsl ? R.Lm.hs_win2 : R.Lm.hs_win;
                 float* dhp = wsl ? R.Lm.hp_win2 : R.Lm.hp_win;
-                lm_filler = std::thread([&E, &R, ids, off, cnt, bh0, dhs, dhp, &lm_fill_bad]() {
-                    if (!pf_fill_host(E, R, ids + off, cnt, 0, bh0 + off, dhs, dhp))
+                lm_filler = std::thread([&E, &R, ids, off, cnt, bh0, dhs, dhp, vis_view, pos0, &lm_fill_bad]() {
+                    if (!pf_fill_host(E, R, ids + off, cnt, 0, bh0 + off, dhs, dhp,
+                                      /*do_hs=*/true, /*do_hp=*/true, vis_view, pos0 + off))
                         lm_fill_bad.store(true, std::memory_order_release);
                 });
             };
@@ -8557,13 +9686,13 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
                 if (w0_hp_async) {
                     const int woff0 = w0;
                     const int w1_cnt0 = (woff0 < n) ? ((n - woff0 < lm_W) ? (n - woff0) : lm_W) : 0;
-                    lm_filler = std::thread([&E, &R, ids, w0, bh0, woff0, w1_cnt0, &w0_hp_ready, &lm_fill_bad]() {
+                    lm_filler = std::thread([&E, &R, ids, w0, bh0, woff0, w1_cnt0, vis_view, pos0, &w0_hp_ready, &lm_fill_bad]() {
                         constexpr int kQ = 4096;
                         for (int q = 0; q < w0; q += kQ) {
                             const int qn = (w0 - q < kQ) ? (w0 - q) : kQ;
                             if (!pf_fill_host(E, R, ids + q, qn, 0, bh0 + q,
                                               nullptr, R.Lm.hp_win + (size_t)q * kE,
-                                              /*do_hs=*/false, /*do_hp=*/true)) {
+                                              /*do_hs=*/false, /*do_hp=*/true, nullptr, pos0 + q)) {
                                 lm_fill_bad.store(true, std::memory_order_release);
                                 return;
                             }
@@ -8571,7 +9700,8 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
                         }
                         if (w1_cnt0 > 0) {
                             if (!pf_fill_host(E, R, ids + woff0, w1_cnt0, 0, bh0 + woff0,
-                                              R.Lm.hs_win2, R.Lm.hp_win2, /*do_hs=*/true, /*do_hp=*/true)) {
+                                              R.Lm.hs_win2, R.Lm.hp_win2, /*do_hs=*/true, /*do_hp=*/true,
+                                              vis_view, pos0 + woff0)) {
                                 lm_fill_bad.store(true, std::memory_order_release);
                             }
                         }
@@ -8579,7 +9709,7 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
                 }
                 const double tf0 = pf_now();
                 if (!pf_fill_host(E, R, ids, target_w0, 0, bh0, R.Lm.hs_win, R.Lm.hp_win,
-                                  /*do_hs=*/true, /*do_hp=*/!use_ovl_hp)) {
+                                  /*do_hs=*/true, /*do_hp=*/!use_ovl_hp, vis_view, pos0)) {
                     std::printf("prefill: LM window-0 host fill failed\n");
                     return 4;
                 }
@@ -8599,14 +9729,14 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
                 }
                 if (!pf_lm_run(E, R, ids, w0, Ccap, pos0, R.Lm.hs_win, R.Lm.hp_win, 0,
                                w0_hp_async ? &w0_hp_ready : nullptr,
-                               w0_hp_async ? &lm_fill_bad : nullptr)) {
+                               w0_hp_async ? &lm_fill_bad : nullptr, vis_view)) {
                     std::printf("prefill: LM window-0 failed\n");
                     return 4;
                 }
                 h2d_pending[0] = true;
             } else {
                 if (woff < n) start_win_fill(woff, win_sz(woff), wslot);
-                if (!pf_chunk_one(E, R, ids, w0, pos0, 0)) {
+                if (!pf_chunk_one(E, R, ids, w0, pos0, 0, vis_view)) {
                     std::printf("prefill: LM window-0 chunk failed\n");
                     return 4;
                 }
@@ -8628,7 +9758,8 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
                 }
                 float* cur_hs = wslot ? R.Lm.hs_win2 : R.Lm.hs_win;
                 float* cur_hp = wslot ? R.Lm.hp_win2 : R.Lm.hp_win;
-                if (!pf_lm_run(E, R, ids + woff, wcnt, Ccap, pos0 + woff, cur_hs, cur_hp, wslot)) {
+                if (!pf_lm_run(E, R, ids + woff, wcnt, Ccap, pos0 + woff, cur_hs, cur_hp, wslot,
+                               nullptr, nullptr, vis_view)) {
                     std::printf("prefill: layer-major window failed at pos %d\n", pos0 + woff);
                     return 4;
                 }
@@ -8649,7 +9780,8 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
                     h2d_pending0 = false;
                 }
                 const int wcnt = (n - woff < lm_W) ? (n - woff) : lm_W;
-                if (!pf_lm_run(E, R, ids + woff, wcnt, Ccap, pos0 + woff, nullptr, nullptr, 0)) {
+                if (!pf_lm_run(E, R, ids + woff, wcnt, Ccap, pos0 + woff, nullptr, nullptr, 0,
+                               nullptr, nullptr, vis_view)) {
                     std::printf("prefill: layer-major window failed at pos %d\n", pos0 + woff);
                     return 4;
                 }
@@ -8670,16 +9802,17 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
         for (int t = 0; t < nt; ++t) E.hist.push_back(tk[t]);
         return (int64_t)E.hist.size() - nt;
     };
-    auto fill_sync = [&](const int64_t* tk, int nt, int sl) {
+    auto fill_sync = [&](const int64_t* tk, int nt, int sl, int32_t chunk_pos) {
         const int64_t bh = push_hist(tk, nt);
         const double tf0 = pf_now();
-        const bool ok = pf_fill_host(E, R, tk, nt, sl, bh);
+        const bool ok = pf_fill_host(E, R, tk, nt, sl, bh, nullptr, nullptr,
+                                     /*do_hs=*/true, /*do_hp=*/true, vis_view, chunk_pos);
         pf_w_set(0, (pf_now() - tf0) * 1000.0);
         return ok;
     };
     {
         const int T0 = (n < Ccap) ? n : Ccap;
-        if (!fill_sync(ids, T0, 0)) {
+        if (!fill_sync(ids, T0, 0, pos0)) {
             std::printf("prefill: host fill failed\n");
             return 4;
         }
@@ -8704,11 +9837,13 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
             const int64_t* tk = ids + (next_pos - pos0);
             const int next_sl = slot ^ 1;
             const int64_t bh = push_hist(tk, Tn);
-            filler = std::thread([&E, &R, tk, Tn, next_sl, bh, &fill_bad]() {
-                if (!pf_fill_host(E, R, tk, Tn, next_sl, bh)) fill_bad.store(true);
+            filler = std::thread([&E, &R, tk, Tn, next_sl, bh, vis_view, next_pos, &fill_bad]() {
+                if (!pf_fill_host(E, R, tk, Tn, next_sl, bh, nullptr, nullptr,
+                                  /*do_hs=*/true, /*do_hp=*/true, vis_view, next_pos))
+                    fill_bad.store(true);
             });
         }
-        if (!pf_chunk_one(E, R, ids + (pos - pos0), T, pos, slot)) {
+        if (!pf_chunk_one(E, R, ids + (pos - pos0), T, pos, slot, vis_view)) {
             std::printf("prefill: chunk failed at pos %d (T %d)\n", pos, T);
             return 4;
         }
@@ -8724,7 +9859,7 @@ static int pf_chunk_run_at(Engine& E, const int64_t* ids, int n, int chunk, int 
             } else {
                 const int Tn = (pos0 + n - pos) < Ccap ? (pos0 + n - pos) : Ccap;
                 const int64_t* tk = ids + (pos - pos0);
-                if (!fill_sync(tk, Tn, 0)) {
+                if (!fill_sync(tk, Tn, 0, pos)) {
                     std::printf("prefill: host fill failed\n");
                     return 4;
                 }
@@ -8805,17 +9940,94 @@ lm_done:
     if (pos0 > 0) std::printf(" from %d", pos0);
     std::printf("\n");
     return 0;
+    }  // else (!kNemoChonk95B)
 }
 
-static int pf_chunk_run(Engine& E, const int64_t* ids, int n, int chunk, double* ms) {
-    return pf_chunk_run_at(E, ids, n, chunk, 0, ms);
+static int pf_chunk_run(Engine& E, const int64_t* ids, int n, int chunk, double* ms,
+                        const gx::vis::VisPrefillView* vis_view = nullptr) {
+    return pf_chunk_run_at(E, ids, n, chunk, 0, ms, vis_view);
+}
+
+// v0.5.5 Track P1: --pf-loan-selftest (verifies borrowed-slot SDMA restore via FNV-1a + LT table guard).
+static int pf_loan_selftest(Engine& E, void* const pool_vram[2], const int nres_l[2][64],
+                            const int64_t vram_off[2][64], const int64_t stride[2][64], int nlayers) {
+    if (!g_pfr || !g_pfr->ready) {
+        std::printf("pf-loan-selftest: PfRun not initialized; allocating C=2048\n");
+        if (!g_pfr) g_pfr = new PfRun{};
+        if (!pf_run_alloc(*g_pfr, E, 2048)) return 2;
+    }
+    PfRun& R = *g_pfr;
+    gx::v055::loan::LoanPlan plans[2];
+    gx::v055::loan::HipPoolLoanTarget tgt{};
+    const int req_slots = gx::v055::loan::pf_loan_env_slots();
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        tgt.dev[r]           = E.c[r].dev;
+        tgt.vram_base[r]     = static_cast<uint8_t*>(pool_vram[r]);
+        tgt.dma_st[r]        = R.dma_st[r] ? R.dma_st[r] : E.st[r];
+        tgt.dma_pin[r][0]    = static_cast<uint8_t*>(R.dma_pin[r][0]);
+        tgt.dma_pin[r][1]    = static_cast<uint8_t*>(R.dma_pin[r][1]);
+        tgt.dma_pin_bytes[r] = R.dma_pin_bytes[r];
+        std::vector<gx::v055::loan::LayerPoolSlice> slices;
+        for (int L = 0; L < nlayers && L < 64; ++L) {
+            if (nres_l[r][L] <= 0 || stride[r][L] <= 0) continue;
+            gx::v055::loan::LayerPoolSlice ls;
+            ls.layer = L;
+            ls.n_res_slots = nres_l[r][L];
+            ls.vram_base_off = static_cast<uint64_t>(vram_off[r][L]);
+            ls.slot_stride = static_cast<size_t>(stride[r][L]);
+            slices.push_back(std::move(ls));
+        }
+        plans[r] = gx::v055::loan::build_tail_loan_plan(r, slices, req_slots);
+    }
+    // Temporary pinned bounce ONLY if PfRun had no cold-expert R.dma_pin (freed before exit).
+    void* tmp_pin[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        if (!tgt.dma_pin[r][0] && plans[r].borrowed_slots > 0 && plans[r].max_slot_stride > 0) {
+            const size_t pb = std::max<size_t>(4096u, plans[r].max_slot_stride);
+            GXH(hipSetDevice(E.c[r].dev));
+            for (int s = 0; s < 2; ++s) {
+                GXH(hipHostMalloc(&tmp_pin[r][s], pb, hipHostMallocDefault));
+                tgt.dma_pin[r][s] = static_cast<uint8_t*>(tmp_pin[r][s]);
+            }
+            tgt.dma_pin_bytes[r] = pb;
+        }
+    }
+    int rc = 0;
+    {
+        gx::v055::loan::PfLoanSession sess;
+        const auto ops = gx::v055::loan::make_hip_loan_ops(tgt);
+        gx::v055::loan::LoanRestoreGuard guard(&sess, true);
+        if (!sess.begin_borrow(gx::ActiveSpec::kTP, plans, ops, true)) {
+            std::printf("pf-loan-selftest: FAIL begin_borrow\n");
+            rc = 3;
+        } else if (!guard.restore_now()) {
+            std::printf("pf-loan-selftest: FAIL FNV-1a restore mismatch (ok=%llu bad=%llu)\n",
+                        (unsigned long long)sess.stats().fnv_verified_ok,
+                        (unsigned long long)sess.stats().fnv_verified_bad);
+            rc = 4;
+        } else {
+            std::printf("pf-loan-selftest: PASS (slots=%d/%d, fnv_ok=%llu, fnv_bad=%llu, perm_pin=0 B, new_st=0)\n",
+                        plans[0].borrowed_slots, (gx::ActiveSpec::kTP > 1) ? plans[1].borrowed_slots : 0,
+                        (unsigned long long)sess.stats().fnv_verified_ok,
+                        (unsigned long long)sess.stats().fnv_verified_bad);
+        }
+    }
+    for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+        for (int s = 0; s < 2; ++s) {
+            if (tmp_pin[r][s]) (void)hipHostFree(tmp_pin[r][s]);
+        }
+    }
+    return rc;
 }
 
 }  // namespace pfch
 
+using pfch::pf_fill_vis_borrow_info;
+using pfch::pf_vis_copy_stream;
+
 // entry point used by the test driver (declared before prefill_chunked_timed)
 static int pf_chunk_run(Engine& E, const int64_t* ids, int n, int chunk, double* ms) {
-    return pfch::pf_chunk_run(E, ids, n, chunk, ms);
+    return pfch::pf_chunk_run(E, ids, n, chunk, ms, nullptr);
 }
 
 namespace pfch {
@@ -9106,3 +10318,4 @@ static int pf_stage_test(Engine& E, int reps) {
 static int pf_stage_test(Engine& E, int reps) { return pfch::pf_stage_test(E, reps); }
 
 }  // namespace prefill
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41

@@ -31,6 +31,8 @@ struct TypeInfo {
     uint32_t    block_bytes;
 };
 
+static constexpr uint32_t GGML_TYPE_MXFP4 = 39;
+
 inline const TypeInfo* type_info(uint32_t t) {
     static const TypeInfo k[] = {
         // id, name, elems per block, bytes per block
@@ -51,8 +53,11 @@ inline const TypeInfo* type_info(uint32_t t) {
     if (t == 0) return &table[0];
     if (t < sizeof(table) / sizeof(table[0])) {
         const TypeInfo& v = table[t];
-        return v.name != nullptr ? &v : nullptr;
+        return (v.name != nullptr && v.block_elems != 0) ? &v : nullptr;
     }
+    // MXFP4 is GGML type id 39 (32 elements / 17 bytes: 1B UE8M0 exponent + 16B packed E2M1 nibbles).
+    static const TypeInfo mxfp4 = {"MXFP4", 32, 17};
+    if (t == GGML_TYPE_MXFP4) return &mxfp4;
     // Q2_0 is non-standard (this checkpoint family's own 2.25 bpw type) and sits at id 42.
     static const TypeInfo q2_0 = {"Q2_0", 256, 72};
     if (t == 42) return &q2_0;
@@ -108,6 +113,26 @@ class GgufFile {
     double get_f64(const std::string& k, double dflt = 0) const {
         const GgufValue* v = find(k);
         return v == nullptr ? dflt : (v->kind == GgufValue::kF32 || v->kind == GgufValue::kF64 ? v->f : (double)v->u);
+    }
+    std::string get_str(const std::string& k, const std::string& dflt = "") const {
+        const GgufValue* v = find(k);
+        return (v != nullptr && v->kind == GgufValue::kString) ? v->s : dflt;
+    }
+    bool get_i64_array(const std::string& k, std::vector<int64_t>& out) const {
+        const GgufValue* v = find(k);
+        if (v == nullptr || v->kind != GgufValue::kArray) return false;
+        out.clear();
+        out.reserve(v->arr.size());
+        for (const auto& elem : v->arr) {
+            out.push_back((elem.kind == GgufValue::kF32 || elem.kind == GgufValue::kF64)
+                              ? (int64_t)elem.f
+                              : (int64_t)elem.u);
+        }
+        return true;
+    }
+    size_t get_array_len(const std::string& k) const {
+        const GgufValue* v = find(k);
+        return (v != nullptr && v->kind == GgufValue::kArray) ? v->arr.size() : 0u;
     }
 
     bool parse(std::string& err) {
@@ -212,6 +237,135 @@ class GgufFile {
     }
     static bool bad(std::string& err) { err = "truncated GGUF metadata"; return false; }
 };
+
+// Parsed Mistral 5 Nano (`general.architecture == "nemochonk"`) GGUF metadata summary.
+struct NemoChonkGgufMeta {
+    std::string arch;
+    std::string tokenizer_pre;
+    std::string router_bias_space = "score";
+    int64_t     block_count       = 0;
+    int64_t     embedding_length  = 0;
+    int64_t     expert_count      = 0;
+    int64_t     moe_latent_size   = 0;
+    int64_t     vocab_size        = 0;
+    double      expert_weights_scale = 3.16;
+    double      rms_eps           = 1e-5;
+    double      layer_norm_eps    = 1e-6;
+    std::vector<int64_t> head_count_kv;
+    std::vector<int64_t> feed_forward_length;
+    std::vector<int64_t> expert_feed_forward_length;
+};
+
+inline bool parse_nemochonk_gguf_meta(const GgufFile& g, NemoChonkGgufMeta& out, std::string& err) {
+    out = NemoChonkGgufMeta{};
+    out.arch = g.get_str("general.architecture", "");
+    if (out.arch != "nemochonk") {
+        err = "expected general.architecture=nemochonk, got '" + out.arch + "'";
+        return false;
+    }
+    out.tokenizer_pre        = g.get_str("tokenizer.ggml.pre", "tekken-num3");
+    out.router_bias_space    = g.get_str("nemochonk.router_bias_space", "score");
+    out.block_count          = g.get_i64("nemochonk.block_count", 40);
+    out.embedding_length     = g.get_i64("nemochonk.embedding_length", 3072);
+    out.expert_count         = g.get_i64("nemochonk.expert_count", 512);
+    out.moe_latent_size      = g.get_i64("nemochonk.moe_latent_size", 768);
+    out.expert_weights_scale = g.get_f64("nemochonk.expert_weights_scale", 3.16);
+    out.rms_eps              = g.get_f64("nemochonk.attention.layer_norm_rms_epsilon", 1e-5);
+    out.layer_norm_eps       = g.get_f64("nemochonk.attention.layer_norm_epsilon", 1e-6);
+    out.vocab_size           = (int64_t)g.get_array_len("tokenizer.ggml.tokens");
+    if (out.vocab_size <= 0) {
+        for (const auto& t : g.tensors) {
+            if ((t.name == "output.weight" || t.name == "token_embd.weight") && t.dims.size() >= 2) {
+                out.vocab_size = (int64_t)t.dims[1];
+                break;
+            }
+        }
+    }
+    (void)g.get_i64_array("nemochonk.attention.head_count_kv", out.head_count_kv);
+    (void)g.get_i64_array("nemochonk.feed_forward_length", out.feed_forward_length);
+    (void)g.get_i64_array("nemochonk.expert_feed_forward_length", out.expert_feed_forward_length);
+    return true;
+}
+
+// Parsed DeepSeek-V4.1-Flash-1214 (`general.architecture == "deepseek41"`) GGUF metadata summary.
+struct Dsv41GgufMeta {
+    std::string arch;
+    std::string tokenizer_pre;
+    int64_t     block_count                = 40;
+    int64_t     embedding_length           = 5120;
+    int64_t     expert_count               = 384;
+    int64_t     expert_used_count          = 6;
+    int64_t     expert_ffn_length          = 2304;
+    int64_t     shared_ffn_length          = 2304;
+    int64_t     head_count                 = 64;
+    int64_t     head_count_kv              = 1;
+    int64_t     q_lora_rank                = 1280;
+    int64_t     o_groups                   = 8;
+    int64_t     o_lora_rank                = 1024;
+    int64_t     sliding_window             = 128;
+    int64_t     cand_source_layer          = 20;
+    int64_t     cand_topk_blocks           = 2048;
+    int64_t     cand_block_size            = 8;
+    int64_t     vocab_size                 = 129280;
+    double      expert_weights_scale       = 1.5;
+    double      rms_eps                    = 1e-20;
+    double      swiglu_limit               = 10.0;
+    double      rope_freq_base             = 10000.0;
+    double      compress_rope_freq_base    = 160000.0;
+    double      yarn_factor                = 16.0;
+    int64_t     yarn_orig_ctx              = 65536;
+    std::vector<int64_t> kv_source_layers;
+    std::vector<int64_t> idx_source_layers;
+    std::vector<int64_t> compress_ratios;
+    std::vector<int64_t> engram_layers;
+};
+
+inline bool parse_dsv41_gguf_meta(const GgufFile& g, Dsv41GgufMeta& out, std::string& err) {
+    out = Dsv41GgufMeta{};
+    out.arch = g.get_str("general.architecture", "");
+    if (out.arch != "deepseek41") {
+        err = "expected general.architecture=deepseek41, got '" + out.arch + "'";
+        return false;
+    }
+    out.tokenizer_pre           = g.get_str("tokenizer.ggml.pre", "deepseek-v3");
+    out.block_count             = g.get_i64("deepseek41.block_count", 40);
+    out.embedding_length        = g.get_i64("deepseek41.embedding_length", 5120);
+    out.expert_count            = g.get_i64("deepseek41.expert_count", 384);
+    out.expert_used_count       = g.get_i64("deepseek41.expert_used_count", 6);
+    out.expert_ffn_length       = g.get_i64("deepseek41.expert_feed_forward_length", 2304);
+    out.shared_ffn_length       = g.get_i64("deepseek41.expert_shared_feed_forward_length", 2304);
+    out.head_count              = g.get_i64("deepseek41.attention.head_count", 64);
+    out.head_count_kv           = g.get_i64("deepseek41.attention.head_count_kv", 1);
+    out.q_lora_rank             = g.get_i64("deepseek41.attention.q_lora_rank", 1280);
+    out.o_groups                = g.get_i64("deepseek41.attention.o_groups", 8);
+    out.o_lora_rank             = g.get_i64("deepseek41.attention.o_lora_rank", 1024);
+    out.sliding_window          = g.get_i64("deepseek41.attention.sliding_window", 128);
+    out.cand_source_layer       = g.get_i64("deepseek41.indexer.candidate_source_layer", 20);
+    out.cand_topk_blocks        = g.get_i64("deepseek41.indexer.candidate_top_k_blocks", 2048);
+    out.cand_block_size         = g.get_i64("deepseek41.indexer.candidate_block_size", 8);
+    out.expert_weights_scale    = g.get_f64("deepseek41.expert_weights_scale", 1.5);
+    out.rms_eps                 = g.get_f64("deepseek41.attention.layer_norm_rms_epsilon", 1e-20);
+    out.swiglu_limit            = g.get_f64("deepseek41.swiglu_clamp_limit", 10.0);
+    out.rope_freq_base          = g.get_f64("deepseek41.rope.freq_base", 10000.0);
+    out.compress_rope_freq_base = g.get_f64("deepseek41.compress_rope_freq_base", 160000.0);
+    out.yarn_factor             = g.get_f64("deepseek41.rope.scaling.factor", 16.0);
+    out.yarn_orig_ctx           = g.get_i64("deepseek41.rope.scaling.original_context_length", 65536);
+    out.vocab_size              = (int64_t)g.get_array_len("tokenizer.ggml.tokens");
+    if (out.vocab_size <= 0) {
+        for (const auto& t : g.tensors) {
+            if ((t.name == "output.weight" || t.name == "token_embd.weight") && t.dims.size() >= 2) {
+                out.vocab_size = (int64_t)t.dims[1];
+                break;
+            }
+        }
+    }
+    if (out.vocab_size <= 0) out.vocab_size = 129280;
+    (void)g.get_i64_array("deepseek41.kv_source_layers", out.kv_source_layers);
+    (void)g.get_i64_array("deepseek41.indexer.source_layers", out.idx_source_layers);
+    (void)g.get_i64_array("deepseek41.compress_ratios", out.compress_ratios);
+    (void)g.get_i64_array("deepseek41.engram.layer_ids", out.engram_layers);
+    return true;
+}
 
 // ---------------------------------------------------------------------------- Strata .pack index
 struct PackRow {

@@ -14,6 +14,14 @@ BIN=./build/test_tp2_fast
 OUT=/tmp/cg_$$
 mkdir -p "$OUT"
 GGUF="${GX_GATE_GGUF:-}"
+MODEL_ARGS=()
+if [ -n "$GGUF" ]; then
+  MODEL_ARGS=(--model "$GGUF")
+fi
+ORACLE_ARGS=()
+if [ "${GATE_FAST:-0}" != "1" ] && [ -d "oracle/q2_0" ]; then
+  ORACLE_ARGS=(--oracle oracle/q2_0)
+fi
 FAILS=0; NRUN=0; TOTAL=8
 cleanup() { rm -rf "$OUT"; }
 trap cleanup EXIT
@@ -54,14 +62,14 @@ if [ "$BADL" -eq 0 ] && [ "$MISS" -eq 0 ]; then pass "baseline ldd 0 bad refs (G
 # ---- check 1: Q2_0 default-path Gate A/B (GATE_FAST=1 -> --no-oracle) -----
 chk "q2_gate_ab"
 if [ "${GATE_FAST:-0}" = "1" ]; then
-  run "q2_gate_ab" "RESULT: PASS (0 failing gates)" $BIN --mode sdot4 --hc-quant q8 --no-oracle
+  run "q2_gate_ab" "RESULT: PASS (0 failing gates)" $BIN "${MODEL_ARGS[@]}" --mode sdot4 --hc-quant q8 --no-oracle
 else
-  run "q2_gate_ab" "RESULT: PASS (0 failing gates)" $BIN --mode sdot4 --hc-quant q8
+  run "q2_gate_ab" "RESULT: PASS (0 failing gates)" $BIN "${MODEL_ARGS[@]}" "${ORACLE_ARGS[@]}" --mode sdot4 --hc-quant q8
 fi && pass "q2_gate_ab" || fail "q2_gate_ab"
 
 # ---- check 2: Q2_0 default-mode batched T=5 parity -------------------------
 chk "q2_bt5 (default FP16 KV)"
-run "q2_bt5" "=== batch-only: PASS ===" $BIN --mode sdot4 --hc-quant q8 --bt 5 --batch-only \
+run "q2_bt5" "=== batch-only: PASS ===" $BIN "${MODEL_ARGS[@]}" --mode sdot4 --hc-quant q8 --bt 5 --batch-only \
   && pass "q2_bt5" || fail "q2_bt5"
 
 # ---- check 3: native quant selection unit gate -----------------------------
@@ -74,15 +82,15 @@ run "cpu_moe" "PASS (0 failing cases)" $BIN --cpu-moe-selftest && pass "cpu_moe"
 
 # ---- check 5: serve selftest (sampler / prefix reuse / top-k parity) -------
 chk "serve"
-run "serve" "serve selftest rc=0" $BIN --mode sdot4 --hc-quant q8 --serve-selftest && pass "serve" || fail "serve"
+run "serve" "serve selftest rc=0" $BIN "${MODEL_ARGS[@]}" --mode sdot4 --hc-quant q8 --serve-selftest && pass "serve" || fail "serve"
 
 # ---- check 6: NVMe KV store selftest, BOTH arms ---------------------------
 chk "kv_nvme (scalar + indexed)"
 mkdir -p "$OUT/kv0" "$OUT/kv1"
 KOK=1
-run "kv_nvme_scalar" "PASS (0 bad)" $BIN --mode sdot4 --hc-quant q8 --kv int8 --kv-nvme-selftest \
+run "kv_nvme_scalar" "PASS (0 bad)" $BIN "${MODEL_ARGS[@]}" --mode sdot4 --hc-quant q8 --kv int8 --kv-nvme-selftest \
   --kv-cache-dir "$OUT/kv0" || KOK=0
-run "kv_nvme_indexed" "PASS (0 bad)" $BIN --mode sdot4 --hc-quant q8 --kv int8 --qsa-indexer 1 \
+run "kv_nvme_indexed" "PASS (0 bad)" $BIN "${MODEL_ARGS[@]}" --mode sdot4 --hc-quant q8 --kv int8 --qsa-indexer 1 \
   --kv-resident 2048 --max-context 36864 --prefill-chunk 2048 --kv-nvme-selftest \
   --kv-cache-dir "$OUT/kv1" || KOK=0
 [ $KOK -eq 1 ] && pass "kv_nvme both arms 0 bad" || fail "kv_nvme arm(s) failed"
@@ -105,7 +113,7 @@ else
 fi
 for n in 1 2; do
   [ $DOK -eq 1 ] || break
-  "$BIN" --mode sdot4 --hc-quant q8 --kv int8 --qsa-indexer 1 --eval-file "$OUT/p4k.txt" \
+  "$BIN" "${MODEL_ARGS[@]}" --mode sdot4 --hc-quant q8 --kv int8 --qsa-indexer 1 --eval-file "$OUT/p4k.txt" \
          --eval-out "$OUT/p4k_$n.txt" --eval-gen 64 --prefill-chunk 512 > "$OUT/p4k_$n.log" 2>&1 || DOK=0
 done
 if [ $DOK -eq 1 ]; then

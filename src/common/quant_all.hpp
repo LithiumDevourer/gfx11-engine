@@ -16,6 +16,7 @@
 
 #include <cstdint>
 
+#include "iq_tables.hpp"
 #include "quant_blocks.hpp"
 #include "quant_q2_0.hpp"
 
@@ -36,13 +37,19 @@ enum : uint32_t {
     kT_Q5_0 = 6,
     kT_Q5_1 = 7,
     kT_Q8_0 = 8,
+    kT_Q2_K = 10,
     kT_Q3_K = 11,
     kT_Q4_K = 12,
     kT_Q5_K = 13,
     kT_Q6_K = 14,
+    kT_IQ2_XXS = 16,
+    kT_IQ2_XS = 17,
+    kT_IQ1_S = 19,
     kT_IQ4_NL = 20,
     kT_IQ4_XS = 23,
     kT_BF16 = 30,
+    kT_MXFP4 = 39,
+    kT_NVFP4 = 40,
     kT_Q2_0 = 42,
 };
 
@@ -95,6 +102,34 @@ GX_HD inline float f16_to_f32(uint16_t h) {
 }
 /// bfloat16 bits -> f32 (exact: a bf16 is the top half of an f32).
 GX_HD inline float bf16_to_f32(uint16_t b) { return u32_as_f32((uint32_t)b << 16); }
+
+/// OCP UE8M0 biased-127 exponent -> 0.5f * 2^(x - 127), bit-identical to ggml_e8m0_to_fp32_half.
+GX_HD inline float e8m0_to_f32_half(uint8_t x) {
+    const uint32_t bits = (x < 2u) ? (0x00200000u << x) : ((uint32_t)(x - 1u) << 23);
+    return u32_as_f32(bits);
+}
+
+/// Canonical GGML kvalues_mxfp4[16] (doubled OCP E2M1 signed int8 values {-12..+12}).
+GX_HD inline int mxfp4_value(int idx) {
+    switch (idx & 0xF) {
+        case 0:  return 0;
+        case 1:  return 1;
+        case 2:  return 2;
+        case 3:  return 3;
+        case 4:  return 4;
+        case 5:  return 6;
+        case 6:  return 8;
+        case 7:  return 12;
+        case 8:  return 0;
+        case 9:  return -1;
+        case 10: return -2;
+        case 11: return -3;
+        case 12: return -4;
+        case 13: return -6;
+        case 14: return -8;
+        default: return -12;
+    }
+}
 
 /// ggml's kvalues_iq4nl (ggml-common.h:1120), the IQ4_NL/IQ4_XS codebook.
 GX_HD inline int iq4nl_value(int idx) {
@@ -222,6 +257,17 @@ template <> struct QT<kT_IQ4_NL> {
     }
 };
 
+// MXFP4: 32 elements / 17 B (1B UE8M0 + 16B packed E2M1 nibbles; low nibble [0..15], high [16..31])
+template <> struct QT<kT_MXFP4> {
+    static constexpr int kBE = 32, kBB = 17;
+    GX_HD static float elem(const uint8_t* b, int j) {
+        const float d = e8m0_to_f32_half(b[0]);
+        const uint8_t byte = b[1 + (j & 15)];
+        const int idx = (j < 16) ? (int)(byte & 0x0F) : (int)(byte >> 4);
+        return d * (float)mxfp4_value(idx);
+    }
+};
+
 // Q2_0: 64 elements, 2 bits, codes {-1,0,1,2} = (q-1)                     (dequant.cpp:25)
 template <> struct QT<kT_Q2_0> {
     static constexpr int kBE = 64, kBB = 18;
@@ -261,6 +307,97 @@ GX_HD inline void q3k_scales(const uint8_t* scales12, int8_t out[16]) {
     aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
     for (int i = 0; i < 16; ++i) out[i] = (int8_t)((const uint8_t*)aux)[i];
 }
+
+// Q2_K: 256 elements / 84 B: scales[16], qs[64], d(2), dmin(2) (strictly distinct from Q2_0 = 42!)
+template <> struct QT<kT_Q2_K> {
+    static constexpr int kBE = 256, kBB = 84;
+    GX_HD static float elem(const uint8_t* b, int j) {
+        const uint8_t* scales = b;          // [16]
+        const uint8_t* qs     = b + 16;     // [64]
+        const float d    = f16_to_f32(u16_load(b + 80));
+        const float dmin = f16_to_f32(u16_load(b + 82));
+        const int n    = j >> 7;            // 0 or 1
+        const int e    = j & 127;
+        const int jj   = e >> 5;            // 0..3 -> shift 2*jj
+        const int half = (e >> 4) & 1;      // 0 or 1
+        const int l    = e & 15;
+        const uint8_t sc = scales[n * 8 + jj * 2 + half];
+        const float dl = d * (float)(sc & 0x0Fu);
+        const float ml = dmin * (float)(sc >> 4);
+        const int qq = (int)((qs[n * 32 + half * 16 + l] >> (2 * jj)) & 3u);
+        return dl * (float)qq - ml;
+    }
+};
+
+// IQ2_XXS: 256 elements / 66 B: d(2), qs[64] (8 sub-blocks x 8 B: aux0[4] grid ids + aux1[4] scale/signs)
+template <> struct QT<kT_IQ2_XXS> {
+    static constexpr int kBE = 256, kBB = 66;
+    GX_HD static float elem(const uint8_t* b, int j) {
+        const float d = f16_to_f32(u16_load(b));
+        const int ib = j >> 5;
+        const int l  = (j >> 3) & 3;
+        const int k  = j & 7;
+        const uint32_t aux0 = u32_load(b + 2 + 8 * ib);
+        const uint32_t aux1 = u32_load(b + 6 + 8 * ib);
+        const float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+        const uint32_t gidx = (aux0 >> (8 * l)) & 0xFFu;
+        const uint32_t sidx = (aux1 >> (7 * l)) & 127u;
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t g = gxiq::iq2xxs_grid[gidx];
+        const uint8_t sg = gxiq::ksigns_iq2xs[sidx];
+#else
+        const uint64_t g = gx::iq::iq2xxs_grid[gidx];
+        const uint8_t sg = gx::iq::ksigns_iq2xs[sidx];
+#endif
+        const float w = (float)(int)((g >> (8 * k)) & 0xFFull);
+        return db * w * ((sg & (1u << k)) ? -1.0f : 1.0f);
+    }
+};
+
+// IQ2_XS: 256 elements / 74 B: d(2), qs[64] (32 x u16), scales[8]
+template <> struct QT<kT_IQ2_XS> {
+    static constexpr int kBE = 256, kBB = 74;
+    GX_HD static float elem(const uint8_t* b, int j) {
+        const float d = f16_to_f32(u16_load(b));
+        const int ib = j >> 5;
+        const int l  = (j >> 3) & 3;
+        const int k  = j & 7;
+        const uint8_t sc = b[66 + ib];
+        const float dl = d * (0.5f + (float)((l < 2) ? (sc & 0x0Fu) : (sc >> 4))) * 0.25f;
+        const uint16_t q16 = u16_load(b + 2 + 2 * (4 * ib + l));
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t g = gxiq::iq2xs_grid[q16 & 511u];
+        const uint8_t sg = gxiq::ksigns_iq2xs[q16 >> 9];
+#else
+        const uint64_t g = gx::iq::iq2xs_grid[q16 & 511u];
+        const uint8_t sg = gx::iq::ksigns_iq2xs[q16 >> 9];
+#endif
+        const float w = (float)(int)((g >> (8 * k)) & 0xFFull);
+        return dl * w * ((sg & (1u << k)) ? -1.0f : 1.0f);
+    }
+};
+
+// IQ1_S: 256 elements / 50 B: d(2), qs[32], qh[16] (8 x u16)
+template <> struct QT<kT_IQ1_S> {
+    static constexpr int kBE = 256, kBB = 50;
+    GX_HD static float elem(const uint8_t* b, int j) {
+        const float d = f16_to_f32(u16_load(b));
+        const int ib = j >> 5;
+        const int l  = (j >> 3) & 3;
+        const int k  = j & 7;
+        const uint16_t qhi = u16_load(b + 34 + 2 * ib);
+        const float dl = d * (float)(2u * ((qhi >> 12) & 7u) + 1u);
+        const float delta = (qhi & 0x8000u) ? -0.125f : 0.125f;
+        const uint32_t gi = (uint32_t)b[2 + 4 * ib + l] | (((uint32_t)(qhi >> (3 * l)) & 7u) << 8);
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint16_t g16 = gxiq::iq1s_grid16[gi & 2047u];
+#else
+        const uint16_t g16 = gx::iq::iq1s_grid16[gi & 2047u];
+#endif
+        const int gv = (int)((g16 >> (2 * k)) & 3u) - 1;
+        return dl * ((float)gv + delta);
+    }
+};
 
 // Q3_K: 256 elements, hmask[32] qs[64] scales[12] d                       (dequant.cpp:232)
 template <> struct QT<kT_Q3_K> {
@@ -372,6 +509,34 @@ template <> struct QT<kT_IQ4_XS> {
     }
 };
 
+// NVFP4 (GGML_TYPE_NVFP4 = 40): 64 elements, 36 bytes = d[4] (UE4M3) + qs[32] (E2M1 nibbles).
+// Within each 16-elem sub-block s=0..3 (8 bytes qs[8*s .. 8*s+7]): lo nibble = elem 0..7, hi = elem 8..15.
+GX_HD inline float nvfp4_ue4m3_to_f32(uint8_t e) {
+    const uint32_t u    = (uint32_t)e & 0x7Fu;
+    const uint32_t exp  = u >> 3;
+    const uint32_t mant = u & 0x07u;
+    if (exp == 0u) return (float)mant * (1.0f / 512.0f);
+    return u32_as_f32(((exp + 120u) << 23) | (mant << 20));
+}
+GX_HD inline float nvfp4_e2m1_to_f32(uint32_t nib) {
+    static constexpr float kLut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return kLut[nib & 15u];
+}
+template <> struct QT<kT_NVFP4> {
+    static constexpr int kBE = 64, kBB = 36;
+    GX_HD static float elem(const uint8_t* b, int j) {
+        const int sub = j >> 4;
+        const int eo  = j & 15;
+        const float sc = nvfp4_ue4m3_to_f32(b[sub]);
+        const uint8_t byte = b[4 + sub * 8 + (eo & 7)];
+        const uint32_t nib = (eo < 8) ? (uint32_t)(byte & 0x0Fu) : (uint32_t)(byte >> 4);
+        return sc * nvfp4_e2m1_to_f32(nib);
+    }
+};
+
 // ---- row geometry -------------------------------------------------------------------------
 /// Elements per block for a type (0 = unsupported).
 constexpr int q_elems(uint32_t t) {
@@ -385,12 +550,18 @@ constexpr int q_elems(uint32_t t) {
         case kT_Q5_1: return QT<kT_Q5_1>::kBE;
         case kT_Q8_0: return QT<kT_Q8_0>::kBE;
         case kT_IQ4_NL: return QT<kT_IQ4_NL>::kBE;
+        case kT_MXFP4: return QT<kT_MXFP4>::kBE;
         case kT_Q2_0: return QT<kT_Q2_0>::kBE;
+        case kT_Q2_K: return QT<kT_Q2_K>::kBE;
         case kT_Q3_K: return QT<kT_Q3_K>::kBE;
         case kT_Q4_K: return QT<kT_Q4_K>::kBE;
         case kT_Q5_K: return QT<kT_Q5_K>::kBE;
         case kT_Q6_K: return QT<kT_Q6_K>::kBE;
+        case kT_IQ2_XXS: return QT<kT_IQ2_XXS>::kBE;
+        case kT_IQ2_XS: return QT<kT_IQ2_XS>::kBE;
+        case kT_IQ1_S: return QT<kT_IQ1_S>::kBE;
         case kT_IQ4_XS: return QT<kT_IQ4_XS>::kBE;
+        case kT_NVFP4: return QT<kT_NVFP4>::kBE;
         default: return 0;
     }
 }
@@ -407,12 +578,18 @@ constexpr int q_bytes(uint32_t t) {
         case kT_Q5_1: return QT<kT_Q5_1>::kBB;
         case kT_Q8_0: return QT<kT_Q8_0>::kBB;
         case kT_IQ4_NL: return QT<kT_IQ4_NL>::kBB;
+        case kT_MXFP4: return QT<kT_MXFP4>::kBB;
         case kT_Q2_0: return QT<kT_Q2_0>::kBB;
+        case kT_Q2_K: return QT<kT_Q2_K>::kBB;
         case kT_Q3_K: return QT<kT_Q3_K>::kBB;
         case kT_Q4_K: return QT<kT_Q4_K>::kBB;
         case kT_Q5_K: return QT<kT_Q5_K>::kBB;
         case kT_Q6_K: return QT<kT_Q6_K>::kBB;
+        case kT_IQ2_XXS: return QT<kT_IQ2_XXS>::kBB;
+        case kT_IQ2_XS: return QT<kT_IQ2_XS>::kBB;
+        case kT_IQ1_S: return QT<kT_IQ1_S>::kBB;
         case kT_IQ4_XS: return QT<kT_IQ4_XS>::kBB;
+        case kT_NVFP4: return QT<kT_NVFP4>::kBB;
         default: return 0;
     }
 }
@@ -452,12 +629,18 @@ inline bool dequant_row(uint32_t type, const void* src, float* dst, int64_t n) {
         case kT_Q5_1: dq_row_t<kT_Q5_1>(s, dst, n); return true;
         case kT_Q8_0: dq_row_t<kT_Q8_0>(s, dst, n); return true;
         case kT_IQ4_NL: dq_row_t<kT_IQ4_NL>(s, dst, n); return true;
+        case kT_MXFP4: dq_row_t<kT_MXFP4>(s, dst, n); return true;
         case kT_Q2_0: dq_row_t<kT_Q2_0>(s, dst, n); return true;
+        case kT_Q2_K: dq_row_t<kT_Q2_K>(s, dst, n); return true;
         case kT_Q3_K: dq_row_t<kT_Q3_K>(s, dst, n); return true;
         case kT_Q4_K: dq_row_t<kT_Q4_K>(s, dst, n); return true;
         case kT_Q5_K: dq_row_t<kT_Q5_K>(s, dst, n); return true;
         case kT_Q6_K: dq_row_t<kT_Q6_K>(s, dst, n); return true;
+        case kT_IQ2_XXS: dq_row_t<kT_IQ2_XXS>(s, dst, n); return true;
+        case kT_IQ2_XS: dq_row_t<kT_IQ2_XS>(s, dst, n); return true;
+        case kT_IQ1_S: dq_row_t<kT_IQ1_S>(s, dst, n); return true;
         case kT_IQ4_XS: dq_row_t<kT_IQ4_XS>(s, dst, n); return true;
+        case kT_NVFP4: dq_row_t<kT_NVFP4>(s, dst, n); return true;
         default: return false;
     }
 }
@@ -497,12 +680,18 @@ inline bool dot_row_host_abs(uint32_t type, const void* row, const float* x, int
         case kT_Q5_1: *out = dot_row_t<kT_Q5_1>(s, x, n, abs_sum); return true;
         case kT_Q8_0: *out = dot_row_t<kT_Q8_0>(s, x, n, abs_sum); return true;
         case kT_IQ4_NL: *out = dot_row_t<kT_IQ4_NL>(s, x, n, abs_sum); return true;
+        case kT_MXFP4: *out = dot_row_t<kT_MXFP4>(s, x, n, abs_sum); return true;
         case kT_Q2_0: *out = dot_row_t<kT_Q2_0>(s, x, n, abs_sum); return true;
+        case kT_Q2_K: *out = dot_row_t<kT_Q2_K>(s, x, n, abs_sum); return true;
         case kT_Q3_K: *out = dot_row_t<kT_Q3_K>(s, x, n, abs_sum); return true;
         case kT_Q4_K: *out = dot_row_t<kT_Q4_K>(s, x, n, abs_sum); return true;
         case kT_Q5_K: *out = dot_row_t<kT_Q5_K>(s, x, n, abs_sum); return true;
         case kT_Q6_K: *out = dot_row_t<kT_Q6_K>(s, x, n, abs_sum); return true;
+        case kT_IQ2_XXS: *out = dot_row_t<kT_IQ2_XXS>(s, x, n, abs_sum); return true;
+        case kT_IQ2_XS: *out = dot_row_t<kT_IQ2_XS>(s, x, n, abs_sum); return true;
+        case kT_IQ1_S: *out = dot_row_t<kT_IQ1_S>(s, x, n, abs_sum); return true;
         case kT_IQ4_XS: *out = dot_row_t<kT_IQ4_XS>(s, x, n, abs_sum); return true;
+        case kT_NVFP4: *out = dot_row_t<kT_NVFP4>(s, x, n, abs_sum); return true;
         default: return false;
     }
 }
@@ -519,12 +708,18 @@ inline bool dot_row_host(uint32_t type, const void* row, const float* x, int64_t
         case kT_Q5_1: *out = dot_row_t<kT_Q5_1>(s, x, n); return true;
         case kT_Q8_0: *out = dot_row_t<kT_Q8_0>(s, x, n); return true;
         case kT_IQ4_NL: *out = dot_row_t<kT_IQ4_NL>(s, x, n); return true;
+        case kT_MXFP4: *out = dot_row_t<kT_MXFP4>(s, x, n); return true;
         case kT_Q2_0: *out = dot_row_t<kT_Q2_0>(s, x, n); return true;
+        case kT_Q2_K: *out = dot_row_t<kT_Q2_K>(s, x, n); return true;
         case kT_Q3_K: *out = dot_row_t<kT_Q3_K>(s, x, n); return true;
         case kT_Q4_K: *out = dot_row_t<kT_Q4_K>(s, x, n); return true;
         case kT_Q5_K: *out = dot_row_t<kT_Q5_K>(s, x, n); return true;
         case kT_Q6_K: *out = dot_row_t<kT_Q6_K>(s, x, n); return true;
+        case kT_IQ2_XXS: *out = dot_row_t<kT_IQ2_XXS>(s, x, n); return true;
+        case kT_IQ2_XS: *out = dot_row_t<kT_IQ2_XS>(s, x, n); return true;
+        case kT_IQ1_S: *out = dot_row_t<kT_IQ1_S>(s, x, n); return true;
         case kT_IQ4_XS: *out = dot_row_t<kT_IQ4_XS>(s, x, n); return true;
+        case kT_NVFP4: *out = dot_row_t<kT_NVFP4>(s, x, n); return true;
         default: return false;
     }
 }
@@ -540,12 +735,18 @@ inline const char* type_name(uint32_t t) {
         case kT_Q5_1: return "Q5_1";
         case kT_Q8_0: return "Q8_0";
         case kT_IQ4_NL: return "IQ4_NL";
+        case kT_MXFP4: return "MXFP4";
         case kT_Q2_0: return "Q2_0";
+        case kT_Q2_K: return "Q2_K";
         case kT_Q3_K: return "Q3_K";
         case kT_Q4_K: return "Q4_K";
         case kT_Q5_K: return "Q5_K";
         case kT_Q6_K: return "Q6_K";
+        case kT_IQ2_XXS: return "IQ2_XXS";
+        case kT_IQ2_XS: return "IQ2_XS";
+        case kT_IQ1_S: return "IQ1_S";
         case kT_IQ4_XS: return "IQ4_XS";
+        case kT_NVFP4: return "NVFP4";
         default: return "?";
     }
 }

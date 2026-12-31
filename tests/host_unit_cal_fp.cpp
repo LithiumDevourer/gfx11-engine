@@ -201,9 +201,62 @@ static int test_cal_fp_roundtrip() {
     return 0;
 }
 
+static int test_c17_multifamily_fp_seed() {
+    using namespace gx::ost;
+    // 1. Backwards-compatibility lock: ALL 4 Qwen4 specs MUST produce the exact legacy "GXCALFP1"
+    //    hash stream so existing rig `.cal` files (35b_udq4kxl_corpus.cal, 35b_q8_corpus.cal, QFN)
+    //    continue matching bit-for-bit!
+    auto legacy_qwen4_hdr = [](int kL, int kE, int kF, int kNE, int kTK, int kV, int nl) {
+        uint64_t h = cal_fnv1a_init();
+        h = cal_fnv1a_bytes(h, "GXCALFP1", 8);
+        h = cal_fnv1a_u64(h, (uint64_t)kL);
+        h = cal_fnv1a_u64(h, (uint64_t)kE);
+        h = cal_fnv1a_u64(h, (uint64_t)kF);
+        h = cal_fnv1a_u64(h, (uint64_t)kNE);
+        h = cal_fnv1a_u64(h, (uint64_t)kTK);
+        h = cal_fnv1a_u64(h, (uint64_t)kV);
+        h = cal_fnv1a_u64(h, (uint64_t)nl);
+        return h;
+    };
+    const uint64_t h_qfn2 = cal_fnv1a_spec_header<gx::Qfn_TP2_Spec>(48);
+    const uint64_t h_qfn1 = cal_fnv1a_spec_header<gx::Qfn_TP1_Spec>(48);
+    CHECK(h_qfn2 == legacy_qwen4_hdr(48, 2560, 640, 512, 10, 248320, 48), "Qfn_TP2 legacy FP01 exact match");
+    CHECK(h_qfn1 == h_qfn2, "Qfn TP1 == TP2 FP01 invariance");
+
+    const uint64_t h_35b2 = cal_fnv1a_spec_header<gx::Qwen4_35B_TP2_Spec>(40);
+    const uint64_t h_35b1 = cal_fnv1a_spec_header<gx::Qwen4_35B_TP1_Spec>(40);
+    CHECK(h_35b2 == legacy_qwen4_hdr(40, 2048, 512, 256, 8, 248320, 40), "35B_TP2 legacy FP01 exact match");
+    CHECK(h_35b1 == h_35b2, "35B TP1 == TP2 FP01 invariance");
+
+    // 2. Non-Qwen4 families fold (kFamily, kMoeInputDim, kMoeLayers) under "GXCALFP2" and stay TP-invariant
+    const uint64_t h_nc2  = cal_fnv1a_spec_header<gx::NemoChonk95B_TP2_Spec>(28);
+    const uint64_t h_nc1  = cal_fnv1a_spec_header<gx::NemoChonk95B_TP1_Spec>(28);
+    const uint64_t h_hy2  = cal_fnv1a_spec_header<gx::Hy41Flash_TP2_Spec>(41);
+    const uint64_t h_hy1  = cal_fnv1a_spec_header<gx::Hy41Flash_TP1_Spec>(41);
+    const uint64_t h_glm2 = cal_fnv1a_spec_header<gx::Glm53Flash_TP2_Spec>(42);
+    const uint64_t h_glm1 = cal_fnv1a_spec_header<gx::Glm53Flash_TP1_Spec>(42);
+    const uint64_t h_ds2  = cal_fnv1a_spec_header<gx::DeepSeekV41Flash_TP2_Spec>(40);
+    const uint64_t h_ds1  = cal_fnv1a_spec_header<gx::DeepSeekV41Flash_TP1_Spec>(40);
+
+    CHECK(h_nc1 == h_nc2, "NemoChonk TP1 == TP2 FP01 invariance");
+    CHECK(h_hy1 == h_hy2, "Hy4.1 TP1 == TP2 FP01 invariance");
+    CHECK(h_glm1 == h_glm2, "GLM-5.3 TP1 == TP2 FP01 invariance");
+    CHECK(h_ds1 == h_ds2, "DS-V4.1 TP1 == TP2 FP01 invariance");
+
+    // 3. Pairwise non-collision across all 512E / multi-family MoE specs
+    const uint64_t all_h[] = {h_qfn2, h_35b2, h_nc2, h_hy2, h_glm2, h_ds2};
+    for (size_t i = 0; i < 6; ++i) {
+        for (size_t j = i + 1; j < 6; ++j) {
+            CHECK(all_h[i] != all_h[j], "multi-family FP01 header non-collision");
+        }
+    }
+    return 0;
+}
+
 int main() {
     if (test_identity_and_ostinato() != 0) return 1;
     if (test_cal_fp_roundtrip() != 0) return 1;
+    if (test_c17_multifamily_fp_seed() != 0) return 1;
     std::printf("host_unit_cal_fp (TP=%d, kLayers=%d, kNExperts=%d, kLocExp=%d): ALL PASS\n",
                 gx::ActiveSpec::kTP, gx::ActiveSpec::kLayers,
                 gx::ActiveSpec::kNExperts, gx::ActiveSpec::kLocExp);

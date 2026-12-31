@@ -2253,10 +2253,12 @@ struct alignas(64) Df2SelCtrl {
     float temp;
     float alpha;
     float inv_sig;
-    float pad1;
+    float post_softcap;        // Optional post-correction tanh softcap (>0 when eff_softcap_post)
 };
+static_assert(sizeof(Df2SelCtrl) == 64, "Df2SelCtrl must remain 64 B");
 
 struct alignas(64) Df2PeerSlab {
+    static constexpr size_t kDf2MaxEmbdBlocks = (gx::ActiveSpec::kEmbd + 31) / 32;
     uint32_t flag_bq;          // 0 -> 1 when Card 0 finishes writing bq[n_draft * nb]
     uint32_t flag_tk;          // 0 -> 1 when Card 1 finishes writing tk_val/tk_id[n_draft * 16]
     uint32_t err_c0;           // 1 if Card 0 timed out
@@ -2266,7 +2268,7 @@ struct alignas(64) Df2PeerSlab {
     Df2SelCtrl sel_ctrl;       // 64 B host->GPU selector control (written before round_exec)
     int32_t out_tok[16];       // 64 B GPU selector output tokens
     float out_prob[16];        // 64 B GPU selector output probs
-    HeadQ8Blk bq[15 * 80];     // up to 15 drafts * (2560/32) * 48 B = 57,600 B (16 B aligned)
+    HeadQ8Blk bq[15 * kDf2MaxEmbdBlocks]; // up to 15 drafts * (kEmbd/32) * 48 B (16 B aligned)
     uint32_t pad1[16];
     float tk_val[15 * 16];     // Card 1 top-16 values (960 B)
     int32_t tk_id[15 * 16];    // Card 1 top-16 global ids (960 B)
@@ -2274,7 +2276,19 @@ struct alignas(64) Df2PeerSlab {
     float c0_tk_val[15 * 16];  // Card 0 top-16 values (960 B, fallback when host selector is used)
     int32_t c0_tk_id[15 * 16]; // Card 0 top-16 global ids (960 B)
     float c0_hp[15 * 512];     // Card 0 pairwise selector hidden projections (max rank 512, 30,720 B)
+    alignas(64) float tk_lse[15 * 2];      // v0.4.5 T1: Card 1 row LSE (max, sum_exp) (120 B, isolated CL)
+    alignas(64) float c0_tk_lse[15 * 2];   // v0.4.5 T1: Card 0 row LSE (max, sum_exp) (120 B, isolated CL)
 };
+
+// Zero-spill tanh softcap matching v04_apply_logit_softcap / k_df2_logit_transform.
+__device__ __forceinline__ float df2_apply_softcap_f32(float v, float softcap) {
+    const float x   = v / softcap;
+    const float ax  = fabsf(x);
+    const float sgn = (x >= 0.0f) ? 1.0f : -1.0f;
+    if (ax >= 10.0f) return softcap * sgn;
+    const float e = __expf(-2.0f * ax);
+    return softcap * sgn * ((1.0f - e) / (1.0f + e));
+}
 
 __global__ void __launch_bounds__(32, 8)
 k_df2_quant_head_q8_peer_s50(const float* __restrict__ x, HeadQ8Blk* __restrict__ bq_dev,
@@ -2353,12 +2367,19 @@ k_df2_copy_u4_s50(const uint4* __restrict__ src, uint4* __restrict__ dst, int n_
 __global__ void __launch_bounds__(256, 1)
 k_df2_peer_pub_topk_s50(const float* __restrict__ v_src, const int32_t* __restrict__ id_src,
                         float* __restrict__ v_dst, int32_t* __restrict__ id_dst,
-                        uint32_t* __restrict__ flag, int n_el) {
+                        uint32_t* __restrict__ flag, int n_el,
+                        const float* __restrict__ lse_src = nullptr,
+                        float* __restrict__ lse_dst = nullptr,
+                        int n_lse = -1) {
     GX_KACQ();
     const int tid = (int)threadIdx.x;
     if (tid < n_el) {
         v_dst[tid] = v_src[tid];
         id_dst[tid] = id_src[tid];
+    }
+    if (lse_src && lse_dst) {
+        const int nl = (n_lse >= 0) ? n_lse : ((n_el >> 4) * 2);
+        for (int i = tid; i < nl; i += 256) lse_dst[i] = lse_src[i];
     }
     __threadfence_system();
     __syncthreads();
@@ -2379,7 +2400,10 @@ __global__ void __launch_bounds__(256, 1)
 k_df2_pub_c0_s50(const float* __restrict__ v_src, const int32_t* __restrict__ id_src,
                  const float* __restrict__ hp_src,
                  float* __restrict__ v_dst, int32_t* __restrict__ id_dst,
-                 float* __restrict__ hp_dst, int n_tk, int n_hp) {
+                 float* __restrict__ hp_dst, int n_tk, int n_hp,
+                 const float* __restrict__ lse_src = nullptr,
+                 float* __restrict__ lse_dst = nullptr,
+                 int n_lse = -1) {
     GX_KACQ();
     const int tid = (int)threadIdx.x;
     if (v_src && id_src && tid < n_tk) {
@@ -2388,6 +2412,10 @@ k_df2_pub_c0_s50(const float* __restrict__ v_src, const int32_t* __restrict__ id
     }
     if (hp_src && hp_dst) {
         for (int i = tid; i < n_hp; i += 256) hp_dst[i] = hp_src[i];
+    }
+    if (lse_src && lse_dst) {
+        const int nl = (n_lse >= 0) ? n_lse : ((n_tk >> 4) * 2);
+        for (int i = tid; i < nl; i += 256) lse_dst[i] = lse_src[i];
     }
     __threadfence_system();
     __syncthreads();
@@ -2524,7 +2552,10 @@ k_df2_select_s50(const float* __restrict__ hp,
                     acc = warp_sum_32(acc);
                 }
                 if (lane == 0) {
-                    const float rs = u16[j] + acc;
+                    float rs = u16[j] + acc;
+                    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kMuseGlimmer15) {
+                        if (sh_ctrl.post_softcap > 0.0f) rs = df2_apply_softcap_f32(rs, sh_ctrl.post_softcap);
+                    }
                     raw_sc[j] = rs;
                     float pk = rs;
                     if (sh_ctrl.use_dice && cid >= 0) {
@@ -2560,7 +2591,10 @@ k_df2_select_s50(const float* __restrict__ hp,
                         acc = warp_sum_32(acc);
                     }
                     if (lane == 0) {
-                        const float rs = u16[j] + acc;
+                        float rs = u16[j] + acc;
+                        if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kMuseGlimmer15) {
+                            if (sh_ctrl.post_softcap > 0.0f) rs = df2_apply_softcap_f32(rs, sh_ctrl.post_softcap);
+                        }
                         raw_sc[j] = rs;
                         float pk = rs;
                         if (sh_ctrl.use_dice && cid >= 0) {
@@ -2857,7 +2891,10 @@ k_df2_select_walk_s505(const float* __restrict__ hp,
                     acc = warp_sum_32(acc);
                 }
                 if (lane == 0) {
-                    const float rs = scr->u16[i][j] + acc;
+                    float rs = scr->u16[i][j] + acc;
+                    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kMuseGlimmer15) {
+                        if (sh_ctrl.post_softcap > 0.0f) rs = df2_apply_softcap_f32(rs, sh_ctrl.post_softcap);
+                    }
                     raw_sc[j] = rs;
                     float pk = rs;
                     if (sh_ctrl.use_dice && cid >= 0) {

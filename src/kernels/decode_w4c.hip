@@ -208,9 +208,16 @@ static inline void launch_gdn_ssm_split_b(const Args& P, int T, const float* mix
                                           float* bo_t, const float* ssm_src, float* ssm_dst,
                                           hipStream_t s,
                                           gxi::BlockQ8_1* ssm_o_q8 = nullptr) {
+    if constexpr (Spec::kAttnPattern == gx::AttnPatternKind::kGdpDsaMqa ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)P; (void)T; (void)mixed_t; (void)z_t; (void)y_t; (void)ssm_o_t;
+        (void)bo_t; (void)ssm_src; (void)ssm_dst; (void)s; (void)ssm_o_q8;
+        return;
+    } else {
     const dim3 grid((unsigned)Spec::kLocVHeads, (unsigned)Spec::kGdnStateSplits);
     k_gdn_ssm_split_b_w4c<Spec, 4><<<grid, 128, 0, s>>>(P, T, mixed_t, z_t, y_t, ssm_o_t, bo_t,
                                                         ssm_src, ssm_dst, ssm_o_q8);
+    }
 }
 
 }  // namespace w4c_prod

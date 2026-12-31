@@ -556,7 +556,15 @@ static inline bool launch_gemv_q8_tb(const I8Mat& m, const gxi::BlockQ8_1* bq_t,
 static inline bool launch_gemv_q8_w6b(const I8Mat& m, const gxi::BlockQ8_1* bq_t, float* y,
                                       int64_t M, int64_t K, int T, int64_t ystride,
                                       hipStream_t s) {
-    if (!(w6b_mask() & 2) || bt_seq_mode() || !bq_t || T < 2 || T > kMaxT) return false;
+    if (!(w6b_mask() & 2) || bt_seq_mode() || !bq_t || T < 2) return false;
+    if (T > kMaxT) {
+        const int lim = (m.dm16 == 0 || m.dm16 == 10) ? kMaxT : 8;
+        const int c = (T == lim + 1) ? (lim / 2 + 1) : lim;
+        const int64_t nb = K >> 5;
+        return launch_gemv_q8_w6b(m, bq_t, y, M, K, c, ystride, s) &&
+               launch_gemv_q8_w6b(m, bq_t + (size_t)c * (size_t)nb,
+                                  y + (size_t)c * (size_t)ystride, M, K, T - c, ystride, s);
+    }
     switch (T) {
         case 2: return launch_gemv_q8_tb<2>(m, bq_t, y, M, K, ystride, s);
         case 3: return launch_gemv_q8_tb<3>(m, bq_t, y, M, K, ystride, s);
@@ -654,9 +662,22 @@ static inline int launch_qsa_qkv_fused_q8_w6b(const LayerAddr& A, int T,
                                               const gxi::BlockQ8_1* bq_t, float* qg_t,
                                               float* kv_t, hipStream_t s) {
     if (!(w6b_mask() & 2) || !(d1_batch::d1_mask() & 4) || bt_seq_mode() || !bq_t) return 0;
-    if (T < 2 || T > kMaxT || (Spec::kEmbd & 63) != 0) return 0;
+    if (T < 2 || (Spec::kEmbd & 63) != 0) return 0;
     if (!A.k8.q || !A.k8.dm || !A.v8.q || !A.v8.dm) return 0;
     if (A.k8.dm16 != A.v8.dm16 || A.k8.dm16 == 3 || A.k8.dm16 == 12) return 0;
+    if (T > kMaxT) {
+        const bool all_c = (A.qg8.q && A.qg8.dm && A.qg8.dm16 == A.k8.dm16);
+        const int lim = (all_c && (A.k8.dm16 == 0 || A.k8.dm16 == 10)) ? kMaxT : 8;
+        const int c = (T == lim + 1) ? (lim / 2 + 1) : lim;
+        const size_t nb = (size_t)(Spec::kEmbd >> 5);
+        const size_t kv_str = (size_t)(2 * Spec::kLocKvHeads * Spec::kQsaHeadDim);
+        const int rc0 = launch_qsa_qkv_fused_q8_w6b<Spec>(A, c, bq_t, qg_t, kv_t, s);
+        if (rc0 == 0) return 0;
+        const int rc1 = launch_qsa_qkv_fused_q8_w6b<Spec>(
+            A, T - c, bq_t + (size_t)c * nb, qg_t + (size_t)c * (size_t)Spec::kQsaQLoc,
+            kv_t + (size_t)c * kv_str, s);
+        return (rc1 == rc0) ? rc0 : 0;
+    }
     const bool all = (A.qg8.q && A.qg8.dm && A.qg8.dm16 == A.k8.dm16);
     if (all) {
         switch (T) {
@@ -759,9 +780,19 @@ template <typename Spec>
 static inline bool launch_gdn_qkv_gate_q8_w6b(const LayerAddr& A, int T,
                                               const gxi::BlockQ8_1* bq_t, float* qkv_out,
                                               float* gate_out, hipStream_t s) {
-    if (!(w6b_mask() & 2) || bt_seq_mode() || !bq_t || T < 2 || T > kMaxT) return false;
+    if (!(w6b_mask() & 2) || bt_seq_mode() || !bq_t || T < 2) return false;
     if (!A.qkv8.q || !A.qkv8.dm || !A.agate8.q || !A.agate8.dm) return false;
     if (A.qkv8.dm16 != A.agate8.dm16 || A.qkv8.dm16 == 3 || A.qkv8.dm16 == 12) return false;
+    if (T > kMaxT) {
+        const int lim = (A.qkv8.dm16 == 0 || A.qkv8.dm16 == 10) ? kMaxT : 8;
+        const int c = (T == lim + 1) ? (lim / 2 + 1) : lim;
+        const size_t nb = (size_t)(Spec::kEmbd >> 5);
+        return launch_gdn_qkv_gate_q8_w6b<Spec>(A, c, bq_t, qkv_out, gate_out, s) &&
+               launch_gdn_qkv_gate_q8_w6b<Spec>(
+                   A, T - c, bq_t + (size_t)c * nb,
+                   qkv_out + (size_t)c * (size_t)Spec::kGdnQkvLoc,
+                   gate_out + (size_t)c * (size_t)Spec::kGdnGateLoc, s);
+    }
     switch (T) {
         case 2: return launch_gdn_qkv_gate_q8_tb<Spec, 2>(A, bq_t, qkv_out, gate_out, s);
         case 3: return launch_gdn_qkv_gate_q8_tb<Spec, 3>(A, bq_t, qkv_out, gate_out, s);
@@ -840,7 +871,26 @@ static inline bool launch_out_ar_q8_w6b(const Args& P0, const I8Mat& m,
                                         const gxi::BlockQ8_1* bq_t, const BatchSpace& S,
                                         int64_t K, int T, hipStream_t s) {
     if (!(w6b_mask() & 2) || !d1_batch::d1_fused_ar_allowed<Spec>() || !bq_t) return false;
-    if (T < 2 || T > kMaxT) return false;
+    if (!m.q || !m.dm || m.dm16 == 3 || m.dm16 == 12 || (K & 63) != 0) return false;
+    if (T < 2) return false;
+    if (T > kMaxT) {
+        const int lim = (m.dm16 == 0 || m.dm16 == 10) ? kMaxT : 8;
+        int off = 0;
+        while (off < T) {
+            const int rem = T - off;
+            const int c = (rem == lim + 1) ? (lim / 2 + 1) : (rem > lim ? lim : rem);
+            BatchSpace S_sub = S;
+            S_sub.maxt      = c;
+            S_sub.block_out = S.block_out + (size_t)off * (size_t)Spec::kEmbd;
+            S_sub.R         = S.R         + (size_t)off * (size_t)Spec::kD;
+            S_sub.inject    = S.inject    + (size_t)off * (size_t)Spec::kHc;
+            if (!launch_out_ar_q8_w6b<Spec>(P0, m, bq_t + (size_t)off * (size_t)(K >> 5),
+                                            S_sub, K, c, s))
+                return false;
+            off += c;
+        }
+        return true;
+    }
     switch (T) {
         case 2: return launch_out_ar_q8_tb<Spec, 2>(P0, m, bq_t, S, K, s);
         case 3: return launch_out_ar_q8_tb<Spec, 3>(P0, m, bq_t, S, K, s);
@@ -917,7 +967,15 @@ static inline bool launch_swiglu_q8_tb(const I8Mat& g, const I8Mat& u,
 static inline bool launch_swiglu_q8_w6b(const I8Mat& g, const I8Mat& u,
                                         const gxi::BlockQ8_1* bq_t, float* out, int64_t M,
                                         int64_t K, int T, int64_t ystride, hipStream_t s) {
-    if (!(w6b_mask() & 2) || bt_seq_mode() || !bq_t || T < 2 || T > kMaxT) return false;
+    if (!(w6b_mask() & 2) || bt_seq_mode() || !bq_t || T < 2) return false;
+    if (T > kMaxT) {
+        const int lim = ((g.dm16 == 0 && u.dm16 == 0) || (g.dm16 == 10 && u.dm16 == 10)) ? kMaxT : 8;
+        const int c = (T == lim + 1) ? (lim / 2 + 1) : lim;
+        const int64_t nb = K >> 5;
+        return launch_swiglu_q8_w6b(g, u, bq_t, out, M, K, c, ystride, s) &&
+               launch_swiglu_q8_w6b(g, u, bq_t + (size_t)c * (size_t)nb,
+                                    out + (size_t)c * (size_t)ystride, M, K, T - c, ystride, s);
+    }
     switch (T) {
         case 2: return launch_swiglu_q8_tb<2>(g, u, bq_t, out, M, K, ystride, s);
         case 3: return launch_swiglu_q8_tb<3>(g, u, bq_t, out, M, K, ystride, s);
@@ -1194,6 +1252,7 @@ __global__ void k_moe_gu_q2_w6b(Args P, const float* __restrict__ mixed, float* 
     static constexpr int kFfn = Spec::kFfn;
     static constexpr int kTopK = Spec::kTopK;
     static_assert((kFfn % 16) == 0, "k_moe_gu_q2_w6b requires kFfn % 16 == 0");
+    static_assert(TB >= 2 && TB <= 16, "k_moe_gu_q2_w6b supports TB in 2..16");
     const int u = (int)blockIdx.y;
     if (u >= *ucount) return;
     const int wid = (int)(threadIdx.x >> 5);
@@ -1271,7 +1330,10 @@ __global__ void k_moe_gu_q2_w6b(Args P, const float* __restrict__ mixed, float* 
         return;
     }
 
-    // Multi-token path: 1 row at a time, strictly compile-time constant `t` -> 0 B LDS, low VGPR!
+    // Multi-token path: 1 row at a time, processed in <=2 chunks of 8 tokens (`lo8`/`hi8`)
+    // reusing static `ag[kChunkW], au[kChunkW]` with compile-time constant `k` -> 0 B LDS, 0 spills!
+    static constexpr int kChunks = (TB + 7) >> 3;
+    static constexpr int kChunkW = (TB < 8) ? TB : 8;
 #pragma unroll 1
     for (int dr = 0; dr < 2; ++dr) {
         const int r = r0 + dr;
@@ -1280,42 +1342,50 @@ __global__ void k_moe_gu_q2_w6b(Args P, const float* __restrict__ mixed, float* 
         const uint16_t* sg = (const uint16_t*)(ex + (int64_t)kFfn * cb) + (int64_t)r * nb;
         const uint16_t* su =
             (const uint16_t*)(ex + kExpertMatBytes + (int64_t)kFfn * cb) + (int64_t)r * nb;
-        float ag[TB], au[TB];
+#pragma unroll 1
+        for (int ch = 0; ch < kChunks; ++ch) {
+            const int t_base = ch << 3;
+            const unsigned smask = (mask >> t_base) & 0xFFu;
+            if (smask == 0u) continue;
+            float ag[kChunkW], au[kChunkW];
 #pragma unroll
-        for (int t = 0; t < TB; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
-        for (int64_t b = sub; b < nb; b += 8) {
-            const uint32_t wg = gx::gx_ld_nt_u32<true>((const uint32_t*)(cg + b * 16 + 4 * part));
-            const uint32_t wu = gx::gx_ld_nt_u32<true>((const uint32_t*)(cu + b * 16 + 4 * part));
-            const float dg = h2f(gx::gx_ld_nt_u16<true>(sg + b));
-            const float du = h2f(gx::gx_ld_nt_u16<true>(su + b));
+            for (int k = 0; k < kChunkW; ++k) { ag[k] = 0.0f; au[k] = 0.0f; }
+            for (int64_t b = sub; b < nb; b += 8) {
+                const uint32_t wg = gx::gx_ld_nt_u32<true>((const uint32_t*)(cg + b * 16 + 4 * part));
+                const uint32_t wu = gx::gx_ld_nt_u32<true>((const uint32_t*)(cu + b * 16 + 4 * part));
+                const float dg = h2f(gx::gx_ld_nt_u16<true>(sg + b));
+                const float du = h2f(gx::gx_ld_nt_u16<true>(su + b));
 #pragma unroll
-            for (int t = 0; t < TB; ++t) {
-                if (!((mask >> t) & 1u)) continue;
-                float xv[16];
-                const float* xp = mixed + (int64_t)t * kEmbd + (b << 6) + xo;
-                ld_x8f(xp, xv);
-                ld_x8f(xp + 8, xv + 8);
-                float sx = 0.0f;
+                for (int k = 0; k < kChunkW; ++k) {
+                    const int t = t_base + k;
+                    if ((kChunks > 1 && t >= TB) || !((smask >> k) & 1u)) continue;
+                    float xv[16];
+                    const float* xp = mixed + (int64_t)t * kEmbd + (b << 6) + xo;
+                    ld_x8f(xp, xv);
+                    ld_x8f(xp + 8, xv + 8);
+                    float sx = 0.0f;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) sx += xv[i];
-                float qg = 0.0f, qu = 0.0f;
+                    for (int i = 0; i < 16; ++i) sx += xv[i];
+                    float qg = 0.0f, qu = 0.0f;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    qg = fmaf((float)((wg >> (2 * i)) & 3u), xv[i], qg);
-                    qu = fmaf((float)((wu >> (2 * i)) & 3u), xv[i], qu);
+                    for (int i = 0; i < 16; ++i) {
+                        qg = fmaf((float)((wg >> (2 * i)) & 3u), xv[i], qg);
+                        qu = fmaf((float)((wu >> (2 * i)) & 3u), xv[i], qu);
+                    }
+                    ag[k] += dg * (qg - sx);
+                    au[k] += du * (qu - sx);
                 }
-                ag[t] += dg * (qg - sx);
-                au[t] += du * (qu - sx);
             }
-        }
 #pragma unroll
-        for (int t = 0; t < TB; ++t) {
-            if (!((mask >> t) & 1u)) continue;
-            const float v_ag = warp_red(ag[t]);
-            const float v_au = warp_red(au[t]);
-            if (lane == 0) {
-                const int j = uslot[u * TB + t];
-                hbuf[((int64_t)t * kTopK + j) * kFfn + r] = silu_f(v_ag) * v_au;
+            for (int k = 0; k < kChunkW; ++k) {
+                const int t = t_base + k;
+                if ((kChunks > 1 && t >= TB) || !((smask >> k) & 1u)) continue;
+                const float v_ag = warp_red(ag[k]);
+                const float v_au = warp_red(au[k]);
+                if (lane == 0) {
+                    const int j = uslot[u * TB + t];
+                    hbuf[((int64_t)t * kTopK + j) * kFfn + r] = silu_f(v_ag) * v_au;
+                }
             }
         }
     }
@@ -1333,6 +1403,7 @@ __global__ void k_moe_down_q2_2d_w6b(Args P, const float* __restrict__ hbuf,
     static constexpr int kFfn = Spec::kFfn;
     static constexpr int kTopK = Spec::kTopK;
     static_assert((kEmbd % 32) == 0, "k_moe_down_q2_2d_w6b requires kEmbd % 32 == 0");
+    static_assert(TB >= 2 && TB <= 16, "k_moe_down_q2_2d_w6b supports TB in 2..16");
     const int u = (int)blockIdx.y;
     if (u >= *ucount) return;
     const int wid = (int)(threadIdx.x >> 5);
@@ -1407,42 +1478,53 @@ __global__ void k_moe_down_q2_2d_w6b(Args P, const float* __restrict__ hbuf,
         return;
     }
 
-    // Multi-token path: 1 row at a time, strictly compile-time `t` -> 0 B LDS, <= 56 VGPR!
+    // Multi-token path: 1 row at a time, processed in <=2 chunks of 8 tokens (`lo8`/`hi8`)
+    // reusing static `a[kChunkW]` with compile-time constant `k` -> 0 B LDS, <= 56 VGPR!
+    static constexpr int kChunks = (TB + 7) >> 3;
+    static constexpr int kChunkW = (TB < 8) ? TB : 8;
 #pragma unroll 1
     for (int dr = 0; dr < 4; ++dr) {
         const int r = r0 + dr;
         const uint8_t* cd = base + (int64_t)r * cb;
         const uint16_t* sd = (const uint16_t*)(base + (int64_t)kEmbd * cb) + (int64_t)r * nb;
-        float a[TB];
+#pragma unroll 1
+        for (int ch = 0; ch < kChunks; ++ch) {
+            const int t_base = ch << 3;
+            const unsigned smask = (mask >> t_base) & 0xFFu;
+            if (smask == 0u) continue;
+            float a[kChunkW];
 #pragma unroll
-        for (int t = 0; t < TB; ++t) a[t] = 0.0f;
-        for (int64_t b = sub; b < nb; b += 8) {
-            const uint32_t w = gx::gx_ld_nt_u32<true>((const uint32_t*)(cd + b * 16 + 4 * part));
-            const float d = h2f(gx::gx_ld_nt_u16<true>(sd + b));
+            for (int k = 0; k < kChunkW; ++k) a[k] = 0.0f;
+            for (int64_t b = sub; b < nb; b += 8) {
+                const uint32_t w = gx::gx_ld_nt_u32<true>((const uint32_t*)(cd + b * 16 + 4 * part));
+                const float d = h2f(gx::gx_ld_nt_u16<true>(sd + b));
 #pragma unroll
-            for (int t = 0; t < TB; ++t) {
-                if (!((mask >> t) & 1u)) continue;
-                const int j = uslot[u * TB + t];
-                const float* hp = hbuf + ((int64_t)t * kTopK + j) * kFfn + (b << 6) + xo;
-                float xv[16];
-                ld_x8f(hp, xv);
-                ld_x8f(hp + 8, xv + 8);
-                float sx = 0.0f;
+                for (int k = 0; k < kChunkW; ++k) {
+                    const int t = t_base + k;
+                    if ((kChunks > 1 && t >= TB) || !((smask >> k) & 1u)) continue;
+                    const int j = uslot[u * TB + t];
+                    const float* hp = hbuf + ((int64_t)t * kTopK + j) * kFfn + (b << 6) + xo;
+                    float xv[16];
+                    ld_x8f(hp, xv);
+                    ld_x8f(hp + 8, xv + 8);
+                    float sx = 0.0f;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) sx += xv[i];
-                float q = 0.0f;
+                    for (int i = 0; i < 16; ++i) sx += xv[i];
+                    float q = 0.0f;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) q = fmaf((float)((w >> (2 * i)) & 3u), xv[i], q);
-                a[t] += d * (q - sx);
+                    for (int i = 0; i < 16; ++i) q = fmaf((float)((w >> (2 * i)) & 3u), xv[i], q);
+                    a[k] += d * (q - sx);
+                }
             }
-        }
 #pragma unroll
-        for (int t = 0; t < TB; ++t) {
-            if (!((mask >> t) & 1u)) continue;
-            const float vr = warp_red(a[t]);
-            if (lane == 0) {
-                const int j = uslot[u * TB + t];
-                down_part[((size_t)t * kTopK + j) * kEmbd + r] = vr;
+            for (int k = 0; k < kChunkW; ++k) {
+                const int t = t_base + k;
+                if ((kChunks > 1 && t >= TB) || !((smask >> k) & 1u)) continue;
+                const float vr = warp_red(a[k]);
+                if (lane == 0) {
+                    const int j = uslot[u * TB + t];
+                    down_part[((size_t)t * kTopK + j) * kEmbd + r] = vr;
+                }
             }
         }
     }
@@ -1517,7 +1599,7 @@ template <typename Spec>
 static inline bool comb_ar_2d_s50_can_cold(const I8Mat& m, int64_t K, int T) {
     if constexpr (Spec::kTP > 1 && Spec::kFfn == 640 && Spec::kArBlocks * 8 == Spec::kEmbd) {
         return qfn_comb_s50_on() && d1_batch::d1_fused_ar_allowed<Spec>() &&
-               m.q && m.dm && K == 640 && T >= 2 && T <= 8 &&
+               m.q && m.dm && K == 640 && T >= 2 && T <= 16 &&
                (m.dm16 == 8 || m.dm16 == 10) && !std::getenv("GX_NOFUSESHEXP");
     }
     (void)m; (void)K; (void)T;
@@ -1561,7 +1643,7 @@ static inline bool launch_comb_ar_2d_tb(const Args& P0, const I8Mat& m, const fl
             return true;
         }
     }
-    if constexpr (Spec::kFfn == 640 && Spec::kArBlocks * 8 == Spec::kEmbd && TB <= 8) {
+    if constexpr (Spec::kFfn == 640 && Spec::kArBlocks * 8 == Spec::kEmbd && TB <= 16) {
         if (qfn_comb_s50_on() && K == 640 && (m.dm16 == 8 || m.dm16 == 10)) {
             if (m.dm16 == 8) {
                 s50_fast::k_gemv_comb_ar_2d_s50<Spec, TB, false, false, 8><<<Spec::kArBlocks, 128, 0, s>>>(

@@ -4,7 +4,7 @@ This repository is a personal project released as-is under MIT. There is no supp
 
 ## Scope
 
-`v0.3.0` supports Linux + ROCm on RDNA3 discrete GPUs (`gfx1100`, `gfx1101`, `gfx1102`) plus optional static expert sidecars (`--cuda-moe` for NVIDIA GPUs and `--hip-moe` for secondary non-P2P AMD RDNA3 GPUs), running `Qwen4-35B-A3B` (including Unsloth Dynamic 3.5) and `Qwen3.8-Flash-Next` as listed in the README. Out of scope for `v0.3.0`: WSL2, RDNA3 APUs (`gfx1103`, `gfx115x`), RDNA2/RDNA4, non-P2P `TP=2` all-reduce, standalone CUDA, and `--kv nvfp4` on QFN.
+`v0.6.0` supports Linux + ROCm on RDNA3 discrete GPUs (`gfx1100`, `gfx1101`, `gfx1102`) plus optional static expert sidecars (`--cuda-moe` for NVIDIA GPUs and `--hip-moe` for secondary non-P2P AMD RDNA3 GPUs), running `Qwen4-35B-A3B` (`TP=1`/`TP=2`, incl. UD3.5 & `--mmproj` vision) and `Qwen3.8-Flash-Next` (`TP=1`/`TP=2`) as listed in the README. Out of scope for `v0.6.0`: WSL2, RDNA3 APUs (`gfx1103`, `gfx115x`), RDNA2/RDNA4, non-P2P `TP=2` all-reduce, standalone CUDA, and `--kv nvfp4` on QFN.
 
 ## Building and testing
 

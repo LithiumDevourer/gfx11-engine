@@ -463,8 +463,13 @@ k_qsa_attn_split_comb_w4f(Args P) {
 
 template <typename Spec>
 static inline void launch_qsa_attn_split_comb_w4f(const Args& P, hipStream_t s) {
+    if constexpr (Spec::kQsaHeadDim != 256) {
+        (void)P; (void)s;
+        return;
+    } else {
     const dim3 sq((unsigned)Spec::kLocQHeads, (unsigned)kQsaSplits);
     k_qsa_attn_split_comb_w4f<Spec><<<sq, Spec::kQsaHeadDim, kQsaTile * (int)sizeof(float), s>>>(P);
+    }
 }
 
 }  // namespace w4f_prod

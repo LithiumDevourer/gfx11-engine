@@ -60,9 +60,11 @@ static constexpr size_t kPageBytes = kAlignBytes;  // alias for 4 KiB O_DIRECT a
 static constexpr int kQsaLayers = ::gx::ActiveSpec::kQsaLayers;    // 12 (QFN), 10 (35B)
 static constexpr int kLocKvHeads = ::gx::ActiveSpec::kLocKvHeads;  // 1 (TP=2), 2 (TP=1)
 static constexpr size_t kHeadDim = (size_t)::gx::ActiveSpec::kQsaHeadDim;  // 256
-// Max on-disk/staging bytes per 8-token page (4 KiB TP=2; 8 KiB TP=1 int8; 4 KiB TP=1 nvfp4).
-static constexpr size_t kMaxPageBytes =
+// Max on-disk/staging bytes per 8-token page (4 KiB TP=2; 8 KiB TP=1 int8; 4 KiB TP=1 nvfp4/HD=128).
+static constexpr size_t kRawPageBytes =
     (size_t)kPageToks * (size_t)kLocKvHeads * kHeadDim * 2u;
+static constexpr size_t kMaxPageBytes =
+    ((kRawPageBytes + kAlignBytes - 1u) / kAlignBytes) * kAlignBytes;
 static_assert((kMaxPageBytes % kAlignBytes) == 0, "kMaxPageBytes must be 4 KiB aligned");
 static constexpr int kMaxTokPages = 520;   // > 512 top-blocks + cur_pg (single-token probe / chunk cap)
 static constexpr int kMaxMissPages = 4096; // §52.1: 8x batched prefill doorbell capacity (~32-64 MiB/card)
@@ -1175,7 +1177,7 @@ struct CardPager {
         rank = r;
         dev = device;
         dram_only = is_dram_only;
-        const bool use_nvfp4 = (::gx::ActiveSpec::kEmbd <= 2048) && (kv_i8 == 2);
+        const bool use_nvfp4 = ::gx::ActiveSpec::kAllowNvfp4Kv && (kv_i8 == 2);
         kv_mode = use_nvfp4 ? 2 : 1;
         const size_t code_stride = use_nvfp4 ? (kHeadDim >> 1) : kHeadDim;
         half_page_bytes = (size_t)kPageToks * (size_t)kLocKvHeads * code_stride;

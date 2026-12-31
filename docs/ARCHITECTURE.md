@@ -1,6 +1,6 @@
 # Architecture
 
-`gfx11-engine` is a from-scratch HIP inference engine for RDNA3 discrete GPUs. `v0.3.0` targets two Qwen4-family architectures — `Qwen3.8-Flash-Next` (QFN, 125B) and `Qwen4-35B-A3B` (including Unsloth Dynamic 3.5) — through a single compile-time `ModelSpec` contract (`src/common/model_spec.hpp`) that parameterizes kernels, allocators, drafters, and buffers. The repository has one HIP translation unit (`tests/test_tp2_fast.hip`); model and topology (`TP=1` / `TP=2`) are selected at build time, with optional `dlopen`-loaded static expert sidecars (`build/libgx_hip_moe.so` for non-P2P AMD GPUs and `build/libgx_cuda_moe.so` for NVIDIA GPUs).
+`gfx11-engine` is a from-scratch HIP inference engine for RDNA3 discrete GPUs. `v0.6.0` targets `Qwen3.8-Flash-Next` (`QFN`, 125B, `TP=1` & `TP=2`) and `Qwen4-35B-A3B` (including Unsloth Dynamic 3.5, `TP=1` & `TP=2`) through a compile-time `ModelSpec` contract (`src/common/model_spec.hpp`), with multi-TU split compilation (`GX_BUILD_SPLIT=1`, `tools/audit_tu_split.py`), lossless `mmproj` vision (`src/vision/`), Wave32 `iu8` WMMA verification, `DFlash-2 + DDTree`, `B=32` CoW paged continuous batching + hybrid GDN/QSA radix prefix cache, and optional `dlopen`-loaded static expert sidecars (`build/libgx_hip_moe.so` for non-P2P AMD GPUs and `build/libgx_cuda_moe.so` for NVIDIA GPUs). Preview build targets for `Muse-Glimmer-1.5`, `Mistral 5 Nano` (`NemoChonk-95B`), `Hy4.1-Flash`, and `DeepSeek-V4.1-Flash` are also compiled cleanly for `v0.6.5`.
 
 ## Execution model
 

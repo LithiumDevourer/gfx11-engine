@@ -11,6 +11,9 @@
 //   - Because target verification checks `draft[j] == y*_j` using the identical deterministic Gumbel
 //     stream `g(seed, j, v)`, `--spec K` reproduces `--spec 0` with 0/N token diffs at ANY T > 0!
 #pragma once
+#ifndef GX_DICE_EXTERNAL_INCLUDED
+#define GX_DICE_EXTERNAL_INCLUDED 1
+#endif
 
 #include <algorithm>
 #include <cmath>

@@ -1535,4 +1535,28 @@ static inline bool launch_pfc_idx_gvr_v03(const float* score, int nbmax, int wid
     return true;
 }
 
+// v0.5.5 Track P2 guarded hook (env flags default 0): QSA_DPF (>=96K) / QSA_QUAD (>=32K) -> T1b GVR.
+template <typename Spec>
+static inline bool launch_v055_qsa_score_select(int isl, const __half* pool, const float* dead,
+                                                const float* q_idx, const int* pos_t,
+                                                int nq, int nbmax, int width, int sel_stride,
+                                                float* score_base, int* sel_base, int* nsel_t, hipStream_t s) {
+#ifdef GX_V055_QSA_EXACT_LOADED
+    if (::gx::v055_qsa::launch_qsa_dpf_v055<false>(isl, pool, dead, q_idx, pos_t, nq, nbmax, width, sel_stride, score_base, sel_base, nsel_t, s)) return true;
+    if (::gx::v055_qsa::launch_qsa_quad_v055<false>(pool, dead, q_idx, pos_t, nq, nbmax, width, score_base, s)) {
+        for (int s0 = 0; s0 < nq; s0 += kDecSel2MaxT) {
+            const int cT = ((nq - s0) < kDecSel2MaxT) ? (nq - s0) : kDecSel2MaxT;
+            if (!launch_idx_select_gvr_v03<Spec>(score_base + (size_t)s0 * nbmax, nbmax, width, pos_t + s0, sel_base + (size_t)s0 * sel_stride, nsel_t + s0, cT, sel_stride, s)) return false;
+        }
+        return true;
+    }
+#endif
+    return false;
+}
+static inline void v055_dpf_reset_rewind(int dev, hipStream_t s) {
+#ifdef GX_V055_QSA_EXACT_LOADED
+    if (::gx::v055_qsa::dpf_env_mode() > 0) ::gx::v055_qsa::dpf_reset_on_rewind(dev, s, true);
+#endif
+}
+
 }  // namespace v03_qsa_gvr

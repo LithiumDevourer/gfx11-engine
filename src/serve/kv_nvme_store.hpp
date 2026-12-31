@@ -59,7 +59,12 @@
 
 namespace gxnvme {
 
-static constexpr uint32_t kFormatVersion = 3;
+static constexpr uint32_t kFormatVersion =
+    (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+     gx::ActiveSpec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) ? 4u : 3u;
+static constexpr const char* kKvMagic =
+    (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+     gx::ActiveSpec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) ? "GXKV0004" : "GXKV0003";
 static constexpr size_t kPageBytes = 4096;
 static constexpr int kToksPerPage = 8;
 static constexpr size_t kChunkBytes = 16u * 1024u * 1024u;  // 16 MiB bounded host staging
@@ -781,7 +786,8 @@ struct SessionStore {
             char magic[8] = {};
             const ssize_t rd = ::pread(fd, magic, 8, 0);
             ::close(fd);
-            if (rd != 8 || std::memcmp(magic, "GXKV0003", 8) != 0) return false;
+            if (rd != 8 || (std::memcmp(magic, "GXKV0003", 8) != 0 && std::memcmp(magic, "GXKV0004", 8) != 0))
+                return false;
         }
         if (::unlink(path.c_str()) != 0) return false;
         if (bytes_freed && st.st_size > 0) *bytes_freed += (uint64_t)st.st_size;
@@ -1026,7 +1032,7 @@ struct SessionStore {
     static int count_gdn_layers() {
         int n = 0;
         for (int L = 0; L < gx::tp2::kLayers; ++L) {
-            if ((L % 4) != 3) ++n;
+            if (gx::ActiveSpec::recurrent_slot(L) >= 0) ++n;
         }
         return n;
     }
@@ -1417,7 +1423,7 @@ struct SessionStore {
             bool ok = pread_all(fd, hdr_buf.ptr, kPageBytes, 0);
             if (ok) {
                 std::memcpy(&h, hdr_buf.ptr, sizeof(KvHeader));
-                const bool hdr_valid = (std::memcmp(h.magic, "GXKV0003", 8) == 0) &&
+                const bool hdr_valid = (std::memcmp(h.magic, kKvMagic, 8) == 0) &&
                                        (h.version == kFormatVersion) &&
                                        (compute_header_hash(h) == h.header_hash);
                 if (hdr_valid && h.lineage_id >= next_lineage_id) {
@@ -2278,7 +2284,7 @@ struct SessionStore {
 
         // Build header metadata (identical format for RAM+Async-Disk and Sync Disk-Only).
         KvHeader h{};
-        std::memcpy(h.magic, "GXKV0003", 8);
+        std::memcpy(h.magic, kKvMagic, 8);
         h.version = kFormatVersion;
         h.flags = flags;
         std::snprintf(h.pack, sizeof(h.pack), "%s", pack.c_str());
@@ -2735,7 +2741,7 @@ struct SessionStore {
             KvHeader h{};
             if (!pread_all(fd, io_buf.ptr, kPageBytes, 0)) return fail();
             std::memcpy(&h, io_buf.ptr, sizeof(KvHeader));
-            if (std::memcmp(h.magic, "GXKV0003", 8) != 0 || h.version != kFormatVersion ||
+            if (std::memcmp(h.magic, kKvMagic, 8) != 0 || h.version != kFormatVersion ||
                 compute_header_hash(h) != h.header_hash || h.ntokens != sl.ntokens ||
                 h.npages != sl.npages || h.lineage_id != sl.lineage_id ||
                 h.token_hash != sl.token_hash ||

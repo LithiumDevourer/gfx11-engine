@@ -63,6 +63,7 @@ namespace v03_moe {
 #if defined(GX_V03_HOST_ONLY_TEST)
 static constexpr int      kV03Layers      = 48;
 static constexpr int      kV03Embd        = 2560;
+static constexpr int      kV03MoeIn       = kV03Embd;
 static constexpr int      kV03Ffn         = 640;
 static constexpr int      kV03TopK        = 10;
 static constexpr int      kV03LocExp      = 256;
@@ -72,14 +73,15 @@ static constexpr int      kV03MaxT        = 8;
 static constexpr int      kV03MaxCold     = kV03MaxT * kV03TopK;
 static constexpr int      kV03MaxT4Slots  = 32;
 #else
-static constexpr int      kV03Layers      = gx::ActiveSpec::kLayers;
+static constexpr int      kV03Layers      = gx::ActiveSpec::kMoeLayers;
 static constexpr int      kV03Embd        = gx::ActiveSpec::kEmbd;
+static constexpr int      kV03MoeIn       = (gx::ActiveSpec::kMoeInputDim > 0) ? gx::ActiveSpec::kMoeInputDim : gx::ActiveSpec::kEmbd;
 static constexpr int      kV03Ffn         = gx::ActiveSpec::kFfn;
 static constexpr int      kV03TopK        = gx::ActiveSpec::kTopK;
 static constexpr int      kV03LocExp      = gx::ActiveSpec::kLocExp;
 static constexpr int      kV03NExperts    = gx::ActiveSpec::kNExperts;
 static constexpr int      kV03TP          = gx::ActiveSpec::kTP;
-static constexpr int      kV03MaxT        = (kV03Embd <= 2048) ? 16 : 8;
+static constexpr int      kV03MaxT        = gx::ActiveSpec::kMaxVerifyT;
 static constexpr int      kV03MaxCold     = kV03MaxT * kV03TopK;
 static constexpr int      kV03MaxT4Slots  = 32;
 #endif
@@ -1084,7 +1086,7 @@ public:
     struct CardSlot {
         Tier2EpochGate                    gate;
         alignas(64) std::atomic<uint64_t> folded_mask[2];
-        alignas(64) float                 y_buf[kV03MaxT][kV03Embd];  // plain host RAM (0 B pinned!)
+        alignas(64) float                 y_buf[kV03MaxT][kV03MoeIn];  // plain host RAM (0 B pinned!)
         GxCuTask                          tasks[kV03MaxCold];
         int                               job_L = 0;
         int                               job_T = 0;
@@ -1201,7 +1203,7 @@ public:
         const uint64_t bit = 1ull << (chunk & 63u);
         if ((S.folded_mask[w].fetch_or(bit, std::memory_order_acq_rel) & bit) != 0ull) return;
         for (uint32_t t = 0u; t < T; ++t) {
-            float* dst = cold_out_base + (size_t)t * (size_t)kV03Embd + r0;
+            float* dst = cold_out_base + (size_t)t * (size_t)kV03MoeIn + r0;
             const float* src = S.y_buf[t] + r0;
             for (int i = 0; i < rows; ++i) dst[i] += src[i];
         }
@@ -1230,7 +1232,7 @@ public:
             if ((m & (1ull << (c & 63))) != 0ull) continue;
             const int r0 = c * row_chunk;
             for (uint32_t t = 0u; t < T; ++t) {
-                float* dst = cold_out_base + (size_t)t * (size_t)kV03Embd + r0;
+                float* dst = cold_out_base + (size_t)t * (size_t)kV03MoeIn + r0;
                 const float* src = S.y_buf[t] + r0;
                 for (int i = 0; i < row_chunk; ++i) dst[i] += src[i];
             }
@@ -1252,9 +1254,9 @@ private:
                 const uint32_t sub = S.gate.submit_ep.load(std::memory_order_acquire);
                 if (sub > seen[r]) {
                     seen[r] = sub;
-                    int rc = bridge_->submit_async(r, S.job_L, S.job_T, S.job_x, kV03Embd, S.tasks, S.job_n);
+                    int rc = bridge_->submit_async(r, S.job_L, S.job_T, S.job_x, kV03MoeIn, S.tasks, S.job_n);
                     if (rc == 0) {
-                        rc = bridge_->wait(r, S.job_T, S.y_buf[0], kV03Embd, /*accumulate=*/0);
+                        rc = bridge_->wait(r, S.job_T, S.y_buf[0], kV03MoeIn, /*accumulate=*/0);
                     }
                     S.job_rc = rc;
                     S.gate.done_ep.store(sub, std::memory_order_release);
@@ -1821,7 +1823,7 @@ k_v03_moe_lookahead_router(gx::cpumoe::CpuMoeRing* __restrict__ ring,
     static constexpr int kNsb  = kEmb >> 5;
     static constexpr int kMaxC = gx::cpumoe::kMaxCold;
     static constexpr int kPerThr = (kNE + 255) / 256;
-    static_assert(kPerThr >= 1 && kPerThr <= 4 && (8 * kTK) <= 96, "lookahead router geometry");
+    static_assert(kPerThr >= 1 && kPerThr <= 4 && (8 * kTK) <= 128, "lookahead router geometry");
 
     __shared__ __align__(16) gxi::BlockQ8_1 sh_bq[kNsb];
     __shared__ float    sh_lg[kNE];
@@ -2394,7 +2396,7 @@ k_v03_comb_early_ar_2d(gx::tp2::Args P, const void* __restrict__ Wq, const void*
         static constexpr float kShScale = 0.5f;
         static constexpr int kRowF4    = kEmbd >> 2;
         static_assert(Spec::kTP > 1 && (Spec::kFfn % 32) == 0 && Spec::kFfn <= 640 &&
-                      Spec::kArBlocks * 8 == kEmbd && kTopK <= 16 && TB <= 8 &&
+                      Spec::kArBlocks * 8 == kEmbd && kTopK <= 16 && TB <= 16 &&
                       (SH_DM == 8 || SH_DM == 10),
                       "k_v03_comb_early_ar_2d geometry");
 
@@ -2881,7 +2883,7 @@ static inline bool launch_comb_early_ar_2d_tb(const gx::tp2::Args& P0, const gx:
                                               int64_t K, int64_t xstride,
                                               int local_cpu_on, int local_has_t4,
                                               hipStream_t s) {
-    if constexpr (Spec::kTP > 1 && Spec::kFfn == 640 && Spec::kArBlocks * 8 == Spec::kEmbd && TB <= 8) {
+    if constexpr (Spec::kTP > 1 && Spec::kFfn == 640 && Spec::kArBlocks * 8 == Spec::kEmbd && TB <= 16) {
         if (!m.q || !m.dm || !S.down_part || K != 640) return false;
         const int ng = gx::tp2::ar_launch_blk(true);
         if (ng != 4 && ng != 16) return false;
@@ -2922,6 +2924,14 @@ static inline bool run_comb_early_ar_2d_b(const gx::tp2::Args& P0, const gx::tp2
             case 6: launched = launch_comb_early_ar_2d_tb<Spec, 6>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); break;
             case 7: launched = launch_comb_early_ar_2d_tb<Spec, 7>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); break;
             case 8: launched = launch_comb_early_ar_2d_tb<Spec, 8>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); break;
+            case 9: if constexpr (gx::tp2::kMaxT >= 9) { launched = launch_comb_early_ar_2d_tb<Spec, 9>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); } break;
+            case 10: if constexpr (gx::tp2::kMaxT >= 10) { launched = launch_comb_early_ar_2d_tb<Spec, 10>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); } break;
+            case 11: if constexpr (gx::tp2::kMaxT >= 11) { launched = launch_comb_early_ar_2d_tb<Spec, 11>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); } break;
+            case 12: if constexpr (gx::tp2::kMaxT >= 12) { launched = launch_comb_early_ar_2d_tb<Spec, 12>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); } break;
+            case 13: if constexpr (gx::tp2::kMaxT >= 13) { launched = launch_comb_early_ar_2d_tb<Spec, 13>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); } break;
+            case 14: if constexpr (gx::tp2::kMaxT >= 14) { launched = launch_comb_early_ar_2d_tb<Spec, 14>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); } break;
+            case 15: if constexpr (gx::tp2::kMaxT >= 15) { launched = launch_comb_early_ar_2d_tb<Spec, 15>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); } break;
+            case 16: if constexpr (gx::tp2::kMaxT >= 16) { launched = launch_comb_early_ar_2d_tb<Spec, 16>(P0, A.shd8, S.sh_h, S, K, K, cpu_moe_on ? 1 : 0, has_t4 ? 1 : 0, s); } break;
             default: launched = false; break;
         }
         if (!launched) return false;

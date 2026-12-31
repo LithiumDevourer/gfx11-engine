@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -32,12 +33,986 @@
 #include <vector>
 
 #include "json_mini.hpp"
-#include "sampler.hpp"
 #include "tokenizer.hpp"
 #include "serve_agentic_parser.hpp"
+#include "json_schema_mask_v05.hpp"
+#include "../vision/vis_types.hpp"
+#if !defined(GX_HTTP_SERVER_MM_HOST_UNIT)
+#include "sampler.hpp"
 #include "kv_nvme_store.hpp"
+#endif
 
 namespace gxsrv {
+
+// ============================================================================
+// v0.5.0 Host Fold-In: Sharded Lock-Free-Encode PromptEncodeLru
+// ============================================================================
+// Sized to max(128, 2 * max_batch) across 16 shards so concurrent HTTP worker
+// threads keep Tokenizer::encode() 100% lock-free while avoiding repeated BPE
+// re-encoding on multi-turn chats. Every lookup verifies exact byte-prefix
+// equality (zero hash-only collisions, 0 token diffs vs direct tok.encode()).
+// Enabled by default; set GX_V050_PROMPT_LRU=0 to bypass for A/B checks.
+
+static inline bool prompt_lru_env_enabled() {
+    const char* v = std::getenv("GX_V050_PROMPT_LRU");
+    if (!v || !*v) return true;
+    return std::atoi(v) != 0;
+}
+
+class PromptEncodeLru {
+public:
+    static constexpr size_t kNumShards     = 16u;
+    static constexpr size_t kMinCapacity   = 128u;
+    static constexpr size_t kMaxEntryBytes = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxProbeCuts  = 8u;
+
+    struct Stats {
+        uint64_t hits_full         = 0;
+        uint64_t hits_prefix       = 0;
+        uint64_t misses            = 0;
+        uint64_t evictions         = 0;
+        uint64_t collision_rejects = 0;
+    };
+
+    struct KeyHash {
+        uint64_t h1 = 0;
+        uint64_t h2 = 0;
+    };
+
+    using HashOverrideFn = KeyHash (*)(const char* data, size_t len, bool specials_on);
+
+    explicit PromptEncodeLru(size_t max_batch = 1u) {
+        enabled_.store(prompt_lru_env_enabled(), std::memory_order_relaxed);
+        configure_for_batch(max_batch);
+    }
+
+    static size_t compute_capacity(size_t max_batch) noexcept {
+        const size_t mb = (max_batch > 0u) ? max_batch : 1u;
+        return std::max<size_t>(kMinCapacity, 2u * mb);
+    }
+
+    void configure_for_batch(size_t max_batch) {
+        const size_t total_cap = compute_capacity(max_batch);
+        const size_t per_shard = std::max<size_t>(
+            8u, (total_cap + kNumShards - 1u) / kNumShards);
+        for (size_t s = 0; s < kNumShards; ++s) {
+            std::lock_guard<std::mutex> lk(shards_[s].mu);
+            shards_[s].cap = per_shard;
+            trim_locked(shards_[s]);
+        }
+        capacity_.store(per_shard * kNumShards, std::memory_order_relaxed);
+    }
+
+    size_t capacity() const noexcept {
+        return capacity_.load(std::memory_order_relaxed);
+    }
+
+    void set_enabled(bool on) noexcept {
+        enabled_.store(on, std::memory_order_relaxed);
+    }
+
+    bool enabled() const noexcept {
+        return enabled_.load(std::memory_order_relaxed);
+    }
+
+    // Test-only hook to force deliberate hash collisions and prove exact byte verification.
+    void set_hash_override(HashOverrideFn fn) noexcept {
+        hash_override_.store(fn, std::memory_order_release);
+    }
+
+    void clear() {
+        for (size_t s = 0; s < kNumShards; ++s) {
+            std::lock_guard<std::mutex> lk(shards_[s].mu);
+            shards_[s].entries.clear();
+            shards_[s].clock = 0;
+        }
+        hits_full_.store(0, std::memory_order_relaxed);
+        hits_prefix_.store(0, std::memory_order_relaxed);
+        misses_.store(0, std::memory_order_relaxed);
+        evictions_.store(0, std::memory_order_relaxed);
+        collision_rejects_.store(0, std::memory_order_relaxed);
+    }
+
+    Stats stats() const noexcept {
+        Stats st;
+        st.hits_full         = hits_full_.load(std::memory_order_relaxed);
+        st.hits_prefix       = hits_prefix_.load(std::memory_order_relaxed);
+        st.misses            = misses_.load(std::memory_order_relaxed);
+        st.evictions         = evictions_.load(std::memory_order_relaxed);
+        st.collision_rejects = collision_rejects_.load(std::memory_order_relaxed);
+        return st;
+    }
+
+    // Safe ChatML split check: <|im_end|>\n followed by <|im_start|> is a 0-diff
+    // exact tokenization boundary whenever both special tokens exist and no special
+    // token spans across the boundary.
+    static bool has_safe_chatml_specials(const Tokenizer& tok) {
+        if (tok.specials.empty()) return false;
+        bool has_start = false;
+        bool has_end   = false;
+        for (const auto& sp : tok.specials) {
+            if (sp.first == "<|im_start|>") has_start = true;
+            else if (sp.first == "<|im_end|>") has_end = true;
+            else {
+                if (!sp.first.empty() && sp.first[0] == '\n') return false;
+                if (sp.first.size() > 10u && sp.first.compare(0, 10u, "<|im_end|>") == 0)
+                    return false;
+            }
+        }
+        return has_start && has_end;
+    }
+
+    static std::vector<size_t> find_chatml_cuts(const std::string& text) {
+        static constexpr const char kDelim[] = "<|im_end|>\n<|im_start|>";
+        static constexpr size_t kEndLen      = 11u;  // strlen("<|im_end|>\n")
+        static constexpr size_t kDelimLen    = 23u;  // strlen("<|im_end|>\n<|im_start|>")
+        std::vector<size_t> cuts;
+        if (text.size() < kDelimLen) return cuts;
+        size_t pos = 0;
+        while ((pos = text.find(kDelim, pos, kDelimLen)) != std::string::npos) {
+            cuts.push_back(pos + kEndLen);
+            pos += kEndLen;
+        }
+        return cuts;
+    }
+
+    std::vector<int64_t> encode(const Tokenizer& tok,
+                                const std::string& text,
+                                bool specials_on = true) {
+        if (!enabled_.load(std::memory_order_relaxed) ||
+            text.empty() || text.size() > kMaxEntryBytes) {
+            return tok.encode(text, specials_on);
+        }
+
+        const uint64_t tok_tag = make_tok_tag(tok);
+        const KeyHash full_kh  = hash_bytes(text.data(), text.size(), specials_on, tok_tag);
+
+        // 1. Exact full-string hit check (strict byte equality).
+        std::vector<int64_t> hit_ids;
+        if (lookup_exact(full_kh, tok_tag, specials_on, text.data(), text.size(), hit_ids)) {
+            hits_full_.fetch_add(1, std::memory_order_relaxed);
+            return hit_ids;
+        }
+
+        // 2. Exact ChatML turn-boundary prefix hit check (strict byte-prefix equality).
+        const bool can_prefix = specials_on && has_safe_chatml_specials(tok);
+        std::vector<size_t> cuts;
+        if (can_prefix) {
+            cuts = find_chatml_cuts(text);
+            const size_t n_cuts = cuts.size();
+            const size_t min_idx = (n_cuts > kMaxProbeCuts) ? (n_cuts - kMaxProbeCuts) : 0u;
+            for (size_t idx = n_cuts; idx > min_idx; --idx) {
+                const size_t cut = cuts[idx - 1u];
+                const KeyHash pkh = hash_bytes(text.data(), cut, true, tok_tag);
+                std::vector<int64_t> prefix_ids;
+                if (lookup_exact(pkh, tok_tag, true, text.data(), cut, prefix_ids)) {
+                    // Shard lock is already released; encode only the new suffix lock-free.
+                    const size_t last_cut = cuts.back();
+                    std::vector<int64_t> full_ids;
+                    if (last_cut > cut && last_cut < text.size()) {
+                        const std::vector<int64_t> mid_ids =
+                            tok.encode(text.substr(cut, last_cut - cut), true);
+                        const std::vector<int64_t> end_ids =
+                            tok.encode(text.substr(last_cut), true);
+                        std::vector<int64_t> last_prefix_ids;
+                        last_prefix_ids.reserve(prefix_ids.size() + mid_ids.size());
+                        last_prefix_ids.insert(last_prefix_ids.end(), prefix_ids.begin(), prefix_ids.end());
+                        last_prefix_ids.insert(last_prefix_ids.end(), mid_ids.begin(), mid_ids.end());
+                        const KeyHash lkh = hash_bytes(text.data(), last_cut, true, tok_tag);
+                        insert_entry(lkh, tok_tag, true, text.substr(0, last_cut), last_prefix_ids);
+                        full_ids = std::move(last_prefix_ids);
+                        full_ids.reserve(full_ids.size() + end_ids.size());
+                        full_ids.insert(full_ids.end(), end_ids.begin(), end_ids.end());
+                    } else {
+                        const std::vector<int64_t> tail_ids = tok.encode(text.substr(cut), true);
+                        full_ids = std::move(prefix_ids);
+                        full_ids.reserve(full_ids.size() + tail_ids.size());
+                        full_ids.insert(full_ids.end(), tail_ids.begin(), tail_ids.end());
+                    }
+                    insert_entry(full_kh, tok_tag, true, text, full_ids);
+                    hits_prefix_.fetch_add(1, std::memory_order_relaxed);
+                    return full_ids;
+                }
+            }
+        }
+
+        // 3. Miss: encode lock-free outside all shard mutexes.
+        misses_.fetch_add(1, std::memory_order_relaxed);
+        std::vector<int64_t> out;
+        if (can_prefix && !cuts.empty()) {
+            const size_t last_cut = cuts.back();
+            if (last_cut > 0u && last_cut < text.size()) {
+                std::vector<int64_t> p_ids = tok.encode(text.substr(0, last_cut), true);
+                const std::vector<int64_t> t_ids = tok.encode(text.substr(last_cut), true);
+                const KeyHash lkh = hash_bytes(text.data(), last_cut, true, tok_tag);
+                insert_entry(lkh, tok_tag, true, text.substr(0, last_cut), p_ids);
+                out = std::move(p_ids);
+                out.reserve(out.size() + t_ids.size());
+                out.insert(out.end(), t_ids.begin(), t_ids.end());
+                insert_entry(full_kh, tok_tag, true, text, out);
+                return out;
+            }
+        }
+        out = tok.encode(text, specials_on);
+        insert_entry(full_kh, tok_tag, specials_on, text, out);
+        return out;
+    }
+
+private:
+    struct Entry {
+        uint64_t h1          = 0;
+        uint64_t h2          = 0;
+        uint64_t tok_tag     = 0;
+        uint64_t stamp       = 0;
+        bool     specials_on = true;
+        std::string text;
+        std::vector<int64_t> ids;
+    };
+
+    struct Shard {
+        std::mutex mu;
+        size_t cap     = 8u;
+        uint64_t clock = 0u;
+        std::vector<Entry> entries;
+    };
+
+    static inline uint64_t splitmix64(uint64_t x) noexcept {
+        x += 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    }
+
+    static inline uint64_t make_tok_tag(const Tokenizer& tok) noexcept {
+        uint64_t tag = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&tok));
+        tag ^= splitmix64(static_cast<uint64_t>(tok.id2raw.size()) + 0x1001ull);
+        tag ^= splitmix64(static_cast<uint64_t>(tok.specials.size()) + 0x2003ull);
+        return splitmix64(tag);
+    }
+
+    KeyHash hash_bytes(const char* data, size_t len, bool specials_on, uint64_t tok_tag) const noexcept {
+        HashOverrideFn ov = hash_override_.load(std::memory_order_acquire);
+        if (ov) return ov(data, len, specials_on);
+        uint64_t h1 = 14695981039346656037ull ^ tok_tag ^ (specials_on ? 0x9e3779b97f4a7c15ull : 0ull);
+        uint64_t h2 = 0xcbf29ce484222325ull ^ splitmix64(static_cast<uint64_t>(len));
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h1 ^= static_cast<uint64_t>(p[i]);
+            h1 *= 1099511628211ull;
+            h2 = (h2 * 1315423911ull) ^ (static_cast<uint64_t>(p[i]) + (i & 255u));
+        }
+        return KeyHash{splitmix64(h1), splitmix64(h2)};
+    }
+
+    bool lookup_exact(KeyHash kh, uint64_t tok_tag, bool specials_on,
+                      const char* data, size_t len, std::vector<int64_t>& out_ids) {
+        Shard& sh = shards_[static_cast<size_t>(kh.h1) & (kNumShards - 1u)];
+        std::lock_guard<std::mutex> lk(sh.mu);
+        for (auto& e : sh.entries) {
+            if (e.h1 == kh.h1 && e.h2 == kh.h2 &&
+                e.tok_tag == tok_tag && e.specials_on == specials_on) {
+                if (e.text.size() == len &&
+                    (len == 0u || std::memcmp(e.text.data(), data, len) == 0)) {
+                    e.stamp = ++sh.clock;
+                    out_ids = e.ids;
+                    return true;
+                }
+                collision_rejects_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return false;
+    }
+
+    void trim_locked(Shard& sh) {
+        while (sh.entries.size() > sh.cap) {
+            size_t vic = 0u;
+            uint64_t min_st = sh.entries[0].stamp;
+            for (size_t i = 1u; i < sh.entries.size(); ++i) {
+                if (sh.entries[i].stamp < min_st) {
+                    min_st = sh.entries[i].stamp;
+                    vic = i;
+                }
+            }
+            sh.entries.erase(sh.entries.begin() + static_cast<std::ptrdiff_t>(vic));
+            evictions_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void insert_entry(KeyHash kh, uint64_t tok_tag, bool specials_on,
+                      std::string text, const std::vector<int64_t>& ids) {
+        Shard& sh = shards_[static_cast<size_t>(kh.h1) & (kNumShards - 1u)];
+        std::lock_guard<std::mutex> lk(sh.mu);
+        for (auto& e : sh.entries) {
+            if (e.h1 == kh.h1 && e.h2 == kh.h2 &&
+                e.tok_tag == tok_tag && e.specials_on == specials_on &&
+                e.text.size() == text.size() &&
+                (text.empty() || std::memcmp(e.text.data(), text.data(), text.size()) == 0)) {
+                e.stamp = ++sh.clock;
+                e.ids = ids;
+                return;
+            }
+        }
+        if (sh.entries.size() >= sh.cap && sh.cap > 0u) {
+            size_t vic = 0u;
+            uint64_t min_st = sh.entries[0].stamp;
+            for (size_t i = 1u; i < sh.entries.size(); ++i) {
+                if (sh.entries[i].stamp < min_st) {
+                    min_st = sh.entries[i].stamp;
+                    vic = i;
+                }
+            }
+            Entry& slot = sh.entries[vic];
+            slot.h1 = kh.h1;
+            slot.h2 = kh.h2;
+            slot.tok_tag = tok_tag;
+            slot.stamp = ++sh.clock;
+            slot.specials_on = specials_on;
+            slot.text = std::move(text);
+            slot.ids = ids;
+            evictions_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        Entry e;
+        e.h1 = kh.h1;
+        e.h2 = kh.h2;
+        e.tok_tag = tok_tag;
+        e.stamp = ++sh.clock;
+        e.specials_on = specials_on;
+        e.text = std::move(text);
+        e.ids = ids;
+        sh.entries.push_back(std::move(e));
+    }
+
+    Shard shards_[kNumShards];
+    std::atomic<bool> enabled_{true};
+    std::atomic<size_t> capacity_{kMinCapacity};
+    std::atomic<HashOverrideFn> hash_override_{nullptr};
+    std::atomic<uint64_t> hits_full_{0};
+    std::atomic<uint64_t> hits_prefix_{0};
+    std::atomic<uint64_t> misses_{0};
+    std::atomic<uint64_t> evictions_{0};
+    std::atomic<uint64_t> collision_rejects_{0};
+};
+
+static PromptEncodeLru g_prompt_lru;
+
+// ============================================================================
+// v0.3.5 Pure-C++ Multimodal Parsing, Expansion, Span-Key, & Slot-M-RoPE Helpers
+// (Shared verbatim with tests/host_unit_v035_http_mm.cpp under GX_HTTP_SERVER_MM_HOST_UNIT)
+// ============================================================================
+
+struct MmContentPart {
+    enum Kind { kText = 0, kImageUrl = 1 };
+    Kind kind = kText;
+    std::string text;
+    std::string url;
+};
+
+enum class ImageUrlKind : int {
+    kInvalid    = 0,
+    kDataBase64 = 1,
+    kLocalFile  = 2,
+    kRemoteHttp = 3,
+};
+
+inline bool ascii_starts_with_ci(const std::string& s, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)prefix[i]))
+            return false;
+    }
+    return true;
+}
+
+inline bool classify_image_url(const std::string& url,
+                               ImageUrlKind& out_kind,
+                               std::string& out_payload_or_path,
+                               std::string& err) {
+    out_kind = ImageUrlKind::kInvalid;
+    out_payload_or_path.clear();
+    if (url.empty()) {
+        err = "empty image_url";
+        return false;
+    }
+    if (ascii_starts_with_ci(url, "http://") || ascii_starts_with_ci(url, "https://")) {
+        out_kind = ImageUrlKind::kRemoteHttp;
+        err = "remote http/https image_url fetch is disabled; provide data:image/...;base64,... or a local file path";
+        return false;
+    }
+    if (ascii_starts_with_ci(url, "data:")) {
+        const size_t comma = url.find(',');
+        if (comma == std::string::npos) {
+            err = "malformed data: image_url (missing comma)";
+            return false;
+        }
+        const std::string meta = url.substr(5, comma - 5);
+        std::string meta_lo;
+        meta_lo.reserve(meta.size());
+        for (char c : meta) meta_lo.push_back((char)std::tolower((unsigned char)c));
+        if (meta_lo.compare(0, 6, "image/") != 0) {
+            err = "unsupported data: MIME type (expected data:image/<fmt>;base64,...)";
+            return false;
+        }
+        if (meta_lo.find(";base64") == std::string::npos) {
+            err = "data:image URI must be base64-encoded (;base64,)";
+            return false;
+        }
+        const std::string payload = url.substr(comma + 1);
+        if (payload.empty()) {
+            err = "empty base64 payload in data:image URI";
+            return false;
+        }
+        out_kind = ImageUrlKind::kDataBase64;
+        out_payload_or_path = payload;
+        return true;
+    }
+    if (ascii_starts_with_ci(url, "file://")) {
+        std::string p = url.substr(7);
+        if (ascii_starts_with_ci(p, "localhost/")) p = p.substr(9);
+        if (p.empty() || p[0] != '/') {
+            err = "file:// image_url must resolve to an absolute local path";
+            return false;
+        }
+        out_kind = ImageUrlKind::kLocalFile;
+        out_payload_or_path = std::move(p);
+        return true;
+    }
+    if (url[0] == '/') {
+        out_kind = ImageUrlKind::kLocalFile;
+        out_payload_or_path = url;
+        return true;
+    }
+    err = "unsupported image_url scheme (expected data:image/...;base64,..., file://..., or absolute path)";
+    return false;
+}
+
+inline bool parse_openai_mm_content_parts(const JValue* msg,
+                                          std::vector<MmContentPart>& out,
+                                          std::string& err) {
+    out.clear();
+    if (msg == nullptr) return true;
+    const JValue* c = msg->find("content");
+    if (c == nullptr || c->kind == JValue::kNull) return true;
+    if (c->kind == JValue::kStr) {
+        if (!c->str.empty()) {
+            MmContentPart p;
+            p.kind = MmContentPart::kText;
+            p.text = c->str;
+            out.push_back(std::move(p));
+        }
+        return true;
+    }
+    if (c->kind == JValue::kArr) {
+        for (const JValue& part : c->arr) {
+            if (part.kind == JValue::kStr) {
+                if (!part.str.empty()) {
+                    MmContentPart p;
+                    p.kind = MmContentPart::kText;
+                    p.text = part.str;
+                    out.push_back(std::move(p));
+                }
+                continue;
+            }
+            if (part.kind != JValue::kObj) continue;
+            const JValue* ty = part.find("type");
+            const std::string tstr = (ty && ty->kind == JValue::kStr) ? ty->str : std::string();
+            const JValue* iu = part.find("image_url");
+            if (tstr == "image_url" || tstr == "input_image" || (tstr.empty() && iu != nullptr)) {
+                if (iu == nullptr) {
+                    err = "image_url content part missing image_url field";
+                    return false;
+                }
+                std::string url;
+                if (iu->kind == JValue::kObj) {
+                    const JValue* u = iu->find("url");
+                    if (u && u->kind == JValue::kStr) url = u->str;
+                } else if (iu->kind == JValue::kStr) {
+                    url = iu->str;
+                }
+                if (url.empty()) {
+                    err = "image_url content part missing non-empty url";
+                    return false;
+                }
+                MmContentPart p;
+                p.kind = MmContentPart::kImageUrl;
+                p.url = std::move(url);
+                out.push_back(std::move(p));
+                continue;
+            }
+            const JValue* t = part.find("text");
+            if (t != nullptr && t->kind == JValue::kStr) {
+                MmContentPart p;
+                p.kind = MmContentPart::kText;
+                p.text = t->str;
+                out.push_back(std::move(p));
+            }
+        }
+        return true;
+    }
+    return true;
+}
+
+inline std::vector<gx::vis::VisSpanKey> vis_spans_for_prefix(
+    const std::vector<gx::vis::VisSpanKey>& spans, size_t prefix_len) {
+    std::vector<gx::vis::VisSpanKey> out;
+    for (const auto& sp : spans) {
+        if ((size_t)sp.tok_start + (size_t)sp.tok_len > prefix_len) break;
+        out.push_back(sp);
+    }
+    return out;
+}
+
+inline bool vis_spans_equal(const std::vector<gx::vis::VisSpanKey>& a,
+                            const std::vector<gx::vis::VisSpanKey>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!a[i].same_span_and_content(b[i])) return false;
+    }
+    return true;
+}
+
+inline bool vis_pos_is_mid_image(const std::vector<gx::vis::VisSpanKey>& spans, int pos) {
+    for (const auto& sp : spans) {
+        if (pos <= sp.tok_start) break;
+        if (pos < sp.tok_start + sp.tok_len) return true;
+    }
+    return false;
+}
+
+// Select ONLY uncached images whose tok_start falls within [from .. upto) and rebase emb_row0
+// starting from 0 so Phase-0 GPU vision encoding completely skips already-cached images!
+inline void select_uncached_vis_spans(const std::vector<gx::vis::PreprocImage>& all_imgs,
+                                      const std::vector<gx::vis::VisSpanKey>& all_spans,
+                                      int from, int upto,
+                                      std::vector<gx::vis::PreprocImage>& out_imgs,
+                                      std::vector<gx::vis::VisSpanKey>& out_spans,
+                                      int32_t& out_total_llm) {
+    out_imgs.clear();
+    out_spans.clear();
+    out_total_llm = 0;
+    const size_t n = std::min(all_imgs.size(), all_spans.size());
+    for (size_t i = 0; i < n; ++i) {
+        const auto& sp = all_spans[i];
+        if (sp.tok_start >= from && sp.tok_start < upto) {
+            gx::vis::VisSpanKey rebased = sp;
+            rebased.emb_row0 = out_total_llm;
+            out_total_llm += sp.tok_len;
+            out_imgs.push_back(all_imgs[i]);
+            out_spans.push_back(rebased);
+        }
+    }
+}
+
+using ImageResolveFn = std::function<bool(const std::string& url,
+                                          gx::vis::PreprocImage& out_img,
+                                          std::string& err)>;
+
+// Expand an OpenAI /v1/chat/completions JSON body into token IDs + PreprocImages + VisSpanKeys,
+// preserving exact interleaved order of text and image_url parts without emitting literal
+// "<|image_pad|>" strings into BPE tokenization.
+// v0.6.0 NemoChonk `reasoning_effort` (`low`|`high`|`max`, default `"high"`) parser.
+static inline std::string parse_reasoning_effort_json(const JValue& root) {
+    std::string raw = "high";
+    if (const JValue* kw = root.find("chat_template_kwargs")) {
+        if (const JValue* re = kw->find("reasoning_effort")) {
+            raw = re->as_str(raw);
+        }
+    }
+    if (const JValue* re = root.find("reasoning_effort")) {
+        raw = re->as_str(raw);
+    }
+    return Tokenizer::normalize_reasoning_effort(raw);
+}
+
+inline bool expand_multimodal_prompt(const Tokenizer& tok,
+                                     const JValue& root,
+                                     bool mmproj_loaded,
+                                     const ImageResolveFn& resolve_image,
+                                     std::vector<int64_t>& out_ids,
+                                     std::vector<gx::vis::PreprocImage>& out_imgs,
+                                     std::vector<gx::vis::VisSpanKey>& out_spans,
+                                     int& out_snap_skip_tail,
+                                     bool& out_enable_thinking,
+                                     std::string& err,
+                                     int* out_sys_prefix_end = nullptr) {
+    out_ids.clear();
+    out_imgs.clear();
+    out_spans.clear();
+    out_snap_skip_tail = 0;
+    out_enable_thinking = false;
+    if (out_sys_prefix_end) *out_sys_prefix_end = 0;
+
+    const JValue* msgs = root.find("messages");
+    if (msgs == nullptr || msgs->kind != JValue::kArr) {
+        err = "messages[] is required";
+        return false;
+    }
+
+    struct ParsedMsg {
+        std::string role;
+        std::vector<MmContentPart> parts;
+        std::string tool_calls_text;
+    };
+    std::vector<ParsedMsg> pmsgs;
+    pmsgs.reserve(msgs->arr.size());
+    size_t total_images = 0;
+    for (const JValue& m : msgs->arr) {
+        ParsedMsg pm;
+        const JValue* role = m.find("role");
+        pm.role = (role != nullptr) ? role->as_str("user") : std::string("user");
+        if (!parse_openai_mm_content_parts(&m, pm.parts, err)) return false;
+        for (const auto& pt : pm.parts) {
+            if (pt.kind == MmContentPart::kImageUrl) ++total_images;
+        }
+        pm.tool_calls_text = format_history_tool_calls(&m);
+        pmsgs.push_back(std::move(pm));
+    }
+
+    bool thinking = false;
+    if (const JValue* kw = root.find("chat_template_kwargs")) {
+        if (const JValue* et = kw->find("enable_thinking")) thinking = et->as_bool(false);
+    }
+    if (const JValue* et = root.find("enable_thinking")) thinking = et->as_bool(thinking);
+    out_enable_thinking = thinking;
+    const std::string tools_block =
+        build_tools_system_block(root.find("tools"), root.find("tool_choice"));
+
+    // Text-only fast path: 100% identical to v0.3.0 chat_tokens()!
+    if (total_images == 0) {
+        std::vector<Tokenizer::Msg> tmsgs;
+        tmsgs.reserve(pmsgs.size());
+        for (const auto& pm : pmsgs) {
+            Tokenizer::Msg tm;
+            tm.role = pm.role;
+            for (const auto& pt : pm.parts) tm.content += pt.text;
+            tm.tool_calls_text = pm.tool_calls_text;
+            tmsgs.push_back(std::move(tm));
+        }
+        const std::string text = tok.is_tekken_num3
+            ? tok.format_chat_nemochonk(tmsgs, true, parse_reasoning_effort_json(root), tools_block)
+            : tok.format_chat(tmsgs, true, thinking, tools_block);
+        if (tok.is_tekken_num3) {
+            out_enable_thinking = (parse_reasoning_effort_json(root) != "low");
+        }
+        out_ids = g_prompt_lru.encode(tok, text, true);
+        if (out_sys_prefix_end && !tmsgs.empty() && tmsgs[0].role == "system") {
+            std::vector<Tokenizer::Msg> sys_only;
+            sys_only.push_back(tmsgs[0]);
+            const std::string sys_text = tok.format_chat(sys_only, false, thinking, tools_block);
+            const std::vector<int64_t> sys_ids = g_prompt_lru.encode(tok, sys_text, true);
+            size_t lcp = 0;
+            while (lcp < sys_ids.size() && lcp < out_ids.size() && sys_ids[lcp] == out_ids[lcp]) ++lcp;
+            *out_sys_prefix_end = (int)lcp;
+        }
+        const std::vector<int64_t> trailer =
+            tok.encode(tok.format_chat({}, true, thinking, std::string()), true);
+        out_snap_skip_tail = (int)trailer.size();
+        if ((size_t)out_snap_skip_tail >= out_ids.size()) out_snap_skip_tail = 0;
+        return true;
+    }
+
+    if (!mmproj_loaded) {
+        err = "image_url provided but vision projector (--mmproj) is not loaded";
+        return false;
+    }
+    if (!resolve_image) {
+        err = "internal error: no image resolver configured";
+        return false;
+    }
+
+    std::string text_acc;
+    int32_t emb_row_cursor = 0;
+    auto flush_text = [&]() {
+        if (text_acc.empty()) return;
+        const std::vector<int64_t> seg = tok.encode(text_acc, true);
+        out_ids.insert(out_ids.end(), seg.begin(), seg.end());
+        text_acc.clear();
+    };
+    auto emit_parts = [&](const std::vector<MmContentPart>& parts) -> bool {
+        for (const auto& pt : parts) {
+            if (pt.kind == MmContentPart::kText) {
+                text_acc += pt.text;
+            } else {
+                flush_text();
+                ImageUrlKind kind = ImageUrlKind::kInvalid;
+                std::string payload;
+                if (!classify_image_url(pt.url, kind, payload, err)) return false;
+                gx::vis::PreprocImage pimg;
+                if (!resolve_image(pt.url, pimg, err)) return false;
+                if (pimg.h_m <= 0 || pimg.w_m <= 0 || pimg.n_llm != pimg.h_m * pimg.w_m) {
+                    err = "preprocessed image produced invalid merged grid dimensions";
+                    return false;
+                }
+                tok.append_image_span(out_ids, pimg.h_m, pimg.w_m,
+                                      pimg.hash_lo, pimg.hash_hi,
+                                      emb_row_cursor, out_spans);
+                emb_row_cursor += pimg.n_llm;
+                out_imgs.push_back(std::move(pimg));
+            }
+        }
+        return true;
+    };
+
+    bool tools_pending = !tools_block.empty();
+    bool sys_recorded = false;
+    for (const auto& pm : pmsgs) {
+        if (tools_pending && pm.role == "system") {
+            text_acc += "<|im_start|>system\n";
+            if (!emit_parts(pm.parts)) return false;
+            text_acc += "\n\n" + tools_block + "<|im_end|>\n";
+            tools_pending = false;
+            if (out_sys_prefix_end && !sys_recorded) {
+                flush_text();
+                *out_sys_prefix_end = (int)out_ids.size();
+                sys_recorded = true;
+            }
+            continue;
+        }
+        if (pm.role == "tool") {
+            text_acc += "<|im_start|>user\n<tool_response>\n";
+            if (!emit_parts(pm.parts)) return false;
+            text_acc += "\n</tool_response><|im_end|>\n";
+            continue;
+        }
+        text_acc += "<|im_start|>";
+        text_acc += pm.role;
+        text_acc += "\n";
+        if (!thinking && pm.role == "assistant") text_acc += "<think>\n\n</think>\n";
+        const bool had_content = !pm.parts.empty();
+        if (!emit_parts(pm.parts)) return false;
+        if (!pm.tool_calls_text.empty()) {
+            if (had_content) text_acc += "\n";
+            text_acc += pm.tool_calls_text;
+        }
+        text_acc += "<|im_end|>\n";
+        if (out_sys_prefix_end && !sys_recorded && pm.role == "system") {
+            flush_text();
+            *out_sys_prefix_end = (int)out_ids.size();
+            sys_recorded = true;
+        }
+    }
+    if (tools_pending) {
+        text_acc += "<|im_start|>system\n" + tools_block + "<|im_end|>\n";
+    }
+    text_acc += "<|im_start|>assistant\n";
+    if (!thinking) text_acc += "<think>\n\n</think>\n";
+    flush_text();
+
+    const std::vector<int64_t> trailer =
+        tok.encode(tok.format_chat({}, true, thinking, std::string()), true);
+    out_snap_skip_tail = (int)trailer.size();
+    if ((size_t)out_snap_skip_tail >= out_ids.size()) out_snap_skip_tail = 0;
+    return true;
+}
+
+// Expand CLI `--prompt <text>` + `--image <path>` (repeatable) into ChatML token IDs + VisSpanKeys.
+// Explicit `<image>` tags in `prompt` are replaced in order; any unreferenced images are prepended
+// cleanly at the start of the user message.
+inline void expand_cli_multimodal_prompt(const Tokenizer& tok,
+                                         const std::string& prompt,
+                                         const std::vector<gx::vis::PreprocImage>& imgs,
+                                         bool enable_thinking,
+                                         std::vector<int64_t>& out_ids,
+                                         std::vector<gx::vis::VisSpanKey>& out_spans) {
+    out_ids.clear();
+    out_spans.clear();
+    if (imgs.empty()) {
+        const std::string txt = tok.format_chat({{"user", prompt, ""}}, true, enable_thinking);
+        out_ids = tok.encode(txt, true);
+        return;
+    }
+    const std::string kTag = "<image>";
+    std::vector<size_t> tag_pos;
+    size_t scan = 0;
+    while (tag_pos.size() < imgs.size()) {
+        const size_t f = prompt.find(kTag, scan);
+        if (f == std::string::npos) break;
+        tag_pos.push_back(f);
+        scan = f + kTag.size();
+    }
+    const size_t n_prepend = imgs.size() - tag_pos.size();
+
+    std::string text_acc = "<|im_start|>user\n";
+    int32_t emb_row_cursor = 0;
+    auto flush_text = [&]() {
+        if (text_acc.empty()) return;
+        const std::vector<int64_t> seg = tok.encode(text_acc, true);
+        out_ids.insert(out_ids.end(), seg.begin(), seg.end());
+        text_acc.clear();
+    };
+    auto emit_img = [&](size_t idx) {
+        flush_text();
+        const auto& im = imgs[idx];
+        tok.append_image_span(out_ids, im.h_m, im.w_m, im.hash_lo, im.hash_hi,
+                              emb_row_cursor, out_spans);
+        emb_row_cursor += im.n_llm;
+    };
+
+    for (size_t i = 0; i < n_prepend; ++i) emit_img(i);
+    size_t cursor = 0;
+    for (size_t ti = 0; ti < tag_pos.size(); ++ti) {
+        if (tag_pos[ti] > cursor) text_acc.append(prompt, cursor, tag_pos[ti] - cursor);
+        emit_img(n_prepend + ti);
+        cursor = tag_pos[ti] + kTag.size();
+    }
+    if (cursor < prompt.size()) text_acc.append(prompt, cursor, prompt.size() - cursor);
+    text_acc += "<|im_end|>\n<|im_start|>assistant\n";
+    if (!enable_thinking) text_acc += "<think>\n\n</think>\n";
+    flush_text();
+}
+
+// Pure-C++ per-slot M-RoPE state tracker for ContBatchScheduler (tested directly in host_unit_v035_http_mm.cpp).
+struct ContBatchMropeTracker {
+    gx::vis::MropeDevState state = gx::vis::make_default_mrope_dev_state();
+
+    void reset_all() {
+        state = gx::vis::make_default_mrope_dev_state();
+    }
+    void on_slot_admit(int slot) {
+        if (slot < 0 || slot >= gx::vis::kMaxMropeSlots) return;
+        state.slot_delta[slot] = 0;
+        state.slot_open[slot]  = gx::vis::kInactiveOpenGrp;
+    }
+    void on_slot_mrope_update(int slot, int32_t delta, const gx::vis::MropeOpenGrp& og) {
+        if (slot < 0 || slot >= gx::vis::kMaxMropeSlots) return;
+        state.slot_delta[slot] = delta;
+        state.slot_open[slot]  = og;
+    }
+    void bind_single_slot(int slot) {
+        if (slot < 0 || slot >= gx::vis::kMaxMropeSlots) return;
+        state.delta    = state.slot_delta[slot];
+        state.open_grp = state.slot_open[slot];
+    }
+    void on_slot_decode_advance(int slot, int new_pos) {
+        if (slot < 0 || slot >= gx::vis::kMaxMropeSlots) return;
+        if (state.slot_open[slot].blk >= 0 && (new_pos >> 2) > state.slot_open[slot].blk) {
+            state.slot_open[slot] = gx::vis::kInactiveOpenGrp;
+        }
+    }
+    void on_slot_retire(int slot) {
+        if (slot < 0 || slot >= gx::vis::kMaxMropeSlots) return;
+        state.slot_delta[slot] = 0;
+        state.slot_open[slot]  = gx::vis::kInactiveOpenGrp;
+        if (slot == 0) {
+            state.delta    = 0;
+            state.open_grp = gx::vis::kInactiveOpenGrp;
+        }
+    }
+};
+
+// Pure-C++ multi-chunk 3D M-RoPE planner for ContBatchScheduler:
+// Precomputes full [0 .. pf_body) 3D M-RoPE coordinates once per multimodal slot so images
+// spanning arbitrary g_prefill_batch_chunk boundaries (e.g., 1024-tok image across 512-tok
+// chunks) and straddling 4-token QSAIndexer groups resolve bit-identically to single-chunk prefill.
+struct ContBatchVisPrefillPlan {
+    std::vector<gx::vis::MropePos3D> pos3d_body;
+    int32_t body_end_delta = 0;
+    gx::vis::MropeOpenGrp body_end_open = gx::vis::kInactiveOpenGrp;
+    int32_t pf_body = 0;
+    bool built = false;
+
+    void clear() {
+        pos3d_body.clear();
+        pos3d_body.shrink_to_fit();
+        body_end_delta = 0;
+        body_end_open = gx::vis::kInactiveOpenGrp;
+        pf_body = 0;
+        built = false;
+    }
+
+    void init(int32_t body_len, const std::vector<gx::vis::VisSpanKey>& spans) {
+        clear();
+        pf_body = body_len;
+        if (body_len > 0 && !spans.empty()) {
+            gx::vis::build_mrope_positions(0, body_len, spans, 0, gx::vis::kInactiveOpenGrp,
+                                           pos3d_body, body_end_delta, body_end_open);
+        }
+        built = true;
+    }
+
+    gx::vis::VisPrefillView make_chunk_view(int32_t chunk_pos0, int32_t take,
+                                            const std::vector<float>& vis_emb,
+                                            int32_t emb_dim,
+                                            const std::vector<gx::vis::VisSpanKey>& spans,
+                                            bool& out_chunk_has_imgs) const {
+        out_chunk_has_imgs = false;
+        for (const auto& sp : spans) {
+            if (sp.tok_start < chunk_pos0 + take && sp.tok_start + sp.tok_len > chunk_pos0) {
+                out_chunk_has_imgs = true;
+                break;
+            }
+        }
+        gx::vis::VisPrefillView view{};
+        view.emb_f32    = vis_emb.empty() ? nullptr : vis_emb.data();
+        view.total_llm  = (emb_dim > 0) ? (int32_t)(vis_emb.size() / (size_t)emb_dim) : 0;
+        view.emb_dim    = emb_dim;
+        view.spans      = spans.empty() ? nullptr : spans.data();
+        view.n_spans    = (int32_t)spans.size();
+        if (!pos3d_body.empty() && take > 0 && chunk_pos0 >= 0) {
+            // Align base down to 4-token QSAIndexer group boundary so any completing block 4*blk
+            // inside [chunk_pos0 .. chunk_pos0 + take) finds its exact 3D start coordinate.
+            const int32_t base_al = chunk_pos0 & ~3;
+            const int32_t end_pos = std::min<int32_t>(chunk_pos0 + take, (int32_t)pos3d_body.size());
+            if (end_pos > base_al) {
+                view.pos3d      = pos3d_body.data() + base_al;
+                view.pos3d_base = base_al;
+                view.n_pos3d    = end_pos - base_al;
+            }
+        }
+        view.prev_delta = 0;
+        view.prev_open  = gx::vis::kInactiveOpenGrp;
+        return view;
+    }
+};
+
+// v0.6.0-rc2 (F3: Bugs 3B & 3C): Shared pure-host schema/tool_choice wiring and OutParser bypass
+// helpers (used verbatim by parse_common() / handle_completion* and tested directly by host unit
+// tests under GX_HTTP_SERVER_MM_HOST_UNIT).
+static inline bool configure_request_schema_masker(const JValue& root,
+                                                   gx::v05::JsonSchemaMasker& out_masker,
+                                                   bool& out_is_json_response_format,
+                                                   std::string& err) {
+    out_masker.clear();
+    out_is_json_response_format = false;
+    if (const JValue* rf = root.find("response_format")) {
+        if (!gx::v05::JsonSchemaMasker::from_response_format(*rf, out_masker, err)) {
+            return false;
+        }
+        if (const JValue* ty = rf->find("type");
+            ty && ty->kind == JValue::kStr &&
+            (ty->str == "json_schema" || ty->str == "json_object")) {
+            out_is_json_response_format = true;
+        }
+    }
+    if (!out_masker.active()) {
+        if (const JValue* tools_j = root.find("tools");
+            tools_j && tools_j->kind == JValue::kArr && !tools_j->arr.empty()) {
+            const JValue* tc_j = root.find("tool_choice");
+            if (!gx::v05::JsonSchemaMasker::from_tools(*tools_j, tc_j, out_masker, err)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static inline OutEvent feed_chat_delta(OutParser& parser, const std::string& delta,
+                                       bool bypass_out_parser) {
+    if (bypass_out_parser) {
+        OutEvent ev;
+        ev.content = delta;
+        return ev;
+    }
+    return parser.feed(delta);
+}
+
+static inline OutEvent flush_chat_parser(OutParser& parser, bool bypass_out_parser) {
+    if (bypass_out_parser) return OutEvent{};
+    return parser.flush();
+}
+
+#if !defined(GX_HTTP_SERVER_MM_HOST_UNIT)
 
 // 44.56 + §52.2 + Stage 6 Wave 6.5: multi-session RAM/NVMe checkpoint store (off unless --kv-cache-dir or --kv-ram-cache-* is given)
 static gxnvme::SessionStore g_nvme_store;
@@ -86,10 +1061,13 @@ static void serve_chunk_prime(Engine& E, const int64_t* toks, int T, int pos, in
 struct PrefixCache {
     std::vector<int64_t> live;   // tokens whose forward pass has run (logits are for live.size())
     std::vector<int64_t> snap;   // prompt covered by the pre-reply snapshot
+    std::vector<gx::vis::VisSpanKey> live_vis;   // v0.3.5: image spans inside `live` (collision-proof)
+    std::vector<gx::vis::VisSpanKey> snap_vis;   // v0.3.5: image spans inside `snap` (collision-proof)
     bool snap_ok = false;
     // 44.55: how many MTP KV cells (0 .. mtp_primed-1) hold main-model residuals.  Append-only, so
     // a snapshot restore can only shorten the valid prefix.
     int mtp_primed = 0;
+    int df2_primed = 0;
 };
 
 // ------------------------------------------------------------------ §48.4b Tail-Replay cache
@@ -106,6 +1084,7 @@ struct TailReplayStats {
 
 struct TailReplaySlot {
     std::vector<int64_t> ids;
+    std::vector<gx::vis::VisSpanKey> vis;   // v0.3.5: image spans inside `ids`
     std::vector<uint8_t> blob[2];
     uint64_t seq = 0;
 };
@@ -137,22 +1116,25 @@ public:
     // Capture one exact checkpoint for the prefix ids[0 .. ntokens).  State on both devices must
     // already be consistent at this prefix and streams synchronised (the chunk hook path satisfies
     // that; the T<=8 loop synchronises via the same rule).
-    bool capture(Engine& E, const std::vector<int64_t>& ids, int ntokens) {
+    bool capture(Engine& E, const std::vector<int64_t>& ids, int ntokens,
+                 const std::vector<gx::vis::VisSpanKey>* vis = nullptr) {
         refresh_env();
         if (max_slots <= 0 || stride <= 0 || ntokens <= 0 || ntokens > (int)ids.size()) return false;
         if (E.c[0].P.gdn_i8 != 0) return false;   // FP32 state only; int8 quantised SSM is out of scope
+        if (vis && vis_pos_is_mid_image(*vis, ntokens)) return false;  // never split mid-image
         const size_t total = payload_bytes(E);
         if (total == 0) return false;
         if (!ensure_pin(total)) return false;
         std::vector<int64_t> key(ids.begin(), ids.begin() + ntokens);
         TailReplaySlot tmp;
         tmp.ids = std::move(key);
+        if (vis && !vis->empty()) tmp.vis = vis_spans_for_prefix(*vis, (size_t)ntokens);
         for (int r = 0; r < gx::ActiveSpec::kTP; ++r) tmp.blob[r].assign(total, 0);
         if (!copy_out(E, tmp, total)) return false;
         tmp.seq = ++next_seq;
         TailReplaySlot* slot = nullptr;
         for (auto& s : slots) {
-            if (s.ids == tmp.ids) { slot = &s; break; }
+            if (s.ids == tmp.ids && vis_spans_equal(s.vis, tmp.vis)) { slot = &s; break; }
         }
         if (!slot) {
             if ((int)slots.size() < max_slots) {
@@ -175,20 +1157,29 @@ public:
         return true;
     }
 
-    // Longest valid checkpoint strictly shorter than `upto` whose ids are an exact prefix of
-    // `wanted` AND of `live` (the QSA KV exactness invariant).
-    TailReplaySlot* find_best(const std::vector<int64_t>& live, const std::vector<int64_t>& wanted,
+    // Longest valid checkpoint strictly shorter than `upto` whose ids AND vision spans are an exact
+    // prefix of `wanted` AND of `live` (the QSA KV exactness + collision-immunity invariant).
+    TailReplaySlot* find_best(const std::vector<int64_t>& live,
+                              const std::vector<gx::vis::VisSpanKey>& live_vis,
+                              const std::vector<int64_t>& wanted,
+                              const std::vector<gx::vis::VisSpanKey>& wanted_vis,
                               int upto) {
         refresh_env();
         TailReplaySlot* best = nullptr;
         for (auto& s : slots) {
             const int nt = (int)s.ids.size();
             if (nt <= 0 || nt >= upto) continue;
-            if (gxsrv::lcp_len(s.ids, wanted) != (size_t)nt) continue;
-            if (gxsrv::lcp_len(live, s.ids) != (size_t)nt) continue;
+            if (gx::vis::lcp_len_vis(s.ids, s.vis, wanted, wanted_vis) != (size_t)nt) continue;
+            if (gx::vis::lcp_len_vis(live, live_vis, s.ids, s.vis) != (size_t)nt) continue;
             if (!best || nt > (int)best->ids.size()) best = &s;
         }
         return best;
+    }
+
+    TailReplaySlot* find_best(const std::vector<int64_t>& live, const std::vector<int64_t>& wanted,
+                              int upto) {
+        static const std::vector<gx::vis::VisSpanKey> kEmptyVis;
+        return find_best(live, kEmptyVis, wanted, kEmptyVis, upto);
     }
 
     bool restore(Engine& E, TailReplaySlot& slot) {
@@ -315,21 +1306,26 @@ private:
     uint64_t next_seq = 0;
 };
 
-// Scoped pointer to the full prompt ids for the chunk hook (the chunk hook receives only the
-// per-chunk slice, and pipelined host fill pre-pushes E.hist ahead of the GPU position).
+// Scoped pointer to the full prompt ids (+ optional vision spans) for the chunk hook (the chunk
+// hook receives only the per-chunk slice, and pipelined host fill pre-pushes E.hist ahead of GPU).
 static const std::vector<int64_t>* g_tail_prompt_ids = nullptr;
+static const std::vector<gx::vis::VisSpanKey>* g_tail_prompt_vis = nullptr;
 static int g_tail_prompt_from = 0;
 
 struct TailPromptScope {
     const std::vector<int64_t>* prev_ids;
+    const std::vector<gx::vis::VisSpanKey>* prev_vis;
     int prev_from;
-    TailPromptScope(const std::vector<int64_t>& ids, int from)
-        : prev_ids(g_tail_prompt_ids), prev_from(g_tail_prompt_from) {
+    TailPromptScope(const std::vector<int64_t>& ids, int from,
+                    const std::vector<gx::vis::VisSpanKey>* vis = nullptr)
+        : prev_ids(g_tail_prompt_ids), prev_vis(g_tail_prompt_vis), prev_from(g_tail_prompt_from) {
         g_tail_prompt_ids = &ids;
+        g_tail_prompt_vis = vis;
         g_tail_prompt_from = from;
     }
     ~TailPromptScope() {
         g_tail_prompt_ids = prev_ids;
+        g_tail_prompt_vis = prev_vis;
         g_tail_prompt_from = prev_from;
     }
 };
@@ -348,7 +1344,7 @@ static void serve_chunk_prime_and_tail(Engine& E, const int64_t* toks, int T, in
     const int new_pos = pos + T;
     const int stride = tc.stride_val();
     if (tail_boundary_hit(pos, new_pos, stride) && new_pos <= (int)g_tail_prompt_ids->size())
-        (void)tc.capture(E, *g_tail_prompt_ids, new_pos);
+        (void)tc.capture(E, *g_tail_prompt_ids, new_pos, g_tail_prompt_vis);
 }
 
 struct ServeCfg {
@@ -392,7 +1388,15 @@ static bool serve_snap_ensure(Engine& E) {
         size_t fr = 0, tot = 0;
         GXH(hipSetDevice(E.c[r].dev));
         GXH(hipMemGetInfo(&fr, &tot));
-        if (fr < (size_t)512 * 1024 * 1024) return false;
+        if (fr < (size_t)512 * 1024 * 1024) {
+            if (g_vis_engine.is_loaded() &&
+                g_vis_engine.active_mode() == gx::vis::ResidencyMode::kVram) {
+                g_vis_engine.evict_vram_lease();
+                GXH(hipSetDevice(E.c[r].dev));
+                GXH(hipMemGetInfo(&fr, &tot));
+            }
+            if (fr < (size_t)512 * 1024 * 1024) return false;
+        }
     }
     for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
         GXH(hipSetDevice(E.c[r].dev));
@@ -438,22 +1442,73 @@ static std::mutex g_engine_mu;   // one request at a time: the engine is a singl
 // pipeline) only accepts pos0 == 0, so it is not used here; kMaxT-wide windows reach the same
 // weights-once-per-8-tokens amortisation and are the path §44.18 proved exact.
 static bool serve_prefill(Engine& E, const std::vector<int64_t>& ids, int from, int upto,
-                          int pos0, int* fed_out, int* mtp_primed_io = nullptr) {
-    // 44.52: `upto` is the exclusive end of the tokens this call must materialise.  It used to be
-    // ids.size(), and serve_prepare() then prefilled the whole prompt while the caller prefilled the
-    // assistant-header tail a second time - the double feed desynchronised E.hist/P.cur_pos and made
-    // the next run_token_graph() fail (the 44.51 4K HTTP 500).
+                          int pos0, int* fed_out, int* mtp_primed_io = nullptr,
+                          const std::vector<gx::vis::PreprocImage>* req_imgs = nullptr,
+                          const std::vector<gx::vis::VisSpanKey>* req_spans = nullptr,
+                          int df2_tail_start = -1, int* df2_primed_io = nullptr) {
+    // 44.52: `upto` is the exclusive end of the tokens this call must materialise.
     if (upto > (int)ids.size()) upto = (int)ids.size();
     const int n = (upto > from ? upto : from) - from;
     if (n <= 0) return true;
-    // 44.51: prompts of 64+ tokens go through the WMMA chunked prefill at an arbitrary pos0;
-    // short prompts (including the selftest, which compares against the T<=8 path) stay exact.
-    // 44.52: the WMMA chunk path still fails inside --serve with rc 4 (chunk failed) on the first
-    // long prompt - the per-layer chunk scratch collides with the serve allocations - so it stays
-    // OPT-IN until that is fixed.  The default is the exact T<=8 loop (222 tok/s on a 5k prompt).
-    // 44.55: MTP drafter priming.  `*mtp_primed_io` counts the MTP KV cells whose residual has been
-    // handed to the drafter; the chunk boundary is bridged with whatever E.c[0].P.R holds, and every
-    // chunk/token below commits one more cell (so cells 0 .. pos0+n-2 are exact afterwards).
+
+    // v0.3.5: Select ONLY uncached images in [from .. upto) (skips already-cached Turn-1 images!).
+    std::vector<gx::vis::PreprocImage> slice_imgs;
+    std::vector<gx::vis::VisSpanKey> slice_spans;
+    int32_t slice_total_llm = 0;
+    if (req_imgs && req_spans && !req_spans->empty()) {
+        select_uncached_vis_spans(*req_imgs, *req_spans, from, upto,
+                                  slice_imgs, slice_spans, slice_total_llm);
+    }
+    std::vector<float> vis_emb_f32;
+    if (!slice_imgs.empty()) {
+        gx::vis::VisEncodeStats vstats{};
+        std::string verr;
+        if (!run_vision_phase0(E, slice_imgs, vis_emb_f32, &vstats, verr)) {
+            std::fprintf(stderr, "[serve] Phase-0 vision encode failed: %s\n", verr.c_str());
+            return false;
+        }
+        if (std::getenv("GX_SERVE_TRACE")) {
+            std::printf("[serve] vision phase0 %d img (%d raw -> %d llm) in %.2f ms (mode=%s, malloc=%llu)\n",
+                        vstats.n_images, vstats.total_raw, vstats.total_llm, vstats.encode_ms,
+                        gx::vis::residency_mode_name(vstats.used_mode),
+                        (unsigned long long)vstats.n_hip_malloc);
+            std::fflush(stdout);
+        }
+    }
+
+    const int32_t prev_delta = E.mrope_host.delta;
+    const gx::vis::MropeOpenGrp prev_open = E.mrope_host.open_grp;
+    const bool has_slice_imgs = !slice_spans.empty();
+    const bool mrope_active = has_slice_imgs || (prev_delta != 0) || (prev_open.blk >= 0);
+
+    std::vector<gx::vis::MropePos3D> pos3d_body;
+    int32_t body_delta = prev_delta;
+    gx::vis::MropeOpenGrp body_open = prev_open;
+    int32_t end_delta = prev_delta;
+    gx::vis::MropeOpenGrp end_open = prev_open;
+    gx::vis::VisPrefillView vis_view{};
+    const gx::vis::VisPrefillView* vis_view_ptr = nullptr;
+    if (mrope_active) {
+        if (n > 1) {
+            gx::vis::build_mrope_positions(pos0, n - 1, slice_spans, prev_delta, prev_open,
+                                           pos3d_body, body_delta, body_open);
+        }
+        std::vector<gx::vis::MropePos3D> pos3d_tail;
+        gx::vis::build_mrope_positions(pos0 + n - 1, 1, slice_spans, body_delta, body_open,
+                                       pos3d_tail, end_delta, end_open);
+        vis_view.emb_f32    = vis_emb_f32.empty() ? nullptr : vis_emb_f32.data();
+        vis_view.total_llm  = slice_total_llm;
+        vis_view.emb_dim    = gx::ActiveSpec::kEmbd;
+        vis_view.spans      = slice_spans.empty() ? nullptr : slice_spans.data();
+        vis_view.n_spans    = (int32_t)slice_spans.size();
+        vis_view.pos3d      = pos3d_body.empty() ? nullptr : pos3d_body.data();
+        vis_view.pos3d_base = pos0;
+        vis_view.n_pos3d    = (int32_t)pos3d_body.size();
+        vis_view.prev_delta = prev_delta;
+        vis_view.prev_open  = prev_open;
+        vis_view_ptr = &vis_view;
+    }
+
     const int srv_max_pos = E.c[0].P.kv_i8 ? E.c[0].P.kv_max : tp2::kMaxPos;
     const bool want_mtp = (mtp_primed_io != nullptr) && (g_spec > 0) && mtp::mtp_ready(g_mtp) &&
                           (std::getenv("GX_SERVE_NO_SPEC") == nullptr) &&
@@ -470,23 +1525,75 @@ static bool serve_prefill(Engine& E, const std::vector<int64_t>& ids, int from, 
         explicit PrimeIoGuard(int* cur) : prev(g_prime_io) { g_prime_io = cur; }
         ~PrimeIoGuard() { g_prime_io = prev; }
     } prime_io_guard(want_mtp ? mtp_primed_io : nullptr);
-    TailPromptScope tail_scope(ids, from);
-    if (g_prefill_chunk >= 32 && n >= 64 && std::getenv("GX_SERVE_NO_WMMA_PF") == nullptr) {
+    TailPromptScope tail_scope(ids, from, req_spans);
+    const bool want_wmma = has_slice_imgs
+                               ? (n >= 2)
+                               : (g_prefill_chunk >= 32 && n >= 64 &&
+                                  std::getenv("GX_SERVE_NO_WMMA_PF") == nullptr);
+    const bool want_df2 = (df2_primed_io != nullptr) && (df2_tail_start >= 0) &&
+                          df2::df2_ready(g_df2) && (g_spec > 0) &&
+                          (std::getenv("GX_SERVE_NO_SPEC") == nullptr) &&
+                          (pos0 + n < srv_max_pos - 16);
+    if (want_wmma) {
         const auto tw0 = std::chrono::steady_clock::now();
-        // 44.52: pf_chunk_run_at returns 0 on success.  The first cut tested it as a bool, so a
-        // SUCCESSFUL chunk prefill aborted the request and the fallback never engaged; now a failure
-        // (3 = arena alloc, 4 = chunk) simply drops through to the verified T<=8 loop below.
-        const int prc = prefill::pfch::pf_chunk_run_at(E, ids.data() + from, n - 1, g_prefill_chunk,
-                                                      pos0, nullptr);
+        const int pf_chunk = (g_prefill_chunk >= 32) ? g_prefill_chunk : 2048;
+        const int body_n = n - 1;
+        const int ov_a = want_df2 ? std::max(pos0, df2_tail_start) : pos0;
+        const int ov_b = pos0 + body_n;
+        const int ov_n = want_df2 ? std::max(0, ov_b - ov_a) : 0;
+        const int fk = want_df2 ? (g_df2.mod.cfg.n_taps * g_df2.mod.cfg.H) : 0;
+        __half* h_df2_tap = nullptr;
+        __half* d_df2_tap = nullptr;
+        if (want_df2 && ov_n > 0) {
+            GXH(hipSetDevice(E.c[0].dev));
+            GXH(hipHostMalloc((void**)&h_df2_tap, (size_t)ov_n * (size_t)fk * sizeof(__half),
+                              hipHostMallocPortable | hipHostMallocMapped));
+            GXH(hipHostGetDevicePointer((void**)&d_df2_tap, h_df2_tap, 0));
+            prefill::pfch::pf_df2_tap_set(
+                d_df2_tap, ov_a, ov_n, g_df2.mod.cfg.n_taps,
+                E.c[0].P.df2_tap_entry, E.c[0].P.df2_tap_block_input != 0);
+        }
+        const int prc = prefill::pfch::pf_chunk_run_at(E, ids.data() + from, body_n, pf_chunk,
+                                                       pos0, nullptr, vis_view_ptr);
+        if (want_df2 && ov_n > 0) prefill::pfch::pf_df2_tap_clear();
         if (prc == 0) {
+            if (want_df2 && ov_n > 0) {
+                GXH(hipSetDevice(E.c[0].dev));
+                for (int off = 0; off < ov_n; off += gx_df2::kMaxBlock) {
+                    const int B = std::min(gx_df2::kMaxBlock, ov_n - off);
+                    const int64_t nel = (int64_t)B * (int64_t)fk;
+                    df2::k_df2_f16_to_f32<<<tp2::grd(nel, 256), 256, 0, E.st[0]>>>(
+                        d_df2_tap + (size_t)off * (size_t)fk, g_df2.d_pf_batch_f32, nel);
+                    g_df2.mod.ingest_context(g_df2.d_pf_batch_f32, B, ov_a + off, E.st[0]);
+                }
+                GXH(hipStreamSynchronize(E.st[0]));
+            }
+            if (h_df2_tap) { (void)hipHostFree(h_df2_tap); h_df2_tap = nullptr; }
             pool_after_prefill(E);
+            if (mrope_active) {
+                E.mrope_host.delta    = body_delta;
+                E.mrope_host.open_grp = body_open;
+                sync_mrope_dev(E);
+            }
             if (!run_token_graph(E, ids[(size_t)(from + n - 1)], pos0 + n - 1, nullptr))
                 return false;
+            if (want_df2) {
+                if (pos0 + n - 1 >= df2_tail_start) {
+                    GXH(hipSetDevice(E.c[0].dev));
+                    g_df2.mod.ingest_context(g_df2.d_tap_t1, 1, pos0 + n - 1, E.st[0]);
+                }
+                *df2_primed_io = pos0 + n;
+            }
+            if (mrope_active) {
+                E.mrope_host.delta    = end_delta;
+                E.mrope_host.open_grp = end_open;
+                sync_mrope_dev(E);
+            }
             // End-of-prefill checkpoint when the full prompt lands exactly on a stride boundary.
             TailReplayCache& tc = TailReplayCache::inst();
             tc.refresh_env();
             if (tc.stride_val() > 0 && (pos0 + n) % tc.stride_val() == 0)
-                (void)tc.capture(E, ids, pos0 + n);
+                (void)tc.capture(E, ids, pos0 + n, req_spans);
             if (std::getenv("GX_SERVE_TRACE")) {
                 const double wms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - tw0).count();
@@ -498,10 +1605,23 @@ static bool serve_prefill(Engine& E, const std::vector<int64_t>& ids, int from, 
             g_prime_io = nullptr;
             return true;
         }
-        if (prc == 5 || kv_pager_has_io_error()) { g_prime_io = nullptr; return false; }
+        if (h_df2_tap) { (void)hipHostFree(h_df2_tap); h_df2_tap = nullptr; }
+        if (has_slice_imgs || prc == 5 || kv_pager_has_io_error()) {
+            if (has_slice_imgs) {
+                std::fprintf(stderr, "[serve] multimodal WMMA prefill failed (rc=%d)\n", prc);
+            }
+            g_prime_io = nullptr;
+            return false;
+        }
         std::printf("[serve] wmma prefill unavailable (rc %d), using the T<=8 loop\n", prc);
         std::fflush(stdout);
     }
+    if (has_slice_imgs) {
+        std::fprintf(stderr, "[serve] multimodal prompt requires >= 2 tokens for Phase-1 prefill\n");
+        g_prime_io = nullptr;
+        return false;
+    }
+    if (mrope_active) sync_mrope_dev(E);
     int done = 0;
     const int m = n - 1;   // the last token always goes through the T=1 path (logits ready)
     int prev_capture_pos = pos0;
@@ -510,10 +1630,22 @@ static bool serve_prefill(Engine& E, const std::vector<int64_t>& ids, int from, 
         if (T > (int)kMaxT) T = (int)kMaxT;
         if (T < 2) {
             if (!run_token_graph(E, ids[(size_t)(from + done)], pos0 + done, nullptr)) return false;
+            if (want_df2 && (pos0 + done) >= df2_tail_start) {
+                GXH(hipSetDevice(E.c[0].dev));
+                g_df2.mod.ingest_context(g_df2.d_tap_t1, 1, pos0 + done, E.st[0]);
+            }
             done += 1;
             continue;
         }
         if (!run_batch_fast(E, ids.data() + from + done, T, pos0 + done, true, true)) return false;
+        if (want_df2 && (pos0 + done + T) > df2_tail_start) {
+            const int ov_a = std::max(pos0 + done, df2_tail_start);
+            const int off = ov_a - (pos0 + done);
+            const int ov_n = (pos0 + done + T) - ov_a;
+            const int fk = g_df2.mod.cfg.n_taps * g_df2.mod.cfg.H;
+            GXH(hipSetDevice(E.c[0].dev));
+            g_df2.mod.ingest_context(g_df2.d_tap_bt + (size_t)off * (size_t)fk, ov_n, ov_a, E.st[0]);
+        }
         kv_pager_commit_pos(E, pos0 + done + T);
         if (want_mtp && *mtp_primed_io == pos0 + done) {
             float* rb = serve_R_pin((size_t)kMaxT * (size_t)kD);
@@ -534,14 +1666,31 @@ static bool serve_prefill(Engine& E, const std::vector<int64_t>& ids, int from, 
         tc.refresh_env();
         const int new_pos = pos0 + done;
         if (tail_boundary_hit(prev_capture_pos, new_pos, tc.stride_val()))
-            (void)tc.capture(E, ids, new_pos);
+            (void)tc.capture(E, ids, new_pos, req_spans);
         prev_capture_pos = new_pos;
     }
+    if (mrope_active) {
+        E.mrope_host.delta    = body_delta;
+        E.mrope_host.open_grp = body_open;
+        sync_mrope_dev(E);
+    }
     if (!run_token_graph(E, ids[(size_t)(from + n - 1)], pos0 + n - 1, nullptr)) return false;
+    if (want_df2) {
+        if (pos0 + n - 1 >= df2_tail_start) {
+            GXH(hipSetDevice(E.c[0].dev));
+            g_df2.mod.ingest_context(g_df2.d_tap_t1, 1, pos0 + n - 1, E.st[0]);
+        }
+        *df2_primed_io = pos0 + n;
+    }
+    if (mrope_active) {
+        E.mrope_host.delta    = end_delta;
+        E.mrope_host.open_grp = end_open;
+        sync_mrope_dev(E);
+    }
     TailReplayCache& tc_end = TailReplayCache::inst();
     tc_end.refresh_env();
     if (tc_end.stride_val() > 0 && (pos0 + n) % tc_end.stride_val() == 0)
-        (void)tc_end.capture(E, ids, pos0 + n);
+        (void)tc_end.capture(E, ids, pos0 + n, req_spans);
     if (want_mtp && *mtp_primed_io == pos0 + n - 2) *mtp_primed_io = pos0 + n - 1;
     if (fed_out) *fed_out = n;
     g_prime_io = nullptr;
@@ -597,46 +1746,74 @@ static size_t lcp_len(const std::vector<int64_t>& a, const std::vector<int64_t>&
 // Returns the number of prompt tokens reused (skipped).  Only the first `upto` tokens of `ids` are
 // materialised: serve mode snapshots at the user/assistant boundary so that a following turn - with
 // or without our <think></think> wrapper - still finds an exact state to restore.
-static int serve_prepare(Engine& E, const std::vector<int64_t>& ids, int upto, PrefixCache& pc) {
+static int serve_prepare(Engine& E, const std::vector<int64_t>& ids, int upto, PrefixCache& pc,
+                         const std::vector<gx::vis::PreprocImage>* req_imgs = nullptr,
+                         const std::vector<gx::vis::VisSpanKey>* req_spans = nullptr,
+                         int df2_tail_start = -1) {
+    static const std::vector<gx::vis::VisSpanKey> kEmptyVis;
+    const std::vector<gx::vis::VisSpanKey>& rvis = req_spans ? *req_spans : kEmptyVis;
     if (upto > (int)ids.size()) upto = (int)ids.size();
     if (upto <= 0) return -1;
-    // A: exact live continuation
-    if (!pc.live.empty() && (int)pc.live.size() < upto && lcp_len(pc.live, ids) == pc.live.size()) {
+    // A: exact live continuation (collision-proof across same-resolution distinct images!)
+    if (!pc.live.empty() && (int)pc.live.size() < upto &&
+        gx::vis::lcp_len_vis(pc.live, pc.live_vis, ids, rvis) == pc.live.size()) {
         const int from = (int)pc.live.size();
-        if (!serve_prefill(E, ids, from, upto, from, nullptr, &pc.mtp_primed)) return -1;
+        gx::vis::mrope_state_at_prefix((size_t)from, pc.live_vis,
+                                       E.mrope_host.delta, E.mrope_host.open_grp);
+        sync_mrope_dev(E);
+        const int dts = (df2_tail_start >= 0 && pc.df2_primed == from) ? df2_tail_start : -1;
+        if (!serve_prefill(E, ids, from, upto, from, nullptr, &pc.mtp_primed, req_imgs, req_spans,
+                           dts, dts >= 0 ? &pc.df2_primed : nullptr))
+            return -1;
+        if (dts < 0) pc.df2_primed = 0;
         return from;
     }
     // B: snapshot-restored continuation (a client that rewrote the assistant turn)
-    if (pc.snap_ok && !pc.snap.empty() && (int)pc.snap.size() < upto && lcp_len(pc.snap, ids) == pc.snap.size()) {
+    if (pc.snap_ok && !pc.snap.empty() && (int)pc.snap.size() < upto &&
+        gx::vis::lcp_len_vis(pc.snap, pc.snap_vis, ids, rvis) == pc.snap.size()) {
         if (!serve_snap_restore(E, (int)pc.snap.size(), pc.snap)) return -1;
         const int from = (int)pc.snap.size();
+        gx::vis::mrope_state_at_prefix((size_t)from, pc.snap_vis,
+                                       E.mrope_host.delta, E.mrope_host.open_grp);
+        sync_mrope_dev(E);
         kv_pager_rewind_pos(E, from);
         g_nvme_store.on_rewind(from);
         // 44.55: MTP KV cells are append-only, so a restore can only shorten the primed prefix.
         pc.mtp_primed = std::min(pc.mtp_primed, std::max(0, from - 1));
-        if (!serve_prefill(E, ids, from, upto, from, nullptr, &pc.mtp_primed)) return -1;
+        pc.df2_primed = 0;
+        if (!serve_prefill(E, ids, from, upto, from, nullptr, &pc.mtp_primed, req_imgs, req_spans))
+            return -1;
         return from;
     }
     // B-tail (§48.4b Tail-Replay): exact FP32 recurrent checkpoints in host RAM.  Requires the live
-    // QSA KV prefix to be byte-identical to the checkpoint ids; otherwise a restore could expose
-    // stale attention cells.  The short tail is replayed through serve_prefill to refresh logits.
+    // QSA KV prefix + vision spans to be byte-identical to the checkpoint; otherwise a restore could
+    // expose stale attention cells.  The short tail is replayed through serve_prefill.
     {
         TailReplayCache& tc = TailReplayCache::inst();
-        TailReplaySlot* ts = tc.find_best(pc.live, ids, upto);
+        TailReplaySlot* ts = tc.find_best(pc.live, pc.live_vis, ids, rvis, upto);
         if (ts) {
             const int nt = (int)ts->ids.size();
             const std::vector<int64_t> ck_ids = ts->ids;
+            const std::vector<gx::vis::VisSpanKey> ck_vis = ts->vis;
             if (tc.restore(E, *ts)) {
                 E.hist = ck_ids;
                 set_pos(E, nt);
+                gx::vis::mrope_state_at_prefix((size_t)nt, ck_vis,
+                                               E.mrope_host.delta, E.mrope_host.open_grp);
+                sync_mrope_dev(E);
                 kv_pager_rewind_pos(E, nt);
                 g_nvme_store.on_rewind(nt);
                 pc.snap_ok = false;
                 pc.snap.clear();
+                pc.snap_vis.clear();
                 pc.mtp_primed = std::min(pc.mtp_primed, std::max(0, nt - 1));
+                pc.df2_primed = 0;
                 pc.live = ck_ids;
-                if (!serve_prefill(E, ids, nt, upto, nt, nullptr, &pc.mtp_primed)) return -1;
+                pc.live_vis = ck_vis;
+                if (!serve_prefill(E, ids, nt, upto, nt, nullptr, &pc.mtp_primed, req_imgs, req_spans))
+                    return -1;
                 pc.live.assign(ids.begin(), ids.begin() + upto);
+                pc.live_vis = vis_spans_for_prefix(rvis, (size_t)upto);
                 tc.stats.hits++;
                 tc.stats.tokens_saved += (uint64_t)nt;
                 if (std::getenv("GX_SERVE_TRACE")) {
@@ -648,9 +1825,11 @@ static int serve_prepare(Engine& E, const std::vector<int64_t>& ids, int upto, P
             }
         }
     }
-    // B2 (44.56 + §52.2): multi-session RAM/NVMe switch - save the outgoing live session, then load
-    // the longest matching hot-RAM or on-disk prefix and continue from it instead of resetting.
-    if (g_nvme_store.enabled() && upto >= 64) {
+    // B2 (44.56 + §52.2): multi-session RAM/NVMe switch - cleanly bypassed when multimodal spans
+    // are active in either the incoming request or outgoing live session (preserves GXKV0003 wire
+    // format 100% untouched and prevents disk false-hits between same-size screenshots).
+    const bool has_vis = !rvis.empty() || !pc.live_vis.empty();
+    if (!has_vis && g_nvme_store.enabled() && upto >= 64) {
         if ((int)pc.live.size() >= 64) (void)g_nvme_store.save_session(E, pc.live);
         const int slot = g_nvme_store.find_best_prefix(ids, upto, 64);
         if (slot >= 0) {
@@ -665,8 +1844,14 @@ static int serve_prepare(Engine& E, const std::vector<int64_t>& ids, int upto, P
                 g_nvme_store.stats.switches++;
                 pc.snap_ok = false;
                 pc.snap.clear();
+                pc.snap_vis.clear();
                 pc.mtp_primed = 0;
+                pc.df2_primed = 0;
                 pc.live = restored_ids;
+                pc.live_vis.clear();
+                E.mrope_host.delta = 0;
+                E.mrope_host.open_grp = gx::vis::kInactiveOpenGrp;
+                sync_mrope_dev(E);
                 if (std::getenv("GX_SERVE_TRACE")) {
                     std::printf("[serve] kv_cache switch restore %d tok from %s in %.2f ms "
                                 "(ram_hits=%llu disk_reads=%llu)\n",
@@ -684,9 +1869,21 @@ static int serve_prepare(Engine& E, const std::vector<int64_t>& ids, int upto, P
     reset_state(E);
     pc.snap_ok = false;
     pc.snap.clear();
+    pc.snap_vis.clear();
     pc.live.clear();
+    pc.live_vis.clear();
     pc.mtp_primed = 0;
-    if (!serve_prefill(E, ids, 0, upto, 0, nullptr, &pc.mtp_primed)) return -1;
+    pc.df2_primed = 0;
+    if (df2_tail_start >= 0 && df2::df2_ready(g_df2)) {
+        g_df2.mod.reset_context();
+        g_df2.ngram.reset();
+        g_df2.high_pos[0] = -1000000;
+        g_df2.high_pos[1] = -1000000;
+        g_df2.high_pos[2] = -1000000;
+    }
+    if (!serve_prefill(E, ids, 0, upto, 0, nullptr, &pc.mtp_primed, req_imgs, req_spans,
+                       df2_tail_start, df2_tail_start >= 0 ? &pc.df2_primed : nullptr))
+        return -1;
     return 0;
 }
 
@@ -703,6 +1900,8 @@ struct GenResult {
 
 struct GenReq {
     std::vector<int64_t> ids;
+    std::vector<gx::vis::PreprocImage> vis_imgs;   // v0.3.5: preprocessed images in prompt order
+    std::vector<gx::vis::VisSpanKey> vis_spans;    // v0.3.5: sorted non-overlapping <|image_pad|> spans
     int max_tokens = 128;
     SampleParams sp;
     std::vector<std::string> stop_strings;
@@ -710,9 +1909,28 @@ struct GenReq {
     bool allow_spec = true;
     bool enable_thinking = false;   // 44.53: the handler parses <think> only when this is set
     int snap_skip_tail = 0;   // trailing prompt tokens that are the generation prompt (assistant header)
+    int sys_prefix_end = 0;   // v0.5.0 S1: token boundary right after system/tools block for radix ckpt
+    bool is_json_response_format = false;     // v0.6.0-rc2 Bug 3C: bypass OutParser for json_schema/json_object
+    gx::v05::JsonSchemaMasker schema_masker;  // v0.5.0 S2: optional response_format / tool_choice PDA
 };
 
 using DeltaFn = std::function<bool(const std::string& delta)>;   // return false = client gone
+
+struct DiceCfgGuard {
+    gx_dice::DiceSampleCfg prev;
+    explicit DiceCfgGuard(const gx_dice::DiceSampleCfg& cur) : prev(g_dice_cfg) { g_dice_cfg = cur; }
+    ~DiceCfgGuard() { g_dice_cfg = prev; }
+};
+
+static gx::v05::CompiledSchemaVocab g_solo_schema_vocab;
+static bool g_solo_schema_vocab_ready = false;
+
+static inline void ensure_solo_schema_vocab() {
+    if (!g_solo_schema_vocab_ready && g_tok.n_vocab > 0) {
+        g_solo_schema_vocab.build_from_tokenizer(g_tok);
+        g_solo_schema_vocab_ready = true;
+    }
+}
 
 static bool serve_generate(Engine& E, PrefixCache& pc, const GenReq& req, GenResult& out,
                            const DeltaFn& on_delta) {
@@ -720,8 +1938,14 @@ static bool serve_generate(Engine& E, PrefixCache& pc, const GenReq& req, GenRes
     const int nids = (int)req.ids.size();
     int snaptok = nids - req.snap_skip_tail;
     if (snaptok < 1) snaptok = nids;
+    const bool greedy = is_pure_greedy(req.sp);
+    const bool want_df2_solo =
+        (g_spec > 0 && df2::df2_ready(g_df2) && req.allow_spec &&
+         (greedy || gx::v05::v05_b1_dice_spec_enabled()) &&
+         std::getenv("GX_SERVE_NO_SPEC") == nullptr);
+    const int df2_tail_start = want_df2_solo ? std::max(0, nids - g_df2.mod.cfg.win) : -1;
     prefill::pfch::pf_set_chunk_hook(serve_chunk_prime_and_tail);   // 44.55 + §48.4b: MTP + tail capture
-    const int reused = serve_prepare(E, req.ids, snaptok, pc);
+    const int reused = serve_prepare(E, req.ids, snaptok, pc, &req.vis_imgs, &req.vis_spans, df2_tail_start);
     if (reused < 0) return false;
     out.reused = reused;
     out.prompt_tokens = nids;
@@ -729,20 +1953,27 @@ static bool serve_generate(Engine& E, PrefixCache& pc, const GenReq& req, GenRes
     if (g_cfg.snap_enabled) {
         if (serve_snap_take(E, req.ids, snaptok)) {
             pc.snap.assign(req.ids.begin(), req.ids.begin() + snaptok);
+            pc.snap_vis = vis_spans_for_prefix(req.vis_spans, (size_t)snaptok);
             pc.snap_ok = true;
         } else {
             pc.snap_ok = false;
+            pc.snap_vis.clear();
         }
     }
-    if (snaptok < nids &&
-        !serve_prefill(E, req.ids, snaptok, nids, snaptok, nullptr, &pc.mtp_primed))
-        return false;
+    if (snaptok < nids) {
+        const int dts2 = (want_df2_solo && pc.df2_primed == snaptok) ? df2_tail_start : -1;
+        if (!serve_prefill(E, req.ids, snaptok, nids, snaptok, nullptr, &pc.mtp_primed,
+                           &req.vis_imgs, &req.vis_spans,
+                           dts2, dts2 >= 0 ? &pc.df2_primed : nullptr))
+            return false;
+        if (dts2 < 0) pc.df2_primed = 0;
+    }
     pc.live = req.ids;
+    pc.live_vis = req.vis_spans;
     const auto t1 = std::chrono::steady_clock::now();
     int pos = nids;
 
     const std::vector<int64_t> stop_ids = g_tok.stop_ids();
-    const bool greedy = is_pure_greedy(req.sp);
     size_t max_stop = 0;
     for (const auto& s : req.stop_strings) max_stop = std::max(max_stop, s.size());
     Tokenizer::Stream dec;
@@ -751,8 +1982,62 @@ static bool serve_generate(Engine& E, PrefixCache& pc, const GenReq& req, GenRes
     TokenCounts counts;
     counts.add_all(req.ids);
     Sampler samp(req.sp.seed);
+    gx_dice::DiceSampleCfg solo_dcfg{};
+    solo_dcfg.temp  = (req.sp.temperature > 1e-5f) ? req.sp.temperature : 0.0f;
+    solo_dcfg.top_p = req.sp.top_p;
+    solo_dcfg.min_p = req.sp.min_p;
+    solo_dcfg.top_k = req.sp.top_k;
+    if (req.sp.seed >= 0) {
+        solo_dcfg.seed = (uint64_t)req.sp.seed;
+    } else {
+        std::random_device rd;
+        solo_dcfg.seed = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    }
+    gx::v05::SlotPenaltyRingHost pen_ring;
+    pen_ring.configure_spec<gx::ActiveSpec>();
+    pen_ring.add_all(req.ids);
+    gx::v05::JsonSchemaMasker schema_masker = req.schema_masker;
+    std::vector<uint32_t> schema_mask_buf;
+    const bool solo_no_pen = (req.sp.presence_penalty == 0.0f &&
+                              req.sp.frequency_penalty == 0.0f &&
+                              req.sp.repetition_penalty == 1.0f);
     size_t emitted_chars = 0;
     (void)0;
+
+    auto sample_solo_t1 = [&](int abs_pos) -> int {
+        const bool need_schema = schema_masker.active();
+        if (greedy && !need_schema && solo_no_pen) return pick_tok(E);
+        if (gx::v05::v05_gpu_sampler_enabled()) {
+            const gx::v05::V05DiceCfg vcfg =
+                gx::v05::V05DiceCfg::from_sample_params(req.sp, solo_dcfg.seed);
+            const gx::v05::SlotPenaltyRingHost* pr_ptr = &pen_ring;
+            const uint32_t* mask_ptr = nullptr;
+            if (need_schema) {
+                ensure_solo_schema_vocab();
+                schema_mask_buf.resize((size_t)g_solo_schema_vocab.mask_words, 0u);
+                (void)schema_masker.fill_vocab_bitmask(g_solo_schema_vocab, schema_mask_buf.data());
+                mask_ptr = schema_mask_buf.data();
+            }
+            const int32_t ap = (int32_t)abs_pos;
+            int tok = 0;
+            if (v05_gpu_sample_multislot(E, 1, /*from_batch=*/false, &vcfg, &req.sp, &ap,
+                                         &pr_ptr, &mask_ptr, &tok)) {
+                return tok;
+            }
+        }
+        if (greedy) return pick_tok(E);
+        if (topk_fast_ok(req.sp)) {
+            const float it = 1.0f / (req.sp.temperature > 1e-5f ? req.sp.temperature : 1.0f);
+            float cv[2 * kHeadTopkOut];
+            int ci[2 * kHeadTopkOut];
+            int nc = 0;
+            double tmx = 0.0, tsum = 0.0;
+            read_topk64(E, it, cv, ci, nc, tmx, tsum);
+            return samp.sample_topk(cv, ci, nc, tmx, tsum, req.sp);
+        }
+        read_logits(E, logits);
+        return samp.sample(logits, req.sp, counts);
+    };
 
     // 44.55: one place for the stop-id check, the text holdback and the accounting.  The T=1 loop
     // feeds with run_token_graph; a speculative window feeds the same tokens through
@@ -799,8 +2084,205 @@ static bool serve_generate(Engine& E, PrefixCache& pc, const GenReq& req, GenRes
         if (is_stop) { out.finish = 1; return EMIT_STOP; }
         out.ids.push_back(tok);
         counts.add(tok);
+        pen_ring.add_token(tok);
+        if (schema_masker.active()) {
+            ensure_solo_schema_vocab();
+            (void)schema_masker.accept_token(g_solo_schema_vocab, tok);
+        }
         if ((int)out.ids.size() >= req.max_tokens) { out.finish = 0; return EMIT_FULL; }
         return EMIT_FEED;
+    };
+
+    // v0.5.0 S2+S3: Unified solo B==1 DFlash-2 + SAM speculative decode (greedy, DICE, penalties, schema).
+    auto run_df2_solo = [&]() -> bool {
+        const int srv_max_pos = E.c[0].P.kv_i8 ? E.c[0].P.kv_max : tp2::kMaxPos;
+        const bool lazy = (std::getenv("GX_SPEC_NOLAZY") == nullptr);
+        if (!(want_df2_solo && pc.df2_primed == nids &&
+              pos + tp2::kMaxT < srv_max_pos && snap_ensure(E, !lazy)))
+            return false;
+        df2::DFlash2Ctx& D = g_df2;
+        for (int i = reused; i < nids; ++i) {
+            const int32_t pt = (int32_t)req.ids[(size_t)i];
+            D.ngram.push(pt);
+            df2::df2_note_tok(D, pt, i);
+        }
+        int32_t tok = (int32_t)sample_solo_t1(pos);
+        D.ngram.push(tok);
+        df2::df2_note_tok(D, tok, pos);
+        if (emit_tok(tok) != EMIT_FEED) return true;
+        bool pending = true;
+        const int max_sam = std::min(g_spec, tp2::kMaxT - 1);
+        const int df2_cap = df2::df2_extrap_enabled()
+                                ? (gx_df2::kMaxBlock - 1)
+                                : std::min(gx_df2::kMaxBlock - 1, D.mod.cfg.block_size - 1);
+        while (true) {
+            const int rem = req.max_tokens - (int)out.ids.size();
+            const int K_sam = std::min(max_sam, std::min(rem, srv_max_pos - pos - 2));
+            const int K_df2 = std::min(std::min(max_sam, df2_cap), std::min(rem, srv_max_pos - pos - 2));
+            if (rem <= 0 || K_sam < 1 || K_df2 < 1) break;
+            int32_t drafts[tp2::kMaxT] = {0};
+            float probs[tp2::kMaxT] = {0.0f};
+            int D_run = 0;
+            const bool use_sam = df2::df2_sam_enabled();
+            const bool use_chain = use_sam && df2::df2_sam_chain_enabled();
+            int32_t sam_d[tp2::kMaxT] = {0};
+            int sam_n = 0;
+            const int mlen = use_sam ? D.ngram.query(K_sam, sam_d, &sam_n) : 0;
+            if ((mlen >= 6 && sam_n >= 3) || (mlen >= 5 && sam_n >= 4)) {
+                D_run = sam_n;
+                for (int i = 0; i < D_run; ++i) drafts[i] = sam_d[i];
+            } else {
+                DiceCfgGuard dguard(solo_dcfg);
+                if (!df2::df2_draft_block(E, D, tok, pos, K_df2, drafts, probs)) break;
+                const char* e_conf = std::getenv("GX_DF2_CONF");
+                const float conf_thr = (e_conf && *e_conf)
+                    ? (float)std::atof(e_conf)
+                    : (gx::ActiveSpec::kUseS50Fast35BPath ? gx::ActiveSpec::kDefaultDf2ConfThresh : (pool_is_high_res() ? gx::ActiveSpec::kDefaultDf2ConfThresh : 0.52f));
+                int keep = 0;
+                for (int d = 0; d < K_df2; ++d) {
+                    if (probs[d] < conf_thr) break;
+                    ++keep;
+                }
+                D_run = keep;
+                if (use_chain && D_run >= 1 && D_run < K_sam && probs[D_run - 1] >= 0.45f) {
+                    int32_t chain_d[tp2::kMaxT] = {0};
+                    int chain_n = 0;
+                    const int cmlen = D.ngram.query_with_extra(drafts, D_run, K_sam - D_run, chain_d, &chain_n);
+                    if (cmlen >= 6 && chain_n >= 2) {
+                        const int add = (cmlen >= 8) ? chain_n
+                                                     : ((cmlen >= 7) ? std::min(chain_n, 6) : std::min(chain_n, 3));
+                        for (int i = 0; i < add; ++i) drafts[D_run + i] = chain_d[i];
+                        D_run += add;
+                    }
+                }
+            }
+            if (D_run <= 0) {
+                if (!run_token_graph(E, tok, pos, nullptr)) break;
+                const int32_t tok_new = (int32_t)sample_solo_t1(pos + 1);
+                GXH(hipSetDevice(E.c[0].dev));
+                D.mod.ingest_context(D.d_tap_t1, 1, pos, E.st[0], true, E.od[0].get());
+                pc.live.push_back(tok);
+                pos += 1;
+                pc.df2_primed = pos;
+                out.spec_win += 1;
+                out.spec_acc += 1;
+                D.ngram.push(tok_new);
+                df2::df2_note_tok(D, tok_new, pos);
+                pending = false;
+                if (emit_tok(tok_new) != EMIT_FEED) return true;
+                tok = tok_new;
+                pending = true;
+                continue;
+            }
+            const int T = D_run + 1;
+            int64_t toks[tp2::kMaxT];
+            toks[0] = tok;
+            for (int i = 0; i < D_run; ++i) toks[i + 1] = drafts[i];
+            for (int r = 0; r < gx::ActiveSpec::kTP; ++r) {
+                GXH(hipSetDevice(E.c[r].dev));
+                batch_snap_copy(g_snap[r], E.c[r].ssm_base, E.c[r].conv_base, E.c[r].P.ple_hist,
+                                true, E.st[r], E.c[r].P.idx_tail, E.c[r].P.idx_dead,
+                                E.c[r].ssm_q8_base, E.c[r].ssm_sc_base);
+            }
+            if (!run_batch_fast(E, toks, T, pos, true, true, lazy)) break;
+            int vg[tp2::kMaxT] = {0};
+            const bool v05_non_greedy = !greedy || schema_masker.active() || !solo_no_pen;
+            if (v05_non_greedy && gx::v05::v05_gpu_sampler_enabled()) {
+                gx::v05::V05DiceCfg cfgs_t[tp2::kMaxT];
+                gxsrv::SampleParams sps_t[tp2::kMaxT];
+                int32_t ap_t[tp2::kMaxT];
+                const uint32_t* mask_t[tp2::kMaxT];
+                std::vector<uint32_t> row_masks[tp2::kMaxT];
+                const bool use_schema = schema_masker.active();
+                if (use_schema) ensure_solo_schema_vocab();
+                const auto schema_snap = schema_masker.snapshot();
+                for (int t = 0; t < T; ++t) {
+                    cfgs_t[t] = gx::v05::V05DiceCfg::from_sample_params(req.sp, solo_dcfg.seed);
+                    sps_t[t]  = req.sp;
+                    ap_t[t]   = pos + 1 + t;
+                    mask_t[t] = nullptr;
+                    if (use_schema) {
+                        row_masks[t].resize((size_t)g_solo_schema_vocab.mask_words, 0u);
+                        (void)schema_masker.fill_vocab_bitmask(g_solo_schema_vocab, row_masks[t].data());
+                        mask_t[t] = row_masks[t].data();
+                        if (t < D_run) (void)schema_masker.accept_token(g_solo_schema_vocab, drafts[t]);
+                    }
+                }
+                if (use_schema) schema_masker.restore(schema_snap);
+                if (!v05_gpu_sample_spec_window(E, T, drafts, cfgs_t, sps_t, ap_t, pen_ring, mask_t, vg))
+                    break;
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const int i0 = (int)g_bvfold_pin[0][t * 2 + 1];
+                    if constexpr (gx::ActiveSpec::kTP > 1) {
+                        const float v0 = g_bvfold_pin[0][t * 2 + 0];
+                        const float v1 = g_bvfold_pin[1][t * 2 + 0];
+                        const int i1 = (int)g_bvfold_pin[1][t * 2 + 1];
+                        vg[t] = (v1 > v0) ? (tp2::kHeadRowsLoc + i1) : i0;
+                    } else {
+                        vg[t] = i0;
+                    }
+                }
+            }
+            int j = D_run;
+            for (int t = 0; t < D_run; ++t) {
+                if (vg[t] != (int)drafts[t]) { j = t; break; }
+            }
+            const int a = j + 1;
+            const int32_t tok_new = (int32_t)vg[j];
+            const bool ovl_ctx = (D.ctx_st != nullptr);
+            if (ovl_ctx) {
+                GXH(hipSetDevice(E.c[0].dev));
+                D.mod.ingest_context(D.d_tap_bt, a, pos, D.ctx_st, true, nullptr);
+            }
+            if (lazy || a < T) {
+                if (!run_rollback_fast(E, a, true)) break;
+            }
+            E.hist.resize((size_t)(pos + a));
+            set_pos(E, pos + a);
+            GXH(hipSetDevice(E.c[0].dev));
+            if (ovl_ctx) {
+                GXH(hipStreamSynchronize(D.ctx_st));
+            } else {
+                D.mod.ingest_context(D.d_tap_bt, a, pos, E.st[0], true, E.od[0].get());
+            }
+            pc.live.push_back(tok);
+            for (int m = 1; m < a; ++m) pc.live.push_back(toks[m]);
+            pos += a;
+            pc.df2_primed = pos;
+            kv_pager_commit_pos(E, pos);
+            out.spec_win += 1;
+            out.spec_acc += a;
+            pending = false;
+            if (g_adapt_every > 0) pool_adapt(E, out.spec_win);
+            for (int m = 1; m < a; ++m) {
+                const int32_t acc_t = (int32_t)toks[m];
+                D.ngram.push(acc_t);
+                df2::df2_note_tok(D, acc_t, pos - a + m);
+                const int e2 = emit_tok(acc_t);
+                if (e2 == EMIT_FEED) continue;
+                if (e2 == EMIT_GONE) return true;
+                pc.live.clear();
+                pc.live_vis.clear();
+                pc.df2_primed = 0;
+                return true;
+            }
+            D.ngram.push(tok_new);
+            df2::df2_note_tok(D, tok_new, pos);
+            if (emit_tok(tok_new) != EMIT_FEED) return true;
+            tok = tok_new;
+            pending = true;
+        }
+        if (pending) {
+            if (!run_token_graph(E, tok, pos, nullptr)) return true;
+            GXH(hipSetDevice(E.c[0].dev));
+            D.mod.ingest_context(D.d_tap_t1, 1, pos, E.st[0], true, E.od[0].get());
+            pos += 1;
+            pc.live.push_back(tok);
+            pc.df2_primed = pos;
+            if (g_adapt_every > 0) pool_adapt(E, out.spec_win);
+        }
+        return false;
     };
 
     // 44.55: live greedy MTP, an exact port of spec_decode()'s window (src/mtp/mtp_forward.hip).
@@ -918,6 +2400,7 @@ static bool serve_generate(Engine& E, PrefixCache& pc, const GenReq& req, GenRes
                 if (e2 == EMIT_FEED) continue;
                 if (e2 == EMIT_GONE) return true;
                 pc.live.clear();   // a stop mid-window: the later drafts were already fed
+                pc.live_vis.clear();
                 pc.mtp_primed = 0;
                 return true;
             }
@@ -946,7 +2429,7 @@ static bool serve_generate(Engine& E, PrefixCache& pc, const GenReq& req, GenRes
         g_cfg.pre_reused += (size_t)reused;
         g_cfg.pre_total += req.ids.size();
     };
-    if (run_spec()) {   // 44.55: the speculative path returns here, so bank the timings + holdback first
+    if (run_df2_solo() || run_spec()) {   // 44.55 + v0.5.0: speculative path returns here, bank timings + holdback
         if (!pend.empty()) {
             out.text += pend;
             if (on_delta) on_delta(pend);
@@ -955,22 +2438,7 @@ static bool serve_generate(Engine& E, PrefixCache& pc, const GenReq& req, GenRes
         return true;
     }
     for (int k = 0; k < req.max_tokens; ++k) {
-        int tok = -1;
-        if (greedy) {
-            tok = pick_tok(E);
-        } else if (topk_fast_ok(req.sp)) {
-            // §45.3: distributed top-k + exact LSE -- 1,040 B/token instead of 993,280 B.
-            const float it = 1.0f / (req.sp.temperature > 1e-5f ? req.sp.temperature : 1.0f);
-            float cv[2 * kHeadTopkOut];
-            int ci[2 * kHeadTopkOut];
-            int nc = 0;
-            double tmx = 0.0, tsum = 0.0;
-            read_topk64(E, it, cv, ci, nc, tmx, tsum);
-            tok = samp.sample_topk(cv, ci, nc, tmx, tsum, req.sp);
-        } else {
-            read_logits(E, logits);
-            tok = samp.sample(logits, req.sp, counts);
-        }
+        const int tok = sample_solo_t1(pos);
         if (tok < 0) break;
         const int erc = emit_tok(tok);
         if (erc == EMIT_STOP || erc == EMIT_GONE) {
@@ -1453,6 +2921,17 @@ static bool send_json(int fd, int code, const std::string& body) {
     return send_all(fd, head, (size_t)n) && send_all(fd, body.data(), body.size());
 }
 
+static bool send_text_plain(int fd, int code, const std::string& body) {
+    char head[256];
+    const int n = std::snprintf(head, sizeof head,
+                                "HTTP/1.1 %d %s\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+                                "Content-Length: %zu\r\nConnection: close\r\n"
+                                "Access-Control-Allow-Origin: *\r\n\r\n",
+                                code, code == 200 ? "OK" : "Internal Server Error",
+                                body.size());
+    return send_all(fd, head, (size_t)n) && send_all(fd, body.data(), body.size());
+}
+
 static bool send_sse_head(int fd) {
     static const char* h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
                            "Connection: close\r\nX-Accel-Buffering: no\r\n"
@@ -1497,6 +2976,12 @@ struct ChatTurn {
 };
 
 static bool parse_common(const JValue& root, GenReq& req, std::string& err) {
+    if constexpr (gx::ActiveSpec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        // NemoChonk official defaults (`temp=1.0, top_p=1.0, min_p=0.005`); Qwen4 untouched!
+        req.sp.temperature = 1.0f;
+        req.sp.top_p       = 1.0f;
+        req.sp.min_p       = 0.005f;
+    }
     if (const JValue* v = root.find("max_tokens")) req.max_tokens = (int)v->as_int(128);
     if (const JValue* v = root.find("max_completion_tokens")) req.max_tokens = (int)v->as_int(128);
     if (req.max_tokens < 1) req.max_tokens = 1;
@@ -1515,39 +3000,45 @@ static bool parse_common(const JValue& root, GenReq& req, std::string& err) {
             for (const JValue& s : v->arr)
                 if (s.kind == JValue::kStr) req.stop_strings.push_back(s.str);
     }
+    if (!configure_request_schema_masker(root, req.schema_masker, req.is_json_response_format, err)) {
+        return false;
+    }
     if (req.max_tokens > 32768) { err = "max_tokens too large"; return false; }
     return true;
 }
 
-static bool chat_tokens(const JValue& root, GenReq& req) {
-    const JValue* msgs = root.find("messages");
-    if (msgs == nullptr || msgs->kind != JValue::kArr) return false;
-    ChatTurn tr;
-    for (const JValue& m : msgs->arr) {
-        Tokenizer::Msg mm;
-        const JValue* role = m.find("role");
-        mm.role = role != nullptr ? role->as_str("user") : std::string("user");
-        mm.content = content_of(&m);
-        mm.tool_calls_text = format_history_tool_calls(&m);   // 44.53: assistant tool history
-        tr.msgs.push_back(mm);
+static bool decode_image_url_part(const std::string& url,
+                                  gx::vis::PreprocImage& out_img,
+                                  std::string& err) {
+    if (!g_vis_engine.is_loaded()) {
+        err = "image_url provided but vision projector (--mmproj) is not loaded";
+        return false;
     }
-    bool thinking = false;
-    if (const JValue* kw = root.find("chat_template_kwargs")) {
-        if (const JValue* et = kw->find("enable_thinking")) thinking = et->as_bool(false);
+    ImageUrlKind kind = ImageUrlKind::kInvalid;
+    std::string payload;
+    if (!classify_image_url(url, kind, payload, err)) return false;
+
+    gx::vis::DecodedImage dec;
+    if (kind == ImageUrlKind::kDataBase64) {
+        std::vector<uint8_t> raw;
+        if (!gx::vis::base64_decode(payload, raw, err)) return false;
+        if (!gx::vis::load_image_memory(raw.data(), raw.size(), dec, err)) return false;
+    } else if (kind == ImageUrlKind::kLocalFile) {
+        if (!gx::vis::load_image_file(payload, dec, err)) return false;
+    } else {
+        err = "unsupported image_url kind";
+        return false;
     }
-    if (const JValue* et = root.find("enable_thinking")) thinking = et->as_bool(thinking);
-    const std::string tools_block =
-        build_tools_system_block(root.find("tools"), root.find("tool_choice"));   // 44.53
-    req.enable_thinking = thinking;
-    const std::string text = g_tok.format_chat(tr.msgs, true, thinking, tools_block);
-    req.ids = g_tok.encode(text, true);
-    // the generation prompt ("<|im_start|>assistant\n" [+ think wrapper]) is the part a client will
-    // not send back, so the snapshot is taken just before it
-    const std::vector<int64_t> trailer =
-        g_tok.encode(g_tok.format_chat({}, true, thinking, std::string()), true);
-    req.snap_skip_tail = (int)trailer.size();
-    if ((size_t)req.snap_skip_tail >= req.ids.size()) req.snap_skip_tail = 0;
-    return true;
+    return gx::vis::preprocess_image(dec, g_vis_engine.meta(),
+                                     g_mmproj_min_pixels, g_mmproj_max_pixels,
+                                     out_img, err);
+}
+
+static bool chat_tokens(const JValue& root, GenReq& req, std::string& err) {
+    return expand_multimodal_prompt(
+        g_tok, root, g_vis_engine.is_loaded(), decode_image_url_part,
+        req.ids, req.vis_imgs, req.vis_spans, req.snap_skip_tail, req.enable_thinking, err,
+        &req.sys_prefix_end);
 }
 
 static void handle_completion(Engine& E, PrefixCache& pc, int fd, const HttpReq& hr, bool chat) {
@@ -1563,8 +3054,10 @@ static void handle_completion(Engine& E, PrefixCache& pc, int fd, const HttpReq&
         return;
     }
     if (chat) {
-        if (!chat_tokens(root, req)) {
-            send_json(fd, 400, "{\"error\":\"messages[] is required\"}");
+        if (!chat_tokens(root, req, err)) {
+            send_json(fd, 400, std::string("{\"error\":") +
+                                   jstr(err.empty() ? std::string("messages[] is required") : err) +
+                                   "}");
             return;
         }
     } else {
@@ -1575,7 +3068,7 @@ static void handle_completion(Engine& E, PrefixCache& pc, int fd, const HttpReq&
             for (const JValue& s : p->arr)
                 if (s.kind == JValue::kStr) text += s.str;
         }
-        req.ids = g_tok.encode(text, true);
+        req.ids = g_prompt_lru.encode(g_tok, text, true);
     }
     if (req.ids.empty()) {
         send_json(fd, 400, "{\"error\":\"empty prompt\"}");
@@ -1625,10 +3118,10 @@ static void handle_completion(Engine& E, PrefixCache& pc, int fd, const HttpReq&
                                         jstr(model) + ",\"choices\":[{\"index\":0,\"text\":" + jstr(d) +
                                         ",\"finish_reason\":null}]}");
             }
-            return emit_ev(sparser.feed(d));
+            return emit_ev(feed_chat_delta(sparser, d, req.is_json_response_format));
         };
         const bool ok = serve_generate(E, pc, req, res, on_delta);
-        if (ok && chat) (void)emit_ev(sparser.flush());   // 44.54: never drop the EOS tail
+        if (ok && chat) (void)emit_ev(flush_chat_parser(sparser, req.is_json_response_format));   // 44.54: never drop the EOS tail
         if (!ok) {
             sse_data(fd, "{\"error\":\"generation failed\"}");
         } else {
@@ -1680,8 +3173,8 @@ static void handle_completion(Engine& E, PrefixCache& pc, int fd, const HttpReq&
     std::string body;
     if (chat) {
         OutParser nparser;                       // 44.53: same split as the stream, one shot
-        OutEvent ev = nparser.feed(res.text);
-        const OutEvent tl = nparser.flush();
+        OutEvent ev = feed_chat_delta(nparser, res.text, req.is_json_response_format);
+        const OutEvent tl = flush_chat_parser(nparser, req.is_json_response_format);
         ev.content += tl.content;
         ev.reasoning += tl.reasoning;
         for (const ParsedToolCall& tc : tl.tool_calls) ev.tool_calls.push_back(tc);
@@ -2544,8 +4037,26 @@ struct ContBatchStats {
 
 class ContBatchScheduler {
 public:
-    explicit ContBatchScheduler(Engine& eng) : E_(eng), max_batch_(eng.max_batch) {}
-    ~ContBatchScheduler() { stop(); }
+    explicit ContBatchScheduler(Engine& eng) : E_(eng), max_batch_(eng.max_batch) {
+        const int slot_kv_max = E_.c[0].P.kv_i8 ? E_.c[0].P.kv_max : tp2::kMaxPos;
+        const uint32_t max_pps = std::max<uint32_t>(64u, (uint32_t)((slot_kv_max + 63) / 64));
+        const uint32_t tot_pages =
+            std::max<uint32_t>(max_pps * 2u, std::min<uint32_t>((uint32_t)max_batch_ * max_pps, 65536u));
+        (void)v05_pool_.init(tot_pages, max_batch_, max_pps, E_.c[0].P.kv_i8,
+                             E_.c[0].P.idx_pool != nullptr);
+        gx::v05::HybridRadixConfig rcfg = gx::v05::HybridRadixConfig::for_spec<gx::ActiveSpec>(
+            E_.c[0].P.kv_i8, E_.c[0].P.idx_pool != nullptr, false, E_.c[0].P.idx_pool != nullptr);
+        rcfg.tier1_vram_bytes = 0ull;
+        rcfg.tier2_ddr5_bytes = 2048ull << 20;
+        rcfg.rss_anon_hard_cap_bytes = 2048ull << 20;
+        rcfg.tier3_nvme_enabled = false;
+        rcfg.allow_promote_to_vram = false;
+        (void)v05_radix_.init(rcfg);
+    }
+    ~ContBatchScheduler() {
+        stop();
+        clear_ckpt_store();
+    }
 
     void start() {
         stop_flag_.store(false, std::memory_order_release);
@@ -2595,6 +4106,29 @@ public:
         return s;
     }
 
+    std::string prometheus_metrics() {
+        std::lock_guard<std::mutex> lk(v05_metrics_mu_);
+        std::string out = v05_radix_.format_prometheus_metrics(&v05_pool_);
+        const ContBatchStats cs = stats();
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "gx_contbatch_max_batch %d\n"
+                      "gx_contbatch_active_slots %d\n"
+                      "gx_contbatch_prefilling_slots %d\n"
+                      "gx_contbatch_decoding_slots %d\n"
+                      "gx_contbatch_queued_requests %d\n"
+                      "gx_contbatch_t1_steps_total %llu\n"
+                      "gx_contbatch_batch_steps_total %llu\n"
+                      "gx_contbatch_prefill_chunks_total %llu\n",
+                      cs.max_batch, cs.active_slots, cs.prefilling_slots, cs.decoding_slots,
+                      cs.queued_requests,
+                      (unsigned long long)cs.total_t1_steps,
+                      (unsigned long long)cs.total_batch_steps,
+                      (unsigned long long)cs.total_prefill_chunks);
+        out += buf;
+        return out;
+    }
+
 private:
     enum SlotPhase { SLOT_FREE = 0, SLOT_PREFILL = 1, SLOT_DECODE = 2 };
     enum EmitRc { EMIT_FEED = 0, EMIT_STOP = 1, EMIT_GONE = 2, EMIT_FULL = 3 };
@@ -2603,6 +4137,14 @@ private:
         SlotPhase phase = SLOT_FREE;
         std::shared_ptr<BatchJob> job;
         std::vector<int64_t> hist;
+        // v0.3.5: per-slot multimodal state
+        std::vector<gx::vis::PreprocImage> vis_imgs;
+        std::vector<gx::vis::VisSpanKey> vis_spans;
+        std::vector<float> vis_emb;
+        ContBatchVisPrefillPlan vis_pf_plan;
+        bool vis_encoded = false;
+        int32_t mrope_delta = 0;
+        gx::vis::MropeOpenGrp mrope_open = gx::vis::kInactiveOpenGrp;
         int pos = 0;
         int pf_done = 0;
         int next_tok = 0;
@@ -2610,10 +4152,16 @@ private:
         gx_dice::DiceSampleCfg dice_cfg{};
         Sampler samp{-1};
         TokenCounts counts;
+        gx::v05::SlotPenaltyRingHost pen_ring;     // v0.5.0 S2: device sparse penalty ring
+        gx::v05::JsonSchemaMasker schema_masker;   // v0.5.0 S2: active json_schema PDA
+        std::vector<uint32_t> schema_mask_buf;     // v0.5.0 S2: 31 KiB vocab bitmask staging
+        gx::v05::SlotSpecState v05_spec;           // v0.5.0 S3: EMA / CurveK / tap-ring state
         Tokenizer::Stream dec;
         std::string pend;
         size_t max_stop = 0;
         bool df2_primed = false;
+        std::vector<int> ckpt_targets;
+        size_t ckpt_next_idx = 0;
         std::chrono::steady_clock::time_point t_start;
         std::chrono::steady_clock::time_point t_pf_done;
     };
@@ -2626,7 +4174,68 @@ private:
     std::atomic<bool> stop_flag_{false};
     std::thread th_;
     SlotCtx slots_[gx::tp2::kMaxBatchSlots];
+    ContBatchMropeTracker mrope_trk_;
+    gx::v05::CompiledSchemaVocab v05_schema_vocab_;
+    bool v05_schema_vocab_ready_ = false;
+    std::mutex v05_metrics_mu_;
+    gx::v05::PagedSlotPool v05_pool_;
+    gx::v05::HybridRadixCache v05_radix_;
+    struct CkptEntry {
+        uint32_t node_id = gx::v05::kInvalidRadixNode;
+        V05SlotCkpt ckpt;
+    };
+    std::unordered_map<uint64_t, CkptEntry> ckpt_store_;
+    std::deque<uint64_t> ckpt_lru_;
+    size_t ckpt_bytes_total_ = 0;
+    static constexpr size_t kCkptBudgetBytes = 1536ull << 20;
     int pf_rr_ = 0;
+
+    void clear_ckpt_store() {
+        std::lock_guard<std::mutex> lk(v05_metrics_mu_);
+        ckpt_store_.clear();
+        ckpt_lru_.clear();
+        ckpt_bytes_total_ = 0;
+    }
+
+    void touch_ckpt_lru_locked(uint64_t cid) {
+        auto it = std::find(ckpt_lru_.begin(), ckpt_lru_.end(), cid);
+        if (it != ckpt_lru_.end()) {
+            ckpt_lru_.erase(it);
+            ckpt_lru_.push_back(cid);
+        }
+    }
+
+    void store_ckpt_lru_locked(uint64_t cid, uint32_t nid, V05SlotCkpt&& ck) {
+        if (cid == 0ull || ck.total_bytes == 0u || ck.total_bytes > kCkptBudgetBytes) {
+            ck.free_all();
+            return;
+        }
+        auto existing = ckpt_store_.find(cid);
+        if (existing != ckpt_store_.end()) {
+            ckpt_bytes_total_ -= existing->second.ckpt.total_bytes;
+            existing->second.node_id = nid;
+            existing->second.ckpt = std::move(ck);
+            ckpt_bytes_total_ += existing->second.ckpt.total_bytes;
+            touch_ckpt_lru_locked(cid);
+            return;
+        }
+        while (ckpt_bytes_total_ + ck.total_bytes > kCkptBudgetBytes && !ckpt_lru_.empty()) {
+            const uint64_t old_id = ckpt_lru_.front();
+            ckpt_lru_.pop_front();
+            auto it = ckpt_store_.find(old_id);
+            if (it != ckpt_store_.end()) {
+                v05_radix_.drop_checkpoint_node(it->second.node_id);
+                ckpt_bytes_total_ -= it->second.ckpt.total_bytes;
+                ckpt_store_.erase(it);
+            }
+        }
+        ckpt_bytes_total_ += ck.total_bytes;
+        ckpt_lru_.push_back(cid);
+        CkptEntry ent{};
+        ent.node_id = nid;
+        ent.ckpt = std::move(ck);
+        ckpt_store_.emplace(cid, std::move(ent));
+    }
     std::vector<int64_t> stop_ids_;
     std::vector<float> scratch_logits_;
 
@@ -2722,6 +4331,10 @@ private:
         }
         sc.job->res.ids.push_back(tok);
         sc.counts.add(tok);
+        sc.pen_ring.add_token(tok);
+        if (sc.schema_masker.active() && v05_schema_vocab_ready_) {
+            (void)sc.schema_masker.accept_token(v05_schema_vocab_, tok);
+        }
         if ((int)sc.job->res.ids.size() >= sc.job->req.max_tokens) {
             sc.job->res.finish = 0;
             return EMIT_FULL;
@@ -2756,17 +4369,64 @@ private:
         sc.phase = SLOT_FREE;
         sc.job.reset();
         sc.hist.clear();
+        sc.vis_imgs.clear();
+        sc.vis_spans.clear();
+        sc.vis_emb.clear();
+        sc.vis_pf_plan.clear();
+        sc.vis_encoded = false;
+        sc.mrope_delta = 0;
+        sc.mrope_open = gx::vis::kInactiveOpenGrp;
         sc.pos = 0;
         sc.pf_done = 0;
         sc.next_tok = 0;
         sc.pend.clear();
         sc.dec = Tokenizer::Stream{};
         sc.counts.n.clear();
+        sc.pen_ring.reset();
+        sc.schema_masker.clear();
+        sc.schema_mask_buf.clear();
+        sc.v05_spec.retire();
         sc.df2_primed = false;
+        sc.ckpt_targets.clear();
+        sc.ckpt_next_idx = 0;
+        {
+            std::lock_guard<std::mutex> lk(v05_metrics_mu_);
+            v05_pool_.release_slot(s);
+        }
+        mrope_trk_.on_slot_retire(s);
+        E_.mrope_host = mrope_trk_.state;
+        sync_mrope_dev(E_);
+    }
+
+    void ensure_schema_vocab() {
+        if (!v05_schema_vocab_ready_ && g_tok.n_vocab > 0) {
+            v05_schema_vocab_.build_from_tokenizer(g_tok);
+            v05_schema_vocab_ready_ = true;
+        }
     }
 
     int sample_t1_slot(SlotCtx& sc, int abs_pos) {
-        if (sc.use_dice) return pick_tok_eval_cfg(E_, abs_pos, sc.dice_cfg);
+        const bool need_schema = sc.schema_masker.active();
+        if (is_pure_greedy(sc.job->req.sp) && sc.use_dice && !need_schema) return pick_tok(E_);
+        if (gx::v05::v05_gpu_sampler_enabled()) {
+            const gx::v05::V05DiceCfg vcfg =
+                gx::v05::V05DiceCfg::from_sample_params(sc.job->req.sp, sc.dice_cfg.seed);
+            const gx::v05::SlotPenaltyRingHost* pr_ptr = &sc.pen_ring;
+            const uint32_t* mask_ptr = nullptr;
+            if (need_schema) {
+                ensure_schema_vocab();
+                sc.schema_mask_buf.resize((size_t)v05_schema_vocab_.mask_words, 0u);
+                (void)sc.schema_masker.fill_vocab_bitmask(v05_schema_vocab_, sc.schema_mask_buf.data());
+                mask_ptr = sc.schema_mask_buf.data();
+            }
+            const int32_t ap = (int32_t)abs_pos;
+            int tok = 0;
+            if (v05_gpu_sample_multislot(E_, 1, /*from_batch=*/false, &vcfg, &sc.job->req.sp, &ap,
+                                         &pr_ptr, &mask_ptr, &tok)) {
+                return tok;
+            }
+        }
+        if (sc.use_dice && !need_schema) return pick_tok_eval_cfg(E_, abs_pos, sc.dice_cfg);
         read_logits(E_, scratch_logits_);
         return sc.samp.sample(scratch_logits_, sc.job->req.sp, sc.counts);
     }
@@ -2800,6 +4460,7 @@ private:
             D_run = sam_n;
             for (int i = 0; i < D_run; ++i) drafts[i] = sam_d[i];
         } else {
+            DiceCfgGuard dguard(sc.dice_cfg);
             if (!df2::df2_draft_block(E_, D, (int32_t)sc.next_tok, sc.pos, K_df2, drafts, probs)) {
                 sc.df2_primed = false;
                 return true;
@@ -2807,7 +4468,7 @@ private:
             const char* e_conf = std::getenv("GX_DF2_CONF");
             const float conf_thr = (e_conf && *e_conf)
                 ? (float)std::atof(e_conf)
-                : ((gx::ActiveSpec::kEmbd > 2048) ? (pool_is_high_res() ? 0.48f : 0.52f) : 0.38f);
+                : (gx::ActiveSpec::kUseS50Fast35BPath ? gx::ActiveSpec::kDefaultDf2ConfThresh : (pool_is_high_res() ? gx::ActiveSpec::kDefaultDf2ConfThresh : 0.52f));
             int keep = 0;
             for (int d = 0; d < K_df2; ++d) {
                 if (probs[d] < conf_thr) break;
@@ -2828,7 +4489,7 @@ private:
         }
         if (D_run <= 0) {
             if (!run_token_slot_graph(E_, 0, sc.next_tok, sc.pos, sc.hist)) return false;
-            const int tok_new = pick_tok(E_);
+            const int tok_new = sample_t1_slot(sc, sc.pos + 1);
             GXH(hipSetDevice(E_.c[0].dev));
             D.mod.ingest_context(D.d_tap_t1, 1, sc.pos, E_.st[0], true, E_.od[0].get());
             sc.pos += 1;
@@ -2862,15 +4523,44 @@ private:
         {
             HistSwapGuard hguard(E_.hist, sc.hist);
             if (!run_batch_fast(E_, toks, T, sc.pos, true, true, lazy)) return false;
-            for (int t = 0; t < T; ++t) {
-                const int i0 = (int)g_bvfold_pin[0][t * 2 + 1];
-                if constexpr (gx::ActiveSpec::kTP > 1) {
-                    const float v0 = g_bvfold_pin[0][t * 2 + 0];
-                    const float v1 = g_bvfold_pin[1][t * 2 + 0];
-                    const int i1 = (int)g_bvfold_pin[1][t * 2 + 1];
-                    vg[t] = (v1 > v0) ? (tp2::kHeadRowsLoc + i1) : i0;
-                } else {
-                    vg[t] = i0;
+            const bool v05_non_greedy =
+                !is_pure_greedy(sc.job->req.sp) || sc.schema_masker.active() || !sc.use_dice;
+            if (v05_non_greedy && gx::v05::v05_gpu_sampler_enabled()) {
+                gx::v05::V05DiceCfg cfgs_t[tp2::kMaxT];
+                gxsrv::SampleParams sps_t[tp2::kMaxT];
+                int32_t ap_t[tp2::kMaxT];
+                const uint32_t* mask_t[tp2::kMaxT];
+                std::vector<uint32_t> row_masks[tp2::kMaxT];
+                const bool use_schema = sc.schema_masker.active();
+                if (use_schema) ensure_schema_vocab();
+                const auto schema_snap = sc.schema_masker.snapshot();
+                for (int t = 0; t < T; ++t) {
+                    cfgs_t[t] = gx::v05::V05DiceCfg::from_sample_params(sc.job->req.sp, sc.dice_cfg.seed);
+                    sps_t[t]  = sc.job->req.sp;
+                    ap_t[t]   = sc.pos + 1 + t;
+                    mask_t[t] = nullptr;
+                    if (use_schema) {
+                        row_masks[t].resize((size_t)v05_schema_vocab_.mask_words, 0u);
+                        (void)sc.schema_masker.fill_vocab_bitmask(v05_schema_vocab_, row_masks[t].data());
+                        mask_t[t] = row_masks[t].data();
+                        if (t < D_run) (void)sc.schema_masker.accept_token(v05_schema_vocab_, drafts[t]);
+                    }
+                }
+                if (use_schema) sc.schema_masker.restore(schema_snap);
+                if (!v05_gpu_sample_spec_window(E_, T, drafts, cfgs_t, sps_t, ap_t, sc.pen_ring, mask_t, vg)) {
+                    return false;
+                }
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const int i0 = (int)g_bvfold_pin[0][t * 2 + 1];
+                    if constexpr (gx::ActiveSpec::kTP > 1) {
+                        const float v0 = g_bvfold_pin[0][t * 2 + 0];
+                        const float v1 = g_bvfold_pin[1][t * 2 + 0];
+                        const int i1 = (int)g_bvfold_pin[1][t * 2 + 1];
+                        vg[t] = (v1 > v0) ? (tp2::kHeadRowsLoc + i1) : i0;
+                    } else {
+                        vg[t] = i0;
+                    }
                 }
             }
             int j = D_run;
@@ -2959,19 +4649,97 @@ private:
                     for (int s = 0; s < max_batch_; ++s) {
                         if (s != free_s && slots_[s].phase != SLOT_FREE) { any_other = true; break; }
                     }
-                    slot_reset(E_, free_s);
                     SlotCtx& sc = slots_[free_s];
                     sc.phase = SLOT_PREFILL;
                     sc.job = job;
                     sc.hist.clear();
+                    sc.vis_imgs = job->req.vis_imgs;
+                    sc.vis_spans = job->req.vis_spans;
+                    sc.vis_emb.clear();
+                    sc.vis_pf_plan.clear();
+                    sc.vis_encoded = sc.vis_imgs.empty();
+                    sc.mrope_delta = 0;
+                    sc.mrope_open = gx::vis::kInactiveOpenGrp;
                     sc.pos = 0;
                     sc.pf_done = 0;
                     sc.next_tok = 0;
+                    sc.ckpt_targets.clear();
+                    sc.ckpt_next_idx = 0;
+
+                    // Track S1: Live HybridRadixCache lookup + 0-ULP pinned DDR5 checkpoint restore.
+                    const int pf_body_adm = (int)job->req.ids.size() - 1;
+                    bool restored_pfx = false;
+                    if (gx::v05::v05_prefix_cache_enabled() && E_.c[0].P.kv_page_slot == nullptr &&
+                        pf_body_adm >= 64) {
+                        std::vector<int64_t> pf_ids(job->req.ids.begin(), job->req.ids.begin() + pf_body_adm);
+                        const auto pf_vis = vis_spans_for_prefix(job->req.vis_spans, (size_t)pf_body_adm);
+                        gx::v05::PrefixMatchResult mr{};
+                        const V05SlotCkpt* ck_ptr = nullptr;
+                        {
+                            std::lock_guard<std::mutex> mlk(v05_metrics_mu_);
+                            mr = v05_radix_.match_prefix(pf_ids, pf_vis, /*promote_on_hit=*/false);
+                            if (mr.restorable_tokens >= 64u && (int)mr.restorable_tokens <= pf_body_adm) {
+                                auto it = ckpt_store_.find(mr.ckpt_id);
+                                if (it != ckpt_store_.end() && it->second.ckpt.ntok == (int)mr.restorable_tokens) {
+                                    touch_ckpt_lru_locked(mr.ckpt_id);
+                                    ck_ptr = &it->second.ckpt;
+                                }
+                            }
+                        }
+                        if (ck_ptr != nullptr && slot_restore_ckpt(E_, free_s, *ck_ptr)) {
+                            restored_pfx = true;
+                            sc.pf_done = (int)mr.restorable_tokens;
+                            sc.hist.assign(job->req.ids.begin(), job->req.ids.begin() + sc.pf_done);
+                            sc.mrope_delta = mr.mrope_delta;
+                            sc.mrope_open  = mr.mrope_open;
+                            mrope_trk_.on_slot_admit(free_s);
+                            mrope_trk_.on_slot_mrope_update(free_s, sc.mrope_delta, sc.mrope_open);
+                            E_.mrope_host = mrope_trk_.state;
+                            sync_mrope_dev(E_);
+                            if (!sc.vis_imgs.empty()) {
+                                bool any_tail_img = false;
+                                for (const auto& sp : sc.vis_spans) {
+                                    if (sp.tok_start >= sc.pf_done) { any_tail_img = true; break; }
+                                }
+                                if (!any_tail_img) sc.vis_encoded = true;
+                            }
+                        }
+                    }
+                    if (!restored_pfx) {
+                        slot_reset(E_, free_s);
+                        mrope_trk_.on_slot_admit(free_s);
+                        E_.mrope_host = mrope_trk_.state;
+                        sync_mrope_dev(E_);
+                    }
+                    if (gx::v05::v05_prefix_cache_enabled() && E_.c[0].P.kv_page_slot == nullptr &&
+                        pf_body_adm >= 64) {
+                        auto push_ck = [&](uint32_t raw_pos) {
+                            const int p = (int)gx::v05::align_page_safe_vis(raw_pos, job->req.vis_spans);
+                            if (p >= 64 && p > sc.pf_done && p <= pf_body_adm && (p & 63) == 0) {
+                                sc.ckpt_targets.push_back(p);
+                            }
+                        };
+                        if (job->req.sys_prefix_end >= 64 && job->req.sys_prefix_end <= pf_body_adm) {
+                            push_ck((uint32_t)job->req.sys_prefix_end);
+                        } else if (pf_body_adm >= 2048) {
+                            push_ck((uint32_t)((pf_body_adm / 1024) * 1024));
+                        }
+                        std::sort(sc.ckpt_targets.begin(), sc.ckpt_targets.end());
+                        sc.ckpt_targets.erase(std::unique(sc.ckpt_targets.begin(), sc.ckpt_targets.end()),
+                                              sc.ckpt_targets.end());
+                    }
                     sc.use_dice = no_penalties(job->req.sp);
                     sc.dice_cfg = make_dice_cfg(job->req.sp);
                     sc.samp.reseed(job->req.sp.seed);
                     sc.counts.n.clear();
                     sc.counts.add_all(job->req.ids);
+                    sc.pen_ring.configure_spec<gx::ActiveSpec>();
+                    sc.pen_ring.add_all(job->req.ids);
+                    sc.schema_masker = job->req.schema_masker;
+                    sc.v05_spec.init(free_s, slot_kv_max, job->req.max_tokens, sc.dice_cfg,
+                                     job->req.allow_spec, !sc.use_dice, sc.schema_masker.active(),
+                                     gx::v05::kDf2DefaultTapWin, gx::v05::kDf2DefaultNTaps,
+                                     gx::ActiveSpec::kEmbd);
                     sc.dec = Tokenizer::Stream{};
                     sc.pend.clear();
                     sc.max_stop = 0;
@@ -2979,10 +4747,14 @@ private:
                         sc.max_stop = std::max(sc.max_stop, ss.size());
                     sc.t_start = std::chrono::steady_clock::now();
                     sc.job->res.prompt_tokens = (int)job->req.ids.size();
-                    sc.job->res.reused = 0;
-                    sc.df2_primed = (free_s == 0 && !any_other && q_empty_now &&
+                    sc.job->res.reused = sc.pf_done;
+                    g_cfg.pre_reused += (size_t)sc.pf_done;
+                    g_cfg.pre_total += job->req.ids.size();
+                    const bool spec_sp_ok =
+                        is_pure_greedy(job->req.sp) || gx::v05::v05_b1_dice_spec_enabled();
+                    sc.df2_primed = (!restored_pfx && free_s == 0 && !any_other && q_empty_now &&
                                      g_spec > 0 && df2::df2_ready(g_df2) &&
-                                     job->req.allow_spec && is_pure_greedy(job->req.sp) &&
+                                     job->req.allow_spec && spec_sp_ok &&
                                      std::getenv("GX_SERVE_NO_SPEC") == nullptr);
                     if (sc.df2_primed) {
                         g_df2.mod.reset_context();
@@ -3040,8 +4812,53 @@ private:
                         if (!solo) sc.df2_primed = false;
                     }
                     bool pf_ok = true;
-                    if (sc.pf_done < pf_body) {
-                        const int take = std::min(g_prefill_batch_chunk, pf_body - sc.pf_done);
+                    // v0.3.5: Run Phase-0 vision encoding once before slot prefill begins.
+                    if (!sc.vis_encoded) {
+                        gx::vis::VisEncodeStats vstats{};
+                        std::string verr;
+                        if (!run_vision_phase0(E_, sc.vis_imgs, sc.vis_emb, &vstats, verr)) {
+                            std::fprintf(stderr, "[serve/batch] slot %d vision Phase-0 failed: %s\n",
+                                         pf_slot, verr.c_str());
+                            pf_ok = false;
+                        } else {
+                            sc.vis_encoded = true;
+                        }
+                    }
+                    if (pf_ok && sc.pf_done < pf_body) {
+                        bool any_dec = false;
+                        for (int s = 0; s < max_batch_; ++s) {
+                            if (slots_[s].phase == SLOT_DECODE) { any_dec = true; break; }
+                        }
+                        int chunk_lim = std::max(g_prefill_batch_chunk, g_prefill_chunk);
+                        const int tau = gx::v05::v05_sarathi_tau<gx::ActiveSpec>();
+                        if (any_dec && tau > 0) chunk_lim = std::min(chunk_lim, tau);
+                        int take = std::min(chunk_lim, pf_body - sc.pf_done);
+                        if (sc.ckpt_next_idx < sc.ckpt_targets.size()) {
+                            const int next_ck = sc.ckpt_targets[sc.ckpt_next_idx];
+                            if (next_ck > sc.pf_done && sc.pf_done + take > next_ck) {
+                                take = next_ck - sc.pf_done;
+                            }
+                        }
+                        const bool has_slot_vis = !sc.vis_spans.empty();
+                        if (has_slot_vis && !sc.vis_pf_plan.built) {
+                            sc.vis_pf_plan.init(pf_body, sc.vis_spans);
+                        }
+                        const bool mrope_active = has_slot_vis || (sc.mrope_delta != 0) ||
+                                                  (sc.mrope_open.blk >= 0);
+                        gx::vis::VisPrefillView vis_view{};
+                        const gx::vis::VisPrefillView* vis_view_ptr = nullptr;
+                        bool chunk_has_imgs = false;
+                        if (mrope_active) {
+                            vis_view = sc.vis_pf_plan.make_chunk_view(
+                                sc.pf_done, take, sc.vis_emb, gx::ActiveSpec::kEmbd,
+                                sc.vis_spans, chunk_has_imgs);
+                            vis_view_ptr = &vis_view;
+                            if (!chunk_has_imgs && !vis_pos_is_mid_image(sc.vis_spans, sc.pf_done)) {
+                                gx::vis::mrope_state_at_prefix((size_t)sc.pf_done, sc.vis_spans,
+                                                               sc.mrope_delta, sc.mrope_open);
+                                mrope_trk_.on_slot_mrope_update(pf_slot, sc.mrope_delta, sc.mrope_open);
+                            }
+                        }
                         if (sc.df2_primed) {
                             const int win = g_df2.mod.cfg.win;
                             const int fk  = g_df2.mod.cfg.n_taps * g_df2.mod.cfg.H;
@@ -3049,7 +4866,8 @@ private:
                             const int ov_a = std::max(sc.pf_done, tail_start);
                             const int ov_b = sc.pf_done + take;
                             const int ov_n = std::max(0, ov_b - ov_a);
-                            const bool try_wmma = (g_prefill_chunk >= 32 && take >= 64 &&
+                            const bool try_wmma = chunk_has_imgs ||
+                                                  (g_prefill_chunk >= 32 && take >= 64 &&
                                                    std::getenv("GX_SERVE_NO_WMMA_PF") == nullptr);
                             bool did_wmma_df2 = false;
                             if (try_wmma && ov_n > 0) {
@@ -3066,9 +4884,10 @@ private:
                                 {
                                     HistSwapGuard hg(E_.hist, sc.hist);
                                     SlotBindGuard bg(E_, 0);
+                                    const int pfc = std::max(32, std::min(take, g_prefill_chunk >= 32 ? g_prefill_chunk : 2048));
                                     prc = prefill::pfch::pf_chunk_run_at(
                                         E_, ids.data() + sc.pf_done, take,
-                                        std::min(take, g_prefill_chunk), sc.pf_done, nullptr);
+                                        pfc, sc.pf_done, nullptr, vis_view_ptr);
                                 }
                                 prefill::pfch::pf_df2_tap_clear();
                                 if (prc == 0) {
@@ -3085,16 +4904,26 @@ private:
                                     did_wmma_df2 = true;
                                 } else {
                                     sc.hist.resize((size_t)sc.pf_done);
-                                    if (prc == 5 || kv_pager_has_io_error()) pf_ok = false;
+                                    if (chunk_has_imgs || prc == 5 || kv_pager_has_io_error()) pf_ok = false;
                                 }
                                 (void)hipHostFree(h_tap);
                             }
                             if (pf_ok && !did_wmma_df2) {
                                 if (ov_n == 0) {
+                                    if (mrope_active && !chunk_has_imgs) {
+                                        mrope_trk_.bind_single_slot(0);
+                                        E_.mrope_host = mrope_trk_.state;
+                                        sync_mrope_dev(E_);
+                                    }
                                     pf_ok = slot_prefill_chunk(E_, 0, ids.data() + sc.pf_done, take,
-                                                               sc.pf_done, sc.hist, true);
+                                                               sc.pf_done, sc.hist, true, vis_view_ptr);
                                 } else {
-                                    // Short prompt or WMMA fallback: ingest DFlash-2 context via T=1 taps.
+                                    // Short text-only prompt or WMMA fallback: ingest DFlash-2 context via T=1 taps.
+                                    if (mrope_active) {
+                                        mrope_trk_.bind_single_slot(0);
+                                        E_.mrope_host = mrope_trk_.state;
+                                        sync_mrope_dev(E_);
+                                    }
                                     for (int p = sc.pf_done; p < sc.pf_done + take; ++p) {
                                         if (!run_token_slot_graph(E_, 0, ids[(size_t)p], p, sc.hist)) {
                                             pf_ok = false;
@@ -3108,20 +4937,103 @@ private:
                                 }
                             }
                         } else {
+                            if (mrope_active && !chunk_has_imgs) {
+                                mrope_trk_.bind_single_slot(pf_slot);
+                                E_.mrope_host = mrope_trk_.state;
+                                sync_mrope_dev(E_);
+                            }
                             pf_ok = slot_prefill_chunk(E_, pf_slot, ids.data() + sc.pf_done, take,
-                                                       sc.pf_done, sc.hist, true);
+                                                       sc.pf_done, sc.hist, true, vis_view_ptr);
                         }
                         if (pf_ok) {
                             sc.pf_done += take;
+                            if (mrope_active) {
+                                if (sc.pf_done == pf_body) {
+                                    sc.mrope_delta = sc.vis_pf_plan.body_end_delta;
+                                    sc.mrope_open  = sc.vis_pf_plan.body_end_open;
+                                    mrope_trk_.on_slot_mrope_update(pf_slot, sc.mrope_delta, sc.mrope_open);
+                                } else if (!vis_pos_is_mid_image(sc.vis_spans, sc.pf_done)) {
+                                    gx::vis::mrope_state_at_prefix((size_t)sc.pf_done, sc.vis_spans,
+                                                                   sc.mrope_delta, sc.mrope_open);
+                                    mrope_trk_.on_slot_mrope_update(pf_slot, sc.mrope_delta, sc.mrope_open);
+                                }
+                            }
+                            while (sc.ckpt_next_idx < sc.ckpt_targets.size() &&
+                                   sc.ckpt_targets[sc.ckpt_next_idx] < sc.pf_done) {
+                                ++sc.ckpt_next_idx;
+                            }
+                            if (sc.ckpt_next_idx < sc.ckpt_targets.size() &&
+                                sc.pf_done == sc.ckpt_targets[sc.ckpt_next_idx]) {
+                                ++sc.ckpt_next_idx;
+                                V05SlotCkpt ck;
+                                if (slot_capture_ckpt(E_, pf_slot, sc.pf_done, ck)) {
+                                    std::lock_guard<std::mutex> mlk(v05_metrics_mu_);
+                                    const uint32_t np = (uint32_t)(sc.pf_done >> gx::v05::kPageShift);
+                                    if (!v05_pool_.ensure_tokens(pf_slot, (uint32_t)sc.pf_done)) {
+                                        (void)v05_radix_.evict_kv_pages(np, v05_pool_);
+                                        (void)v05_pool_.ensure_tokens(pf_slot, (uint32_t)sc.pf_done);
+                                    }
+                                    if (v05_pool_.slot_num_pages(pf_slot) >= np) {
+                                        std::vector<uint32_t> pages(np);
+                                        for (uint32_t pi = 0u; pi < np; ++pi) {
+                                            pages[pi] = v05_pool_.page_at(pf_slot, pi);
+                                        }
+                                        std::vector<int64_t> pfx_ids(ids.begin(), ids.begin() + sc.pf_done);
+                                        const auto pfx_vis = vis_spans_for_prefix(sc.vis_spans, (size_t)sc.pf_done);
+                                        const auto ins = v05_radix_.insert_prefix(pfx_ids, pfx_vis, pages, v05_pool_);
+                                        const uint32_t nid =
+                                            v05_radix_.ensure_node_at_pos(ins.leaf_node_id, (uint32_t)sc.pf_done);
+                                        if (nid != gx::v05::kInvalidRadixNode) {
+                                            const auto* nd = v05_radix_.get_node(nid);
+                                            if (nd && !nd->has_gdn_ckpt) {
+                                                std::vector<gx::v05::TierTransferOp> ops;
+                                                if (v05_radix_.attach_gdn_checkpoint(
+                                                        nid, gx::v05::CheckpointReason::kPromptBoundary, ops)) {
+                                                    const auto* nd2 = v05_radix_.get_node(nid);
+                                                    if (nd2 && nd2->ckpt_id != 0ull) {
+                                                        store_ckpt_lru_locked(nd2->ckpt_id, nid, std::move(ck));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             stat_pf_chunks_.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
                     if (!pf_ok) {
                         retire_slot(pf_slot, false);
                     } else if (sc.pf_done == pf_body) {
+                        const bool mrope_active = !sc.vis_spans.empty() || (sc.mrope_delta != 0) ||
+                                                  (sc.mrope_open.blk >= 0);
+                        mrope_trk_.on_slot_mrope_update(pf_slot, sc.mrope_delta, sc.mrope_open);
+                        mrope_trk_.bind_single_slot(pf_slot);
+                        E_.mrope_host = mrope_trk_.state;
+                        sync_mrope_dev(E_);
                         if (!run_token_slot_graph(E_, pf_slot, ids[(size_t)pf_body], pf_body, sc.hist)) {
                             retire_slot(pf_slot, false);
                         } else {
+                            if (mrope_active) {
+                                std::vector<gx::vis::MropePos3D> tmp_pos;
+                                int32_t end_delta = sc.mrope_delta;
+                                gx::vis::MropeOpenGrp end_open = sc.mrope_open;
+                                gx::vis::build_mrope_positions(pf_body, 1, sc.vis_spans,
+                                                               sc.mrope_delta, sc.mrope_open,
+                                                               tmp_pos, end_delta, end_open);
+                                sc.mrope_delta = end_delta;
+                                sc.mrope_open  = end_open;
+                                mrope_trk_.on_slot_mrope_update(pf_slot, sc.mrope_delta, sc.mrope_open);
+                                mrope_trk_.bind_single_slot(pf_slot);
+                                E_.mrope_host = mrope_trk_.state;
+                                sync_mrope_dev(E_);
+                            }
+                            // Embeddings & per-body M-RoPE coords are consumed; release host buffers immediately.
+                            sc.vis_emb.clear();
+                            sc.vis_emb.shrink_to_fit();
+                            sc.vis_imgs.clear();
+                            sc.vis_imgs.shrink_to_fit();
+                            sc.vis_pf_plan.clear();
                             if (sc.df2_primed) {
                                 GXH(hipSetDevice(E_.c[0].dev));
                                 g_df2.mod.ingest_context(g_df2.d_tap_t1, 1, pf_body, E_.st[0]);
@@ -3171,9 +5083,17 @@ private:
                 // Tier-1 B==1 Zero-Regression Fast Path
                 const int s = dec_slots[0];
                 SlotCtx& sc = slots_[s];
+                mrope_trk_.bind_single_slot(s);
+                E_.mrope_host = mrope_trk_.state;
+                sync_mrope_dev(E_);
                 if (s == 0 && sc.df2_primed && n_pf_rem == 0 && !queue_nonempty() &&
                     sc.pos + tp2::kMaxT < slot_kv_max) {
-                    if (!run_df2_window_slot0(sc, slot_kv_max)) retire_slot(0, false);
+                    if (!run_df2_window_slot0(sc, slot_kv_max)) {
+                        retire_slot(0, false);
+                    } else if (sc.phase == SLOT_DECODE) {
+                        mrope_trk_.on_slot_decode_advance(0, sc.pos);
+                        sc.mrope_open = mrope_trk_.state.slot_open[0];
+                    }
                     continue;
                 }
                 sc.df2_primed = false;
@@ -3182,6 +5102,8 @@ private:
                     continue;
                 }
                 sc.pos += 1;
+                mrope_trk_.on_slot_decode_advance(s, sc.pos);
+                sc.mrope_open = mrope_trk_.state.slot_open[s];
                 stat_t1_steps_.fetch_add(1, std::memory_order_relaxed);
                 const int tok = sample_t1_slot(sc, sc.pos);
                 const EmitRc erc = emit_slot_tok(sc, tok);
@@ -3191,40 +5113,112 @@ private:
                     sc.next_tok = tok;
                 }
             } else {
-                // Tier-2 B>=2 Continuous-Batching Non-Spec Decode (`T = n_dec`)
-                int64_t toks[gx::tp2::kMaxBatchSlots];
-                int pos_arr[gx::tp2::kMaxBatchSlots];
-                int abs_pos[gx::tp2::kMaxBatchSlots];
-                std::vector<int64_t>* hists[gx::tp2::kMaxBatchSlots];
-                gx_dice::DiceSampleCfg cfgs[gx::tp2::kMaxBatchSlots];
-                for (int i = 0; i < n_dec; ++i) {
-                    SlotCtx& sc = slots_[dec_slots[i]];
-                    sc.df2_primed = false;
-                    toks[i]    = sc.next_tok;
-                    pos_arr[i] = sc.pos;
-                    abs_pos[i] = sc.pos + 1;
-                    hists[i]   = &sc.hist;
-                    cfgs[i]    = sc.use_dice ? sc.dice_cfg : gx_dice::DiceSampleCfg{};
-                }
-                if (!run_batch_multislot(E_, dec_slots, toks, pos_arr, hists, n_dec, true)) {
-                    for (int i = 0; i < n_dec; ++i) retire_slot(dec_slots[i], false);
-                    continue;
-                }
-                stat_batch_steps_.fetch_add(1, std::memory_order_relaxed);
-                int sampled[gx::tp2::kMaxBatchSlots] = {0};
-                pick_toks_multislot_dice(E_, n_dec, abs_pos, cfgs, sampled, true);
-                for (int i = 0; i < n_dec; ++i) {
-                    SlotCtx& sc = slots_[dec_slots[i]];
-                    if (!sc.use_dice) {
-                        read_logits_batch_row(E_, i, scratch_logits_);
-                        sampled[i] = sc.samp.sample(scratch_logits_, sc.job->req.sp, sc.counts);
+                // Tier-2 B>=2 Continuous-Batching Decode (v0.6.0-rc2 Bug 3D: single-pass up to B=32
+                // MultiSlotDesc; leaves g_active_maxt untouched for DFlash-2 / DDTree spec verify).
+                const int step_cap = std::max(
+                    1, std::min(max_batch_,
+                                std::min(g_ms_maxt,
+                                         std::min(E_.c[0].bs.maxt, gx::v05::kMaxActiveDecodeBatch))));
+                for (int off = 0; off < n_dec; off += step_cap) {
+                    const int sub_n = std::min(step_cap, n_dec - off);
+                    if (sub_n == 1) {
+                        const int s = dec_slots[off];
+                        SlotCtx& sc = slots_[s];
+                        sc.df2_primed = false;
+                        mrope_trk_.bind_single_slot(s);
+                        E_.mrope_host = mrope_trk_.state;
+                        sync_mrope_dev(E_);
+                        if (!run_token_slot_graph(E_, s, sc.next_tok, sc.pos, sc.hist)) {
+                            retire_slot(s, false);
+                            continue;
+                        }
+                        sc.pos += 1;
+                        mrope_trk_.on_slot_decode_advance(s, sc.pos);
+                        sc.mrope_open = mrope_trk_.state.slot_open[s];
+                        stat_t1_steps_.fetch_add(1, std::memory_order_relaxed);
+                        const int tok = sample_t1_slot(sc, sc.pos);
+                        const EmitRc erc = emit_slot_tok(sc, tok);
+                        if (erc != EMIT_FEED || sc.pos + 2 >= slot_kv_max) {
+                            retire_slot(s, erc != EMIT_GONE);
+                        } else {
+                            sc.next_tok = tok;
+                        }
+                        continue;
                     }
-                    sc.pos += 1;
-                    const EmitRc erc = emit_slot_tok(sc, sampled[i]);
-                    if (erc != EMIT_FEED || sc.pos + 2 >= slot_kv_max) {
-                        retire_slot(dec_slots[i], erc != EMIT_GONE);
+                    E_.mrope_host = mrope_trk_.state;
+                    sync_mrope_dev(E_);
+                    int64_t toks[gx::tp2::kMaxBatchSlots];
+                    int pos_arr[gx::tp2::kMaxBatchSlots];
+                    int abs_pos[gx::tp2::kMaxBatchSlots];
+                    std::vector<int64_t>* hists[gx::tp2::kMaxBatchSlots];
+                    gx_dice::DiceSampleCfg cfgs[gx::tp2::kMaxBatchSlots];
+                    for (int i = 0; i < sub_n; ++i) {
+                        SlotCtx& sc = slots_[dec_slots[off + i]];
+                        sc.df2_primed = false;
+                        toks[i]    = sc.next_tok;
+                        pos_arr[i] = sc.pos;
+                        abs_pos[i] = sc.pos + 1;
+                        hists[i]   = &sc.hist;
+                        cfgs[i]    = sc.use_dice ? sc.dice_cfg : gx_dice::DiceSampleCfg{};
+                    }
+                    if (!run_batch_multislot(E_, dec_slots + off, toks, pos_arr, hists, sub_n, true)) {
+                        for (int i = 0; i < sub_n; ++i) retire_slot(dec_slots[off + i], false);
+                        continue;
+                    }
+                    stat_batch_steps_.fetch_add(1, std::memory_order_relaxed);
+                    int sampled[gx::tp2::kMaxBatchSlots] = {0};
+                    bool any_v05_samp = false;
+                    for (int i = 0; i < sub_n; ++i) {
+                        const SlotCtx& sc = slots_[dec_slots[off + i]];
+                        if (!is_pure_greedy(sc.job->req.sp) || !sc.use_dice || sc.schema_masker.active())
+                            any_v05_samp = true;
+                    }
+                    if (any_v05_samp && gx::v05::v05_gpu_sampler_enabled()) {
+                        gx::v05::V05DiceCfg vcfgs[gx::tp2::kMaxBatchSlots];
+                        gxsrv::SampleParams vsps[gx::tp2::kMaxBatchSlots];
+                        int32_t ap32[gx::tp2::kMaxBatchSlots];
+                        const gx::v05::SlotPenaltyRingHost* pr_ptrs[gx::tp2::kMaxBatchSlots];
+                        const uint32_t* mask_ptrs[gx::tp2::kMaxBatchSlots];
+                        for (int i = 0; i < sub_n; ++i) {
+                            SlotCtx& sc = slots_[dec_slots[off + i]];
+                            vcfgs[i]   = gx::v05::V05DiceCfg::from_sample_params(sc.job->req.sp, sc.dice_cfg.seed);
+                            vsps[i]    = sc.job->req.sp;
+                            ap32[i]    = (int32_t)abs_pos[i];
+                            pr_ptrs[i] = &sc.pen_ring;
+                            mask_ptrs[i] = nullptr;
+                            if (sc.schema_masker.active()) {
+                                ensure_schema_vocab();
+                                sc.schema_mask_buf.resize((size_t)v05_schema_vocab_.mask_words, 0u);
+                                (void)sc.schema_masker.fill_vocab_bitmask(v05_schema_vocab_, sc.schema_mask_buf.data());
+                                mask_ptrs[i] = sc.schema_mask_buf.data();
+                            }
+                        }
+                        if (!v05_gpu_sample_multislot(E_, sub_n, /*from_batch=*/true,
+                                                      vcfgs, vsps, ap32, pr_ptrs, mask_ptrs, sampled)) {
+                            for (int i = 0; i < sub_n; ++i) retire_slot(dec_slots[off + i], false);
+                            continue;
+                        }
                     } else {
-                        sc.next_tok = sampled[i];
+                        pick_toks_multislot_dice(E_, sub_n, abs_pos, cfgs, sampled, true);
+                        for (int i = 0; i < sub_n; ++i) {
+                            SlotCtx& sc = slots_[dec_slots[off + i]];
+                            if (!sc.use_dice) {
+                                read_logits_batch_row(E_, i, scratch_logits_);
+                                sampled[i] = sc.samp.sample(scratch_logits_, sc.job->req.sp, sc.counts);
+                            }
+                        }
+                    }
+                    for (int i = 0; i < sub_n; ++i) {
+                        SlotCtx& sc = slots_[dec_slots[off + i]];
+                        sc.pos += 1;
+                        mrope_trk_.on_slot_decode_advance(dec_slots[off + i], sc.pos);
+                        sc.mrope_open = mrope_trk_.state.slot_open[dec_slots[off + i]];
+                        const EmitRc erc = emit_slot_tok(sc, sampled[i]);
+                        if (erc != EMIT_FEED || sc.pos + 2 >= slot_kv_max) {
+                            retire_slot(dec_slots[off + i], erc != EMIT_GONE);
+                        } else {
+                            sc.next_tok = sampled[i];
+                        }
                     }
                 }
             }
@@ -3252,8 +5246,10 @@ static void handle_completion_batch(Engine& E, ContBatchScheduler& sched, int fd
         return;
     }
     if (chat) {
-        if (!chat_tokens(root, req)) {
-            send_json(fd, 400, "{\"error\":\"messages[] is required\"}");
+        if (!chat_tokens(root, req, err)) {
+            send_json(fd, 400, std::string("{\"error\":") +
+                                   jstr(err.empty() ? std::string("messages[] is required") : err) +
+                                   "}");
             return;
         }
     } else {
@@ -3264,7 +5260,7 @@ static void handle_completion_batch(Engine& E, ContBatchScheduler& sched, int fd
             for (const JValue& s : p->arr)
                 if (s.kind == JValue::kStr) text += s.str;
         }
-        req.ids = g_tok.encode(text, true);
+        req.ids = g_prompt_lru.encode(g_tok, text, true);
     }
     if (req.ids.empty()) {
         send_json(fd, 400, "{\"error\":\"empty prompt\"}");
@@ -3326,7 +5322,7 @@ static void handle_completion_batch(Engine& E, ContBatchScheduler& sched, int fd
                                                     jstr(model) + ",\"choices\":[{\"index\":0,\"text\":" + jstr(d) +
                                                     ",\"finish_reason\":null}]}");
                 } else {
-                    client_alive = emit_ev(sparser.feed(d));
+                    client_alive = emit_ev(feed_chat_delta(sparser, d, req.is_json_response_format));
                 }
                 if (!client_alive) break;
             }
@@ -3349,7 +5345,7 @@ static void handle_completion_batch(Engine& E, ContBatchScheduler& sched, int fd
             ok = job->ok;
             res = job->res;
         }
-        if (ok && chat) (void)emit_ev(sparser.flush());
+        if (ok && chat) (void)emit_ev(flush_chat_parser(sparser, req.is_json_response_format));
         if (!ok) {
             sse_data(fd, "{\"error\":\"generation failed\"}");
         } else {
@@ -3423,8 +5419,8 @@ static void handle_completion_batch(Engine& E, ContBatchScheduler& sched, int fd
     std::string body;
     if (chat) {
         OutParser nparser;
-        OutEvent ev = nparser.feed(res.text);
-        const OutEvent tl = nparser.flush();
+        OutEvent ev = feed_chat_delta(nparser, res.text, req.is_json_response_format);
+        const OutEvent tl = flush_chat_parser(nparser, req.is_json_response_format);
         ev.content += tl.content;
         ev.reasoning += tl.reasoning;
         for (const ParsedToolCall& tc : tl.tool_calls) ev.tool_calls.push_back(tc);
@@ -3473,6 +5469,7 @@ static int serve_main(Engine& E, const std::string& host, int port) {
     g_cfg.mtp = mtp::mtp_ready(g_mtp);
     g_cfg.df2 = df2::df2_ready(g_df2);
     g_cfg.max_batch = E.max_batch;
+    g_prompt_lru.configure_for_batch(static_cast<size_t>(E.max_batch > 0 ? E.max_batch : 1));
     g_cfg.port = port;
     const char* kv_label = (E.c[0].P.kv_i8 == 2) ? "nvfp4" : (E.c[0].P.kv_i8 ? "int8" : "fp16");
     if (!g_kv_cache_dir.empty() || g_kv_ram_cache_bytes > 0) {
@@ -3628,7 +5625,18 @@ static int serve_main(Engine& E, const std::string& host, int port) {
                  ",\"pwrite_calls\":" + jnum((double)t3_wc) +
                  ",\"pwrite_bytes\":" + jnum((double)t3_wb) +
                  ",\"dup_writes\":" + jnum((double)t3_dw) +
-                 ",\"io_err\":" + jnum((double)t3_ie) + "}}";
+                 ",\"io_err\":" + jnum((double)t3_ie) + "}" +
+                 ",\"vision\":{\"enabled\":" + jbool(g_vis_engine.is_loaded()) +
+                 ",\"residency\":" + jstr(gx::vis::residency_mode_name(g_vis_engine.active_mode())) +
+                 ",\"out_dim\":" + jnum((double)(g_vis_engine.is_loaded() ? g_vis_engine.meta().out_dim : 0)) + "}" +
+                 ",\"v050\":{\"prefix_cache\":" + jbool(gx::v05::v05_prefix_cache_enabled()) +
+                 ",\"prefix_ssm_bf16\":" + jbool(gx::v05::v05_prefix_ssm_bf16_enabled()) +
+                 ",\"gpu_sampler\":" + jbool(gx::v05::v05_gpu_sampler_enabled()) +
+                 ",\"serve_spec_mode\":" + jnum((double)gx::v05::v05_serve_spec_mode()) +
+                 ",\"sarathi_tau\":" + jnum((double)gx::v05::v05_sarathi_tau<gx::ActiveSpec>()) +
+                 ",\"hetero_moe\":" + jbool(gx::v05::v05_hetero_moe_enabled()) +
+                 ",\"dual_nvme_ro\":" + jbool(g_v05_dual_nvme_striper.secondary_active()) +
+                 ",\"max_logical_slots\":" + jnum((double)gx::v05::kMaxLogicalSlots) + "}}";
         }
         return b;
     };
@@ -3661,6 +5669,8 @@ static int serve_main(Engine& E, const std::string& host, int port) {
                         send_json(fd, 200, "{}");
                     } else if (hr.method == "GET" && (hr.path == "/health" || hr.path == "/v1/health")) {
                         send_json(fd, 200, build_health());
+                    } else if (hr.method == "GET" && hr.path == "/metrics") {
+                        send_text_plain(fd, 200, sched->prometheus_metrics());
                     } else if (hr.method == "GET" && hr.path == "/v1/models") {
                         send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + jstr(g_cfg.pack) +
                                                ",\"object\":\"model\",\"owned_by\":\"gfx11-engine\",\"context_length\":" +
@@ -3689,6 +5699,9 @@ static int serve_main(Engine& E, const std::string& host, int port) {
                 send_json(fd, 200, "{}");
             } else if (hr.method == "GET" && (hr.path == "/health" || hr.path == "/v1/health")) {
                 send_json(fd, 200, build_health());
+            } else if (hr.method == "GET" && hr.path == "/metrics") {
+                gx::v05::HybridRadixCache solo_rc;
+                send_text_plain(fd, 200, solo_rc.format_prometheus_metrics(nullptr));
             } else if (hr.method == "GET" && hr.path == "/v1/models") {
                 send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + jstr(g_cfg.pack) +
                                        ",\"object\":\"model\",\"owned_by\":\"gfx11-engine\",\"context_length\":" +
@@ -3711,16 +5724,20 @@ static int serve_main(Engine& E, const std::string& host, int port) {
         std::unique_lock<std::mutex> lk(conn_mu);
         conn_cv.wait(lk, [&]() { return active_conns == 0; });
     }
-    if (g_nvme_store.enabled() && pc.live.size() >= 64) {
+    if (g_nvme_store.enabled() && pc.live.size() >= 64 && pc.live_vis.empty()) {
         double ms = 0.0;
         if (g_nvme_store.save_session(E, pc.live, &ms))
             std::printf("serve: shutdown save %zu tokens in %.1f ms\n", pc.live.size(), ms);
     }
     g_nvme_store.shutdown();
+    g_v05_samp_arena.free_all(E);
+    g_v05_dual_nvme_striper.close_secondary();
     serve_snap_free(E);
     serve_R_pin_free();
     std::printf("serve: shutting down\n");
     return 0;
 }
+
+#endif  // !defined(GX_HTTP_SERVER_MM_HOST_UNIT)
 
 }  // namespace gxsrv

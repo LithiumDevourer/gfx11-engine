@@ -20,10 +20,256 @@
 #include "kernels/gemv_n4soa_sdot4.hip"
 #include "kernels/gemv_compact_sdot4.hip"   // §44.32: lossless IQ4SoA/Q5KSoA/Q6KSoA sdot4
 #include "kernels/tp2_fast_decode.hip"
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 #include "kernels/tp2_tier2_t1.hip"
 #include "kernels/kv_v03_dc_box.hip"          // v0.3.0 Pillar 3: opt-in DC-Box NVMe KV indexer
 #define GX_V03_MOE_LOOKAHEAD_GPU_T1
 #include "kernels/moe_v03_lookahead_ar.hip"   // §44.30 Tier 2 fusions (gated by GX_T2_MASK)
+#endif
+#include "kernels/decode_v04_wmma_head.hip"   // v0.4.0 Stage W1: Wave32 iu8 WMMA lm_head (opt-in)
+#if !GX_ACTIVE_IS_HY41
+#include "kernels/decode_v04_wmma_dense_qsa.hip" // v0.4.0 Stage W2: Skinny-N WMMA dense/HC/QSA (opt-in)
+#endif
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+#include "kernels/decode_v04_wmma_moe.hip"       // v0.4.0 Stage W3: Weight-major persistent WMMA MoE (opt-in)
+#endif
+#if !GX_ACTIVE_IS_HY41
+#include "kernels/decode_v04_p2_foldins.hip"     // v0.4.0 Phase 2: Competitor Fold-Ins 2.1/2.2/2.3 (opt-in)
+#endif
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+#include "kernels/nemochonk_forward.hip"         // v0.6.0 Wave N2: Mistral 5 Nano (NemoChonk-Nano-95B) engine
+#include "kernels/dsv41_forward.hip"             // v0.6.0 Wave D1: DeepSeek-V4.1-Flash-1214 engine
+#elif GX_ACTIVE_IS_GLIMMER15
+#include "kernels/glimmer15_forward.hip"         // v0.6.0 Wave G1: Muse-Glimmer-1.5-30B Dense Engine
+namespace gx {
+namespace v05 {
+template <typename Spec> static inline int v05_sarathi_tau() { return 0; }
+}  // namespace v05
+namespace v04 {
+namespace w3 {
+static inline bool v04_w3_for_t(int) { return false; }
+static inline int v04_w3_min_t() { return 0; }
+static inline int v04_moe_mode() { return 0; }
+}  // namespace w3
+namespace w4 {
+template <typename Spec>
+static inline void launch_v04_burst_ar_hcw(const void*, float*, float*, float*, const float*, int*, int, bool, hipStream_t) {}
+}  // namespace w4
+}  // namespace v04
+namespace tp2 {
+static inline int t2_mask() { return 0; }
+static inline bool Q_kv_paged(const Args&) { return false; }
+static int gx_tp2_dbg_gdn = 0;
+namespace s50_fast {
+template <typename Spec> static inline int s50_mask() { return 0; }
+template <typename Spec> static inline bool s50_q8head_on() { return false; }
+template <typename Spec> static inline bool s50_q8moe_on() { return false; }
+}  // namespace s50_fast
+namespace w6c_idx {
+static inline void dec_sel2_free_all() {}
+}  // namespace w6c_idx
+namespace dc_box {
+static constexpr int kPageToks = 8;
+static inline std::atomic<int>& cli_flag_storage() {
+    static std::atomic<int> v{-1};  // -1 = unset (defer to env), 0 = OFF, 1 = ON
+    return v;
+}
+static inline void set_cli_flag(int val) {
+    cli_flag_storage().store(val, std::memory_order_relaxed);
+}
+static inline bool enabled() {
+    const int cv = cli_flag_storage().load(std::memory_order_relaxed);
+    if (cv >= 0) return cv != 0;
+    static const bool env_on = []() {
+        const char* e = std::getenv("GX_KV_DC_BOX");
+        return (e && *e && std::atoi(e) != 0);
+    }();
+    return env_on;
+}
+static inline bool rank_ready(int rank) {
+    const auto& RT = gx::glimmer15::g15_card_rt(rank);
+    return RT.initialized && RT.dcbox.enabled && RT.dcbox.boxes != nullptr;
+}
+static inline void reset_rank(int, int) {}
+static inline void free_all() {}
+template <typename Spec>
+static inline void launch_rewind_all(const Args& P, int new_pos, hipStream_t s) {
+    if (!enabled() || new_pos <= 0) return;
+    auto& RT = gx::glimmer15::g15_card_rt(P.rank);
+    if (!RT.initialized || !RT.dcbox.enabled || !RT.dcbox.boxes) return;
+    gx::glimmer15::SlotKvDesc sdesc{0, new_pos, RT.max_pages, RT.page_table_dev};
+    gx::glimmer15::launch_glimmer15_dcbox_rebuild_all<Spec>(
+        RT.kv, sdesc, RT.dcbox, new_pos - 1, 1, 0, s, nullptr);
+}
+template <typename Spec>
+static inline void launch_rollback_all(const Args& P, const int* pos_arr, int a, hipStream_t s) {
+    if (!enabled() || !pos_arr || a <= 0) return;
+    auto& RT = gx::glimmer15::g15_card_rt(P.rank);
+    if (!RT.initialized || !RT.dcbox.enabled || !RT.dcbox.boxes) return;
+    gx::glimmer15::SlotKvDesc sdesc{0, 0, RT.max_pages, RT.page_table_dev};
+    gx::glimmer15::launch_glimmer15_dcbox_rebuild_all<Spec>(
+        RT.kv, sdesc, RT.dcbox, 0, a, 0, s, pos_arr);
+}
+template <typename Spec>
+static inline void launch_update_commit_all(const Args& P, const int* pos_arr, int a, hipStream_t s) {
+    launch_rollback_all<Spec>(P, pos_arr, a, s);
+}
+template <typename Spec>
+static inline void launch_update_commit_tree_all(const Args& P, const int* pos_arr,
+                                                 const void* d_path_v, hipStream_t s) {
+    if (!enabled() || !pos_arr || !d_path_v) return;
+    auto& RT = gx::glimmer15::g15_card_rt(P.rank);
+    if (!RT.initialized || !RT.dcbox.enabled || !RT.dcbox.boxes) return;
+    gx::glimmer15::SlotKvDesc sdesc{0, 0, RT.max_pages, RT.page_table_dev};
+    gx::glimmer15::launch_glimmer15_dcbox_rebuild_path32<Spec>(
+        RT.kv, sdesc, RT.dcbox,
+        static_cast<const gx::v045::PathDesc32*>(d_path_v), pos_arr, s);
+}
+}  // namespace dc_box
+namespace burst_ex {
+static constexpr int kBurstMaxT = 16;
+struct BurstCard {
+    bool rb_in_vram = false;
+    size_t vram_bytes = 0;
+    size_t host_bytes = 0;
+    int* pos = nullptr;
+    float* R = nullptr;
+    float* ple_emb = nullptr;
+    float* block_out = nullptr;
+    float* inject = nullptr;
+    float* df2_tap = nullptr;
+};
+struct BurstHost {
+    int* pos_pin = nullptr;
+    float* emb_pin = nullptr;
+    float* ple_pin = nullptr;
+};
+struct BurstCtx {
+    bool ready = false;
+    int maxt = 0;
+    BurstCard c[2]{};
+    BurstHost h{};
+    void* v04_ar[2] = {nullptr, nullptr};
+};
+static inline bool burst_env_enabled() { return false; }
+static inline int burst_max_t_cfg() { return 16; }
+static inline bool burst_alloc(BurstCtx&, const int[2], int, int) { return false; }
+static inline void burst_free(BurstCtx&) {}
+static inline bool burst_layer_supported(const LayerAddr&) { return false; }
+static inline bool burst_v04_wmma_layer_supported(const LayerAddr&, const Args&, int) { return false; }
+}  // namespace burst_ex
+}  // namespace tp2
+}  // namespace gx
+#elif GX_ACTIVE_IS_HY41
+namespace gx {
+namespace v045 { struct DynTreeMeta; }
+namespace v04 {
+namespace w2 {
+static inline bool v04_w2_enabled() { return false; }
+}  // namespace w2
+namespace w3 {
+static inline bool v04_w3_for_t(int) { return false; }
+static inline int v04_w3_min_t() { return 0; }
+static inline int v04_moe_mode() { return 0; }
+}  // namespace w3
+namespace p2 {
+static inline bool v04_p2_prime_sh_enabled() { return false; }
+static inline int prime_hw_queues(int, hipStream_t*, int) { return 0; }
+static inline void sh_overlap_register_stream(int, int, hipStream_t) {}
+static inline void sh_overlap_shutdown() {}
+}  // namespace p2
+namespace w4 {
+template <typename Spec>
+static inline void launch_v04_burst_ar_hcw(void*, float*, float*, float*, float*, int*, int, bool, hipStream_t) {}
+}  // namespace w4
+}  // namespace v04
+namespace tp2 {
+static bool gx_tp2_dbg_gdn = false;
+static inline int t2_mask() { return 0; }
+static inline bool Q_kv_paged(const Args& P) {
+    return (P.kv_i8 != 0) && (P.kv_pager.ring != nullptr) && (P.pslot_pool != nullptr);
+}
+namespace s50_fast {
+template <typename Spec>
+static inline int s50_mask() { return 0; }
+template <typename Spec>
+static inline bool s50_q8head_on() { return false; }
+template <typename Spec>
+static inline bool s50_q8moe_on() { return false; }
+}  // namespace s50_fast
+namespace w6c_idx {
+static inline bool w6c_idx_enabled() { return false; }
+static inline void set_cli_enabled(int) {}
+static inline size_t estimate_bytes(int, int) { return 0; }
+static inline bool dec_sel2_ensure(int) { return false; }
+static inline void dec_sel2_free_all() {}
+}  // namespace w6c_idx
+namespace sq_gdn {
+template <typename Spec>
+struct SqLayout {
+    static constexpr size_t kQ8LayerU32 = 1;
+    static constexpr size_t kScLayerU16 = 1;
+    static constexpr size_t kQ8TotalU32 = 1;
+    static constexpr size_t kScTotalU16 = 1;
+    static constexpr size_t kF32LayerElems = 1;
+};
+static inline float gdn_i8_bdr_eps() { return 0.0f; }
+}  // namespace sq_gdn
+namespace dc_box {
+static constexpr int kPageToks = 8;
+static inline bool enabled() { return false; }
+static inline bool env_enabled() { return false; }
+static inline void set_cli_flag(int) {}
+static inline bool rank_ready(int) { return false; }
+static inline void reset_rank(int, int) {}
+static inline void free_all() {}
+template <typename Spec>
+static inline size_t estimate_vram_bytes(int) { return 0; }
+static inline bool alloc_rank(int, int, int, int) { return false; }
+template <typename Spec>
+static inline void launch_rewind_all(const Args&, int, hipStream_t) {}
+template <typename Spec>
+static inline void launch_rollback_all(const Args&, const int*, int, hipStream_t) {}
+template <typename Spec>
+static inline void launch_update_commit_all(const Args&, const int*, int, hipStream_t) {}
+template <typename Spec>
+static inline void launch_update_commit_tree_all(const Args&, const int*, const void*, hipStream_t) {}
+}  // namespace dc_box
+namespace burst_ex {
+static constexpr int kBurstMaxT = 16;
+struct BurstCard {
+    bool rb_in_vram = false;
+    size_t vram_bytes = 0;
+    size_t host_bytes = 0;
+    int* pos = nullptr;
+    float* R = nullptr;
+    float* ple_emb = nullptr;
+    float* block_out = nullptr;
+    float* inject = nullptr;
+    float* df2_tap = nullptr;
+};
+struct BurstHost {
+    int* pos_pin = nullptr;
+    float* emb_pin = nullptr;
+    float* ple_pin = nullptr;
+};
+struct BurstCtx {
+    bool ready = false;
+    int maxt = 0;
+    BurstCard c[2]{};
+    BurstHost h{};
+    void* v04_ar[2] = {nullptr, nullptr};
+};
+static inline bool burst_env_enabled() { return false; }
+static inline int burst_max_t_cfg() { return 16; }
+static inline bool burst_alloc(BurstCtx&, const int[2], int, int) { return false; }
+static inline void burst_free(BurstCtx&) {}
+static inline bool burst_layer_supported(const LayerAddr&) { return false; }
+static inline bool burst_v04_wmma_layer_supported(const LayerAddr&, const Args&, int) { return false; }
+}  // namespace burst_ex
+}  // namespace tp2
+}  // namespace gx
+#endif
 
 namespace gx {
 namespace tp2 {
@@ -377,15 +623,39 @@ static inline void cal_dump(const char* path) {
     std::printf("cal: wrote %s recs=%d\n", path, nrec);
 }
 
+#if !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
+template <typename Spec = gx::ActiveSpec>
 inline void tp2_hc_read(Args& P, const LayerAddr& A, int site, hipStream_t s,
                         bool write_gate = true,
                         float* host_mixed = nullptr, bool* out_mirrored = nullptr) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)P; (void)A; (void)site; (void)s; (void)write_gate; (void)host_mixed;
+        if (out_mirrored) *out_mirrored = false;
+        return;
+    } else {
     if (out_mirrored) *out_mirrored = false;
     P.hc_site = site;
     // §44.30 bit 1: one co-resident HC-read launch for the Q8_0/Q4_0 quantised modes
     // (was rms + down + up + tail = 4 launches per site, 384 per token).
     if (t2_mask() & 2) {
         if (P.hc_quant == 8) {
+            if (gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+                gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitHcRead) && !write_gate) {
+                if (P.hc_defer) {
+                    k_hc_write<<<grd(kD, 256), 256, 0, s>>>(P);
+                    P.hc_defer = 0;
+                }
+                gxi::BlockQ8_1* mq8 = ((gx::s2_mask() & 2) && P.x_q8)
+                                          ? (gxi::BlockQ8_1*)P.x_q8
+                                          : nullptr;
+                if (gx::v04::w2::launch_v04_hc_read_wmma<gx::ActiveSpec>(
+                        P.R, A, site, 1, P.xn, P.mixed, mq8, P.inject, P.rs, s, host_mixed)) {
+                    if (out_mirrored && host_mixed) *out_mirrored = true;
+                    GXH(hipGetLastError());
+                    return;
+                }
+            }
             if ((gx::s4_mask() & 4) && P.xn_q8) {
                 // §44.34 bit2: 2-barrier uint4+sdot4 Q8 HC read (bit-identical to the batched one)
                 k_hc_read_q8_sdot4<<<hc_q8_sdot4_grid(), 256, 0, s>>>(P);
@@ -440,6 +710,7 @@ inline void tp2_hc_read(Args& P, const LayerAddr& A, int site, hipStream_t s,
     k_hc_tail<<<kEmbd / 128 + kHc, 128, 0, s>>>(P);
     GXH(hipGetLastError());  // CKLAUNCH
     GXH(hipGetLastError());
+    }  // else (!kNemoChonk95B)
 }
 
 bool gx_tp2_dbg_gdn = false;
@@ -581,13 +852,57 @@ static inline bool tq8x(const I8Mat& m, Args& P, float* y, int64_t M, int64_t K,
     return true;
 }
 
+template <typename Spec = gx::ActiveSpec>
 inline bool tp2_gdn(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = false) {
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B ||
+                  Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)P; (void)A; (void)s; (void)fuse_ar;
+        return false;
+    } else {
     xq8_site(P, kEmbd, s);
     // §44.30 bit 2: qkv + gate GEMVs + 4-tap conv in one launch, then the S-update and
     // the output dot in one launch (was 6 launches per GDN layer).
     const bool use_xq8 = (gx::s2_mask() & 2) && P.x_q8 && (t2_mask() & 2) &&
                          (P.hc_quant == 8 || P.hc_quant == 4) && !xq8_enabled() &&
                          A.hcd8[0].dm16 != 12 && A.hcu8[0].dm16 != 12;  // 44.43: W4 HC writes no P.x_q8
+    if (gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+        gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitGdnQkv) && !gx_tp2_dbg_gdn && !xq8_enabled() &&
+        !tq8_off("attn_qkv") && !tq8_off("attn_gate") &&
+        gx::v04::w2::launch_v04_gdn_qkv_gate_wmma<gx::ActiveSpec>(
+            A, 1, use_xq8 ? (const gxi::BlockQ8_1*)P.x_q8 : nullptr, P.mixed, P.qkv, P.z, s)) {
+        GXH(hipGetLastError());
+        const bool v04_gdn_fast = !P.gdn_i8 && !gdn_new_enabled() && w4a_prod::w4a_gdn_enabled();
+        bool have_soq8 = false;
+        if (v04_gdn_fast &&
+            gx::v04::w2::launch_v04_gdn_conv_ab<gx::ActiveSpec>(P, 1, P.mixed, P.qkv, P.y, P.block_out, s)) {
+            gxi::BlockQ8_1* soq8 = ((gx::s2_mask() & 2) && P.ssm_o_q8)
+                                       ? (gxi::BlockQ8_1*)P.ssm_o_q8
+                                       : nullptr;
+            s50_fast::k_gdn_ssm_split8_s50<gx::ActiveSpec><<<dim3(kLocVHeads, 8), 64, 0, s>>>(
+                P, 1, P.z, P.y, P.ssm_o, P.block_out, nullptr, P.ssm_st, soq8);
+            have_soq8 = (soq8 != nullptr);
+        } else {
+            k_gdn_conv<<<grd(kGdnQkvLoc, 64), 64, 0, s>>>(P);
+            if (P.gdn_i8)
+                sq_gdn::launch_gdn_i8_bdr<gx::ActiveSpec>(P, s);
+            else
+                k_gdn_ssm_fused<<<kLocVHeads, 128, 0, s>>>(P);
+        }
+        GXH(hipGetLastError());
+        if (!tq8_off("ssm_out") &&
+            gx::v04::w2::launch_v04_i8mat_wmma(
+                A.ssmout8, have_soq8 ? (const gxi::BlockQ8_1*)P.ssm_o_q8 : nullptr,
+                P.ssm_o, P.block_out, kEmbd, kGdnGateLoc, kEmbd, 1, s)) {
+            GXH(hipGetLastError());
+            return false;
+        }
+        if (!(tq8(A.ssmout8, P.ssm_o, P.block_out, kEmbd, kGdnGateLoc, s, "ssm_out",
+                  have_soq8 ? (const void*)P.ssm_o_q8 : nullptr) ||
+              tq4(A.ssmout_q4, P.ssm_o, P.block_out, kEmbd, kGdnGateLoc, s, "ssm_out")))
+            tq(A.t_ssmout, A.ssm_out, P.ssm_o, P.block_out, kEmbd, kGdnGateLoc, s, "ssm_out");
+        GXH(hipGetLastError());
+        return false;
+    }
     if ((t2_mask() & 4) && A.qkv8.q && A.qkv8.dm && A.agate8.q && A.agate8.dm &&
         A.qkv8.dm16 != 12 && A.agate8.dm16 != 12 &&   // 44.41b: no W4Sym blob in the fused kernel
        
@@ -685,6 +1000,7 @@ inline bool tp2_gdn(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
     dbgn(s, "out", P.block_out, kEmbd);
     GXH(hipGetLastError());
     return false;
+    }  // else (!kNemoChonk95B)
 }
 
 // 44.24 Phase 4B-3 (Step 1): one block-4 indexer step for the token at *P.cur_pos.
@@ -753,7 +1069,26 @@ inline bool tp2_qsa(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         gxt3::k_kv_pager_probe<<<1, 256, 0, s>>>(P.kv_pager, P.cur_pos, P.idx_sel, P.idx_nsel,
                                                  P.k8, P.v8, P.errflag, P.qsa_layer, 0);
     }
-    if (t2_qkv) {
+    int v04_qkv_rc = 0;
+    if (gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+        gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitQsaQkv) && !tq8_off("attn_q") && !tq8_off("attn_k") &&
+        !tq8_off("attn_v") && !xq8_enabled()) {
+        v04_qkv_rc = gx::v04::w2::launch_v04_qsa_qkv_wmma<gx::ActiveSpec>(
+            A, 1, use_xq8 ? (const gxi::BlockQ8_1*)P.x_q8 : nullptr, P.mixed, P.qg, P.kv, s);
+        if (v04_qkv_rc == 1) {
+            if (!gx::v04::w2::launch_v04_i8mat_wmma(
+                    A.qg8, use_xq8 ? (const gxi::BlockQ8_1*)P.x_q8 : nullptr, P.mixed,
+                    P.qg, kQsaQLoc, kEmbd, kQsaQLoc, 1, s) &&
+                !(tq8x(A.qg8, P, P.qg, kQsaQLoc, kEmbd, s) ||
+                  tq8(A.qg8, P.mixed, P.qg, kQsaQLoc, kEmbd, s, "attn_q") ||
+                  tq4(A.qg_q4, P.mixed, P.qg, kQsaQLoc, kEmbd, s, "attn_q"))) {
+                tq(A.t_qg, A.qg, P.mixed, P.qg, kQsaQLoc, kEmbd, s, "attn_q");
+            }
+            v04_qkv_rc = 2;
+        }
+        if (v04_qkv_rc > 0) GXH(hipGetLastError());
+    }
+    if (v04_qkv_rc == 0 && t2_qkv) {
         if (use_xq8 && (s50_fast::s50_mask<gx::ActiveSpec>() & 2) &&
             A.qg8.dm16 == 10 && A.k8.dm16 == 10 && A.v8.dm16 == 10)
             s50_fast::k_qsa_qkv_q8h_s50<gx::ActiveSpec><<<(kQsaQLoc + 2 * kLocKvHeads * kHeadDim) / 8, 256, 0, s>>>(P);
@@ -763,7 +1098,7 @@ inline bool tp2_qsa(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
             k_qsa_qkv_fused<false><<<(kQsaQLoc + 2 * kLocKvHeads * kHeadDim) / 8, 256, 0, s>>>(P);
         GXH(hipGetLastError());  // CKLAUNCH
     }
-    if (!t2_qkv) {
+    if (v04_qkv_rc == 0 && !t2_qkv) {
     constexpr int kKvW = kLocKvHeads * kHeadDim;
     if (!(tq8x(A.k8, P, P.kv, kKvW, kEmbd, s) ||
           tq8(A.k8, P.mixed, P.kv, kKvW, kEmbd, s, "attn_k")))
@@ -823,7 +1158,13 @@ inline bool tp2_qsa(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
             // 44.57 Phase 4B-2: keep the 2-tier kernel-choice rule exactly (paged arms have
             // k8h == nullptr, so they take the same split/comb kernel as a fully resident
             // 2-tier run - that is what makes the parity comparison like-for-like).
-            if (s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
+            if (gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+                gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitQsaAttn) &&
+                gx::v04::w2::launch_v04_qsa_wmma<gx::ActiveSpec>(
+                    P, 1, P.qg, P.cur_pos, P.idx_sel, P.idx_nsel, 2056, P.qsa_part,
+                    P.attn_o, use_ao_q8 ? (gxi::BlockQ8_1*)P.attn_o_q8 : nullptr, s)) {
+                GXH(hipGetLastError());
+            } else if (s50_fast::launch_qsa_attn_gqa8_s50<gx::ActiveSpec>(
                     P, 1, P.qg, P.cur_pos, P.idx_sel, P.idx_nsel, 2056, P.qsa_part,
                     P.attn_o, use_ao_q8 ? (gxi::BlockQ8_1*)P.attn_o_q8 : nullptr, s)) {
                 GXH(hipGetLastError());
@@ -848,6 +1189,14 @@ inline bool tp2_qsa(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
     }
     // §49.4 (NV-4): no eager decode flush; dirty committed victims flush in >=64 KiB batches on eviction.
     GXH(hipGetLastError());  // CKLAUNCH
+    if (gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+        gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitOutProj) && !tq8_off("attn_output") &&
+        gx::v04::w2::launch_v04_i8mat_wmma(
+            A.aout8, use_ao_q8 ? (const gxi::BlockQ8_1*)P.attn_o_q8 : nullptr,
+            P.attn_o, P.block_out, kEmbd, kQsaOutKLoc, kEmbd, 1, s)) {
+        GXH(hipGetLastError());
+        return false;
+    }
     if (fuse_ar && use_ao_q8 && !tq8_off("attn_output") &&
         (s50_fast::s50_mask<gx::ActiveSpec>() & 2) && A.aout8.dm16 == 10 &&
         s50_fast::launch_gemv_q8h_l1_ar_s50(P, A.aout8, (const gxi::BlockQ8_1*)P.attn_o_q8, kQsaOutKLoc, s)) {
@@ -909,8 +1258,13 @@ static inline bool tq8_comb(const I8Mat& m, const float* x, float* out, const fl
     return true;
 }
 
+template <typename Spec = gx::ActiveSpec>
 inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = false,
                     int L_idx = -1, bool mixed_prewritten = false) {
+    if constexpr (Spec::kFamily != gx::ModelFamily::kQwen4) {
+        (void)P; (void)A; (void)s; (void)fuse_ar; (void)L_idx; (void)mixed_prewritten;
+        return false;
+    } else {
     const bool use_xq8 = (gx::s2_mask() & 2) && P.x_q8 && (t2_mask() & 2) &&
                          (P.hc_quant == 8 || P.hc_quant == 4) && !xq8_enabled() &&
                          A.hcd8[1].dm16 != 12 && A.hcu8[1].dm16 != 12;  // 44.43: W4 HC writes no P.x_q8
@@ -921,6 +1275,9 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         const bool lean_off =
             !(moe_lean_k3_chk && moe_lean_k3_chk[0] >= '1' && moe_lean_k3_chk[0] <= '3');
         if (use_xq8 && lean_off && (t2_mask() & 16) && A.router8.q &&
+            !(gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+              gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitMoeDense)) &&
+            !gx::v04::w3::v04_w3_for_t(1) &&
             !gx::v03_moe::early_ar_eligible_t1<gx::ActiveSpec>(P, A, fuse_ar, L_idx) &&
             A.shg8.q && A.shu8.q && A.shd8.q &&
             A.shg8.dm16 != 12 && A.shu8.dm16 != 12 && A.shd8.dm16 != 12 &&
@@ -939,8 +1296,15 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
     if (A.router8.q) {
         // 44.12: barrier-free router -- one sdot4 Q8_0 GEMV (512x2560) + one 1-block tail.
         bool& router_did_sh = router_did_sh_outer;
-        // §44.30 bit 4: router GEMV + shared-expert gate scalar + FP32 top-10 in ONE launch.
-        if (t2_mask() & 16) {
+        if (gx::ActiveSpec::kNExperts == 512 &&
+            gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+            gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitMoeDense) &&
+            gx::v04::w2::launch_v04_i8mat_wmma(
+                A.router8, use_xq8 ? (const gxi::BlockQ8_1*)P.x_q8 : nullptr, P.mixed,
+                P.router_logits, kExperts, kEmbd, kExperts, 1, s)) {
+            k_router_tail<<<1, 256, 0, s>>>(P);
+            GXH(hipGetLastError());
+        } else if (t2_mask() & 16) {
             const char* mle = std::getenv("GX_MOE_LEAN");
             const bool no_lean = !(mle && mle[0] >= '1' && mle[0] <= '3');
             const bool cpu_moe_p = cpu_moe_layer_on(P, A, L_idx);
@@ -990,7 +1354,10 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
             : 0;
     const bool lean_gu = (moe_lean_mode == 1 || moe_lean_mode == 2);
     const bool lean_down = (moe_lean_mode == 1 || moe_lean_mode == 3);
-    if ((t2_mask() & 16) && A.shg8.q && A.shu8.q && A.shd8.q &&
+    if (!(gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+          gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitMoeDense)) &&
+        !gx::v04::w3::v04_w3_for_t(1) &&
+        (t2_mask() & 16) && A.shg8.q && A.shu8.q && A.shd8.q &&
         A.shg8.dm16 != 12 && A.shu8.dm16 != 12 && A.shd8.dm16 != 12 &&   // 44.41b
         !std::getenv("GX_NOFUSESHEXP")) {
         bool s50_did_hcw = false;
@@ -1083,6 +1450,34 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         return fuse_ar;
     }
     // §44.15: native IQ experts decode their own blocks; Q2_0 keeps the Q2SoA kernels.
+    bool v04_moe_t1_done = false;
+    if (gx::v04::w3::v04_w3_for_t(1)) {
+        const void* const* lay_ovf_ptr =
+            P.lay ? reinterpret_cast<const void* const*>(
+                        reinterpret_cast<const char*>(P.lay) + offsetof(LayerAddr, ex_ovf))
+                  : nullptr;
+        gx::v04::w3::V04ExDesc D{};
+        D.ex_vram    = A.ex_vram;
+        D.ex_ovf     = A.ex_ovf;
+        D.ex_ovf_ptr = lay_ovf_ptr;
+        D.ex_host    = A.ex_host;
+        D.ex_loc     = A.ex_loc;
+        D.ex_hits    = A.ex_hits;
+        D.ex_miss    = A.ex_miss;
+        D.ex_stride  = A.ex_gb + A.ex_ub + A.ex_db;
+        D.ex_gb      = A.ex_gb;
+        D.ex_ub      = A.ex_ub;
+        D.ex_rbg     = A.ex_rbg;
+        D.ex_rbu     = A.ex_rbu;
+        D.ex_rbd     = A.ex_rbd;
+        D.exps       = A.exps;
+        v04_moe_t1_done = gx::v04::w3::launch_v04_moe_t1_wmma<gx::ActiveSpec>(
+            (int)A.ex_gt, (int)A.ex_ut, (int)A.ex_dt, D,
+            P.mixed, use_xq8 ? (const gxi::BlockQ8_1*)P.x_q8 : nullptr,
+            P.local_e, P.lw, P.n_local, P.hbuf, nullptr, P.routed, s);
+        if (v04_moe_t1_done) GXH(hipGetLastError());
+    }
+    if (!v04_moe_t1_done) {
     if (A.ex_gb) {
         k_moe_gu_iqn<<<dim3((kFfn + 7) / 8, kTopK), 256, 0, s>>>(P);
         GXH(hipGetLastError());  // CKLAUNCH
@@ -1094,11 +1489,26 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         k_moe_down1<<<grd(kEmbd, 8), 256, 0, s>>>(P);
         GXH(hipGetLastError());  // CKLAUNCH
     }
+    }
     // shared expert (replicated): gate -> sh_h, up -> hbuf scratch (free after k_moe_down)
     // §44.10: REVERTED - the fused version is numerically different from the split-K reference
     // order that the oracle taps were taken with, and it flipped the 3rd greedy token while buying
     // only 0.10 ms.  Kept as a comment for the record.
     // 44.14 Step 2.2: gate + up + SwiGLU in one launch (was gate, up, k_sh_mul = 3 nodes/layer).
+    bool v04_sh_done = false;
+    if (gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitT1) &&
+        gx::v04::w2::v04_w2_sub(gx::v04::w2::kW2BitMoeDense) &&
+        gx::v04::w2::launch_v04_sh_gu_swiglu_q8_wmma<gx::ActiveSpec>(
+            A.shg8, A.shu8, use_xq8 ? (const gxi::BlockQ8_1*)P.x_q8 : nullptr, P.mixed,
+            P.sh_h, (gxi::BlockQ8_1*)P.hbuf, kFfn, kFfn, 1, s)) {
+        if (gx::v04::w2::launch_v04_i8mat_wmma(
+                A.shd8, (const gxi::BlockQ8_1*)P.hbuf, P.sh_h, P.sh_out, kEmbd, kFfn, kEmbd, 1, s)) {
+            k_moe_combine<<<grd(kEmbd, 256), 256, 0, s>>>(P);
+            GXH(hipGetLastError());
+            v04_sh_done = true;
+        }
+    }
+    if (!v04_sh_done) {
     if (!tq8_swiglu(A.shg8, A.shu8, P.mixed, P.sh_h, kFfn, kEmbd, s)) {
         if (!(tq8x(A.shg8, P, P.sh_h, kFfn, kEmbd, s) ||
               tq8(A.shg8, P.mixed, P.sh_h, kFfn, kEmbd, s, "sh_gate")))
@@ -1117,6 +1527,7 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         k_moe_combine<<<grd(kEmbd, 256), 256, 0, s>>>(P);
         GXH(hipGetLastError());  // CKLAUNCH
     }
+    }
     GXH(hipGetLastError());  // CKLAUNCH
     // §45.2 + Stage 6.5: same cold-partial fold on the unfused shared-expert path.
     if (cpu_moe_on) {
@@ -1134,6 +1545,7 @@ inline bool tp2_moe(Args& P, const LayerAddr& A, hipStream_t s, bool fuse_ar = f
         GXH(hipGetLastError());  // CKLAUNCH
     }
     return false;   // §44.33: no producer-folded AR on the unfused shared-expert path
+    }
 }
 
 inline void tp2_ple(Args& P, hipStream_t s) {
@@ -1163,6 +1575,13 @@ inline void tp2_ple(Args& P, hipStream_t s) {
     GXH(hipGetLastError());  // CKLAUNCH
     GXH(hipGetLastError());
 }
+#elif GX_ACTIVE_IS_HY41
+inline void tp2_hc_read(Args&, const LayerAddr&, int, hipStream_t, bool = true, float* = nullptr, bool* = nullptr) {}
+inline bool tp2_gdn(Args&, const LayerAddr&, hipStream_t, bool = false) { return false; }
+inline bool tp2_qsa(Args&, const LayerAddr&, hipStream_t, bool = false) { return false; }
+inline bool tp2_moe(Args&, const LayerAddr&, hipStream_t, bool = false, int = 0, bool = false) { return false; }
+inline void tp2_ple(Args&, hipStream_t) {}
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 
 // Optional per-layer hook (debug dumps in the un-captured Gate A path).
 struct StepHook {
@@ -1179,10 +1598,41 @@ struct StepHook {
 //   phase 0: PLE + HC read (attn) + GDN/QSA   -> block_out holds this card's partial
 //   phase 1: HC write + HC read (ffn) + MoE   -> block_out holds this card's partial
 //   phase 2: HC write
+template <typename Spec = gx::ActiveSpec>
 inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* lay_host,
                             float* conv_base, float* ssm_base, int L, int phase,
                             hipStream_t s, StepHook* hook = nullptr,
                             bool skip_hcw = false, bool fuse_ar = false) {
+#if GX_ACTIVE_IS_GLIMMER15
+    (void)lay_dev; (void)conv_base; (void)ssm_base; (void)hook; (void)skip_hcw; (void)fuse_ar;
+    // Exact lockstep with gx::tp2::kArSlotsB (16) and gx::tp2::kArBatchStride (max(kMaxBatchSlots,16)*kEmbd)
+    // in tp2_batch.hip (verified by static_assert in tp2_batch.hip::tp2_layer_phase_b).
+    constexpr int kG15ArSlotsB      = 16;
+    constexpr int kG15ArMaxT        = (gx::tp2::kMaxBatchSlots > 16) ? gx::tp2::kMaxBatchSlots : 16;
+    constexpr int kG15ArBatchStride = kG15ArMaxT * kEmbd;
+    return gx::glimmer15::glimmer15_layer_phase<gx::ActiveSpec>(
+        P0, lay_host[L], gx::glimmer15::g15_card_rt(P0.rank),
+        L, phase, 0, 1, P0.R, P0.df2_tap,
+        kG15ArSlotsB, kG15ArBatchStride, s, P0.cur_pos, nullptr);
+#elif GX_ACTIVE_IS_HY41
+    (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base; (void)hook; (void)skip_hcw; (void)fuse_ar;
+    if (phase > 1) return false;
+    auto& RT = gx::hy41::hy41_card_rt(P0.rank);
+    return gx::hy41::hy41_layer_phase<gx::ActiveSpec>(RT, L, phase, 0, 1, P0.cur_pos, s);
+#else
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base;
+        (void)hook; (void)skip_hcw; (void)fuse_ar;
+        return gx::nemochonk::nc_forward_phase(
+            P0.rank, L, phase, /*T=*/1, P0.cur_pos, 0,
+            P0.R, P0.mixed, P0.block_out, /*ms_slot_t=*/nullptr,
+            P0.df2_tap, P0.df2_n_taps, P0.df2_tap_entry, s);
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        (void)lay_dev; (void)lay_host; (void)conv_base; (void)ssm_base;
+        (void)hook; (void)skip_hcw; (void)fuse_ar;
+        return gx::dsv41::dsv41_forward_phase(
+            P0.rank, L, phase, /*T=*/1, 0, P0.R, P0.mixed, P0.block_out, s);
+    } else {
     cal_state().rank = P0.rank;   // 44.41b: per-(rank, L, site) calibration
     Args P = P0;
     P.lay = lay_dev + L;
@@ -1192,18 +1642,18 @@ inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* 
         P.ssm_q8 = P0.ssm_q8 + (int64_t)L * (int64_t)sq_gdn::SqLayout<gx::ActiveSpec>::kQ8LayerU32;
         P.ssm_sc = P0.ssm_sc + (int64_t)L * (int64_t)sq_gdn::SqLayout<gx::ActiveSpec>::kScLayerU16;
     }
-    // Each QSA layer needs its OWN KV cache: sharing one buffer made layer L+4 clobber
-    // layer L's cached K/V at the same position (broke every QSA layer from pos 1 on).
-    P.qsa_layer = (int)(L / gx::ActiveSpec::kQsaInterval);
-    P.kc = P0.kc + (int64_t)(L >> 2) * kKvSlotElems;
-    P.vc = P0.vc + (int64_t)(L >> 2) * kKvSlotElems;
+    // Each global attention layer owns its own KV cache slot (`global_kv_slot(L)`).
+    const int gkv_slot = gx::ActiveSpec::global_kv_slot(L);
+    const int64_t ql = (gkv_slot >= 0) ? (int64_t)gkv_slot : 0ll;
+    P.qsa_layer = (int)ql;
+    P.kc = P0.kc + ql * kKvSlotElems;
+    P.vc = P0.vc + ql * kKvSlotElems;
     // §44.22 Phase 4B-1: per-layer int8 KV tiers (one local kv head, two tiers). Only touched when
     // --kv int8 is live, so the fp16 path above stays byte-identical.
     if (P0.kv_i8 && P0.kv_pager.ring != nullptr) {
         // 44.57 Phase 4B-2 + §52.1: one Tier-1 page arena + one full-length scale buffer per QSA layer.
         // While unspilled (1:1 identity-mapped), P.kv_page_slot is nulled so tp2_qsa skips probe/wait
         // and reads P.k8/P.ks linearly with zero pager overhead while preserving P0.kv_max scale stride.
-        const int64_t ql = (int64_t)(L >> 2);
         const int64_t kcs = (int64_t)kv_code_stride(P0.kv_i8);
         const int64_t ksh = (int64_t)kv_sc_halves(P0.kv_i8);
         const int64_t pl = ql * (int64_t)P0.kv_pager.vram_pages * 8 * (int64_t)kLocKvHeads;
@@ -1218,8 +1668,8 @@ inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* 
                              : (P0.pslot_pool + ql * (int64_t)P0.kv_pager.max_pages);
         P.qsa_layer = (int)ql;
     } else if (P0.kv_i8) {
-        const int64_t sl = (int64_t)(L >> 2) * (int64_t)P0.kv_res * (int64_t)kLocKvHeads;
-        const int64_t hl = (int64_t)(L >> 2) * (int64_t)(P0.kv_max - P0.kv_res) * (int64_t)kLocKvHeads;
+        const int64_t sl = ql * (int64_t)P0.kv_res * (int64_t)kLocKvHeads;
+        const int64_t hl = ql * (int64_t)(P0.kv_max - P0.kv_res) * (int64_t)kLocKvHeads;
         const int64_t kcs = (int64_t)kv_code_stride(P0.kv_i8);
         const int64_t ksh = (int64_t)kv_sc_halves(P0.kv_i8);
         P.k8 = P0.k8 + sl * kcs;
@@ -1233,7 +1683,7 @@ inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* 
     }
     // 44.22 Phase 4B-1: per-layer indexer state (one slice per QSA layer slot).
     if (P0.idx_pool != nullptr) {
-        const int64_t isl = (int64_t)(L >> 2);
+        const int64_t isl = ql;
         P.idx_pool = P0.idx_pool + isl * (int64_t)(P0.idx_blocks + 1) * 128;
         P.idx_dead = P0.idx_dead + isl * 128;
         P.idx_tail = P0.idx_tail + isl * 3 * 128;
@@ -1243,7 +1693,7 @@ inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* 
         P.idx_qsave = P0.idx_qsave ? P0.idx_qsave + isl * 512 : nullptr;
     }
     const LayerAddr& A = lay_host[L];
-    const bool is_qsa = ((L % 4) == 3);
+    const bool is_qsa = (gkv_slot >= 0);
     if (phase == 0) {
         if (P.rank == 0 && P.df2_tap != nullptr && !P.df2_tap_block_input) {
             for (int ti = 0; ti < P.df2_n_taps; ++ti) {
@@ -1307,10 +1757,59 @@ inline bool tp2_layer_phase(Args P0, const LayerAddr* lay_dev, const LayerAddr* 
     k_hc_write<<<grd(kD, 256), 256, 0, s>>>(P);
     GXH(hipGetLastError());  // CKLAUNCH
     return false;
+    }  // else (!kNemoChonk95B)
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 }
 
 // Final head: HC read with output_hc_*, no inject, no write-back, no output_norm.
+template <typename Spec = gx::ActiveSpec>
 inline void tp2_head(Args P, hipStream_t s) {
+#if GX_ACTIVE_IS_GLIMMER15
+    gx::glimmer15::glimmer15_head_forward<gx::ActiveSpec>(
+        P, gx::glimmer15::g15_card_rt(P.rank), P.R, P.logits_loc, 1, s, true);
+    GXH(hipGetLastError());
+    return;
+#elif GX_ACTIVE_IS_HY41
+    auto& RT = gx::hy41::hy41_card_rt(P.rank);
+    gx::hy41::hy41_head_forward<gx::ActiveSpec>(RT, 1, P.logits_loc, s);
+    k_step_end<<<1, 32, 0, s>>>(P);
+    GXH(hipGetLastError());
+    return;
+#else
+    if constexpr (Spec::kFamily == gx::ModelFamily::kNemoChonk95B) {
+        gx::nemochonk::nc_head_collapse(P.rank, P.R, P.mixed, /*T=*/1, s);
+        const auto& NC = gx::nemochonk::nc_ctx(P.rank).h_dev;
+        const int rows_loc = (NC.head_row_cnt > 0) ? NC.head_row_cnt : (int)kHeadRowsLoc;
+        const int row_off  = (NC.head_row_cnt > 0) ? NC.head_row_off : (P.rank * (int)kHeadRowsLoc);
+        gxi::BlockQ8_1* q8s = reinterpret_cast<gxi::BlockQ8_1*>(NC.x_q8_buf ? NC.x_q8_buf : P.x_q8);
+        const bool head_ok =
+            (P.head_type == gx::kT_BF16)
+                ? gx::nemochonk::launch_nc_bf16_gemm(P.head_rows, P.mixed, P.logits_loc,
+                                                     rows_loc, kEmbd, /*T=*/1, 0, s)
+                : gx::v04::w1::launch_v04_head_wmma(
+                      P.head_type, P.head_rows, P.mixed, q8s, P.logits_loc,
+                      rows_loc, kEmbd, /*T=*/1, s);
+        if (!head_ok) {
+            tq(P.head_type, P.head_rows, P.mixed, P.logits_loc, rows_loc, kEmbd, s, "head");
+        }
+        gx::nemochonk::launch_nc_head_argmax_and_step_end(
+            P.logits_loc, rows_loc, row_off, P.rank, P.am_val, P.am_idx, P.cur_pos, P.bp4_greedy, s);
+        GXH(hipGetLastError());
+        return;
+    } else if constexpr (Spec::kFamily == gx::ModelFamily::kDeepSeekV41Flash) {
+        // Final collapse via L39 Single-Pass mHC (NO hc_head!) + output_norm(1e-20f) -> lm_head
+        const auto& D = gx::dsv41::g_dsv41_host[P.rank & 1];
+        if (D.hc_coeffs && D.output_norm) {
+            gx::hc4::k_hc4_read_mix_rms<gx::hc4::Hc4Mode::kSinglePassMHC, kEmbd><<<1, 256, 0, s>>>(
+                P.R, D.hc_coeffs, D.output_norm, gx::dsv41::kDsv41RmsEps, 1, P.mixed);
+        }
+        tq(P.head_type, P.head_rows, P.mixed, P.logits_loc, (int)kHeadRowsLoc, kEmbd, s, "head");
+        k_head_argmax<<<16, 256, 0, s>>>(P);
+        GXH(hipGetLastError());
+        k_step_end<<<1, 32, 0, s>>>(P);
+        GXH(hipGetLastError());
+        return;
+    } else {
 // ---- final head: HC read with output_hc_*, no inject, no write-back, no out_norm
 if ((gx::s1_mask() & 1) && (t2_mask() & 32)) {
     if (w4a_prod::w4e_head_hc_enabled())
@@ -1338,17 +1837,27 @@ GXH(hipGetLastError());  // CKLAUNCH
 GXH(hipGetLastError());  // CKLAUNCH
 }
 }
-if (P.bp4_greedy && P.bp4 && P.bp4->ready && P.head_type == gx::kT_Q8_0) {
+if (P.bp4_greedy && P.bp4 && P.bp4->ready && P.head_type == gx::kT_Q8_0 &&
+    !gx::v04::w1::v04_w1_enabled()) {
     gx_bp4::launch_bp4_greedy(*P.bp4, P.mixed, P.am_val + P.rank, P.am_idx + P.rank, s,
                               P.rank * (int)kHeadRowsLoc);
     GXH(hipGetLastError());  // CKLAUNCH
 } else {
     bool ok_hd = false;
     if (!fast_off("head") && !tq_tag_hit(1, "head")) {
-        if (P.head_type == gx::kT_Q6_K) {
+        if (P.head_type == gx::kT_Q6_K && gx::v04::p2::v04_p2_q6k_dpp_enabled() && P.x_q8 != nullptr) {
+            ok_hd = gx::v04::p2::launch_v04_p2_q6k_dpp_head(
+                P.head_type, P.head_rows, P.mixed, (gxi::BlockQ8_1*)P.x_q8, P.logits_loc,
+                kHeadRowsLoc, kEmbd, 1, s);
+        }
+        if (!ok_hd) {
+            ok_hd = gx::v04::w1::launch_v04_head_wmma_spec<gx::ActiveSpec>(
+                P.head_type, P.head_rows, P.mixed, (gxi::BlockQ8_1*)P.x_q8, P.logits_loc, 1, s);
+        }
+        if (!ok_hd && P.head_type == gx::kT_Q6_K) {
             ok_hd = s50_fast::launch_head_q6k_q8_s50<gx::ActiveSpec, 1>(
                 P.head_rows, P.mixed, (gxi::BlockQ8_1*)P.x_q8, P.logits_loc, kHeadRowsLoc, s);
-        } else if (P.head_type == gx::kT_Q8_0) {
+        } else if (!ok_hd && P.head_type == gx::kT_Q8_0) {
             ok_hd = s50_fast::launch_head_q8_f32_s50<gx::ActiveSpec, 1>(
                 P.head_rows, P.mixed, P.logits_loc, kHeadRowsLoc, s);
         }
@@ -1361,12 +1870,14 @@ if (P.bp4_greedy && P.bp4 && P.bp4->ready && P.head_type == gx::kT_Q8_0) {
 }
 k_step_end<<<1, 32, 0, s>>>(P);
 GXH(hipGetLastError());  // CKLAUNCH
+    }  // else (!kNemoChonk95B)
+#endif  // !GX_ACTIVE_IS_GLIMMER15 && !GX_ACTIVE_IS_HY41
 }
 
 // Local (single-card) step: no peer reduction is performed here.
 inline void tp2_step(Args P0, const LayerAddr* lay_dev, const LayerAddr* lay_host,
                      float* conv_base, float* ssm_base,
-                     hipStream_t s, int Lbegin = 0, int Lend = 48, bool do_head = true,
+                     hipStream_t s, int Lbegin = 0, int Lend = gx::ActiveSpec::kLayers, bool do_head = true,
                      StepHook* hook = nullptr) {
     Args P = P0;
     for (int L = Lbegin; L < Lend; ++L) {

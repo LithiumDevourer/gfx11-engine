@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "../loader/gguf_pack.hpp"
+#include "../vision/vis_types.hpp"
 
 namespace gxsrv {
 
@@ -125,7 +126,13 @@ struct Tokenizer {
     std::vector<uint8_t> id_is_special;                  // 1 = control / user-defined
     std::vector<std::pair<std::string, int>> specials;   // longest-first (raw bytes, id)
     int eos_id = -1, bos_id = -1, im_end_id = -1, im_start_id = -1, endoftext_id = -1;
+    int vision_start_id = gx::vis::kTokVisionStart;
+    int vision_end_id   = gx::vis::kTokVisionEnd;
+    int image_pad_id    = gx::vis::kTokImagePad;
+    int video_pad_id    = gx::vis::kTokVideoPad;
     int n_vocab = 0;
+    std::string pre_type;                                // GGUF tokenizer.ggml.pre
+    bool is_tekken_num3 = false;                         // v0.6.0 NemoChonk tekken-num3 (3-digit split)
 
     // ---- loading
     bool load_from_meta(const std::string& path, std::string& err) {
@@ -163,6 +170,8 @@ struct Tokenizer {
         }
         eos_id = (int)f.get_i64("tokenizer.ggml.eos_token_id", -1);
         bos_id = (int)f.get_i64("tokenizer.ggml.bos_token_id", -1);
+        pre_type = f.get_str("tokenizer.ggml.pre", "");
+        is_tekken_num3 = (pre_type == "tekken-num3" || pre_type == "tekken");
         auto want = [&](const char* lit) {
             auto it = raw2id.find(lit);
             return it == raw2id.end() ? -1 : it->second;
@@ -170,11 +179,25 @@ struct Tokenizer {
         endoftext_id = want("<|endoftext|>");
         im_start_id = want("<|im_start|>");
         im_end_id = want("<|im_end|>");
-        // Longest-first special list: every control/user-defined token plus the four literals.
+        {
+            const int vs = want("<|vision_start|>");
+            const int ve = want("<|vision_end|>");
+            const int ip = want("<|image_pad|>");
+            const int vp = want("<|video_pad|>");
+            vision_start_id = (vs >= 0) ? vs : gx::vis::kTokVisionStart;
+            vision_end_id   = (ve >= 0) ? ve : gx::vis::kTokVisionEnd;
+            image_pad_id    = (ip >= 0) ? ip : gx::vis::kTokImagePad;
+            video_pad_id    = (vp >= 0) ? vp : gx::vis::kTokVideoPad;
+        }
+        // Longest-first special list: every control/user-defined token plus explicit ChatML & vision literals.
         for (int i = 0; i < n_vocab; ++i)
             if (id_is_special[(size_t)i] && !id2raw[(size_t)i].empty())
                 specials.emplace_back(id2raw[(size_t)i], i);
-        for (const char* lit : {"<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"}) {
+        for (const char* lit : {"<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>",
+                                "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
+                                "[BOS]", "[EOS]", "[THINK]", "[/THINK]", "[INST]", "[/INST]",
+                                "[TOOL_CALLS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+                                "[TOOL_RESULTS]", "[/TOOL_RESULTS]"}) {
             auto it = raw2id.find(lit);
             if (it != raw2id.end() && !id_is_special[(size_t)it->second])
                 specials.emplace_back(lit, it->second);
@@ -221,8 +244,115 @@ struct Tokenizer {
         }
     }
 
+    // ---- v0.6.0 tekken-num3 3-digit pre-tokenizer (`\p{N}{1,3}` digit chunks)
+    static std::vector<std::string> split_pre_tokens_tekken_num3(const std::string& text) {
+        std::vector<std::string> chunks;
+        size_t i = 0;
+        const size_t n = text.size();
+        while (i < n) {
+            // 1) contractions
+            if (text[i] == '\'' && i + 1 < n) {
+                const char c1 = (char)std::tolower((unsigned char)text[i + 1]);
+                size_t len = 0;
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') len = 2;
+                else if (c1 == 'r' || c1 == 'v' || c1 == 'l') {
+                    if (i + 2 < n && std::tolower((unsigned char)text[i + 2]) == (c1 == 'r' ? 'e' : (c1 == 'v' ? 'e' : 'l')))
+                        len = 3;
+                }
+                if (len != 0) {
+                    chunks.push_back(text.substr(i, len));
+                    i += len;
+                    continue;
+                }
+            }
+            // 2) optional single space + letters
+            {
+                size_t j = i;
+                if (text[j] == ' ') ++j;
+                if (j < n) {
+                    size_t jj = j;
+                    const int cp = utf8_next(text, jj);
+                    if (cp >= 0 && is_letter_cp(cp)) {
+                        size_t k = jj;
+                        while (k < n) {
+                            size_t kk = k;
+                            const int c2 = utf8_next(text, kk);
+                            if (c2 < 0 || !is_letter_cp(c2)) break;
+                            k = kk;
+                        }
+                        chunks.push_back(text.substr(i, k - i));
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            // 3) tekken-num3: group 1..3 consecutive ASCII digits (`\p{N}{1,3}`)
+            if (is_digit_cp((int)(unsigned char)text[i])) {
+                size_t len = 1;
+                while (len < 3 && (i + len) < n && is_digit_cp((int)(unsigned char)text[i + len])) {
+                    ++len;
+                }
+                chunks.push_back(text.substr(i, len));
+                i += len;
+                continue;
+            }
+            // 4) optional space + run of symbols
+            {
+                size_t j = i;
+                if (text[j] == ' ') ++j;
+                if (j < n) {
+                    size_t k = j;
+                    bool any = false;
+                    while (k < n) {
+                        size_t kk = k;
+                        const int c2 = utf8_next(text, kk);
+                        if (c2 < 0 || is_space_cp(c2) || is_letter_cp(c2) || is_digit_cp(c2)) break;
+                        k = kk;
+                        any = true;
+                    }
+                    if (any) {
+                        chunks.push_back(text.substr(i, k - i));
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            // 5) whitespace run
+            {
+                size_t k = i;
+                while (k < n) {
+                    size_t kk = k;
+                    const int c2 = utf8_next(text, kk);
+                    if (c2 < 0 || !is_space_cp(c2)) break;
+                    k = kk;
+                }
+                if (k > i) {
+                    size_t take = k - i;
+                    if (k < n && take > 1) --take;
+                    chunks.push_back(text.substr(i, take));
+                    i += take;
+                    continue;
+                }
+            }
+            // 6) fallback: one byte
+            chunks.push_back(text.substr(i, 1));
+            ++i;
+        }
+        return chunks;
+    }
+
+    void pre_tokenize_tekken_num3(const std::string& text, std::vector<int64_t>& out) const {
+        for (const std::string& ch : split_pre_tokens_tekken_num3(text)) {
+            bpe(ch, out);
+        }
+    }
+
     // ---- pre-tokenizer (Qwen2 / GPT-4 semantics, hand-rolled over UTF-8 codepoints)
     void pre_tokenize(const std::string& text, std::vector<int64_t>& out) const {
+        if (is_tekken_num3) {
+            pre_tokenize_tekken_num3(text, out);
+            return;
+        }
         size_t i = 0;
         const size_t n = text.size();
         while (i < n) {
@@ -341,6 +471,34 @@ struct Tokenizer {
         return out;
     }
 
+    // Fast direct vision-span expansion: pushes <|vision_start|>, h_m * w_m copies of
+    // <|image_pad|>, and <|vision_end|>, and records exact VisSpanKey without scanning
+    // thousands of literal "<|image_pad|>" substrings in string tokenization.
+    template <typename IntT>
+    void append_image_span(std::vector<IntT>& ids,
+                           int32_t h_m, int32_t w_m,
+                           uint64_t hash_lo, uint64_t hash_hi,
+                           int32_t emb_row0,
+                           std::vector<gx::vis::VisSpanKey>& spans) const {
+        const int32_t n_llm = (h_m > 0 && w_m > 0) ? (h_m * w_m) : 0;
+        ids.reserve(ids.size() + (size_t)n_llm + 2u);
+        ids.push_back(static_cast<IntT>(vision_start_id));
+        const int32_t tok_start = static_cast<int32_t>(ids.size());
+        if (n_llm > 0) {
+            ids.insert(ids.end(), (size_t)n_llm, static_cast<IntT>(image_pad_id));
+        }
+        ids.push_back(static_cast<IntT>(vision_end_id));
+        gx::vis::VisSpanKey sp{};
+        sp.tok_start = tok_start;
+        sp.tok_len   = n_llm;
+        sp.h_m       = h_m;
+        sp.w_m       = w_m;
+        sp.emb_row0  = emb_row0;
+        sp.hash_lo   = hash_lo;
+        sp.hash_hi   = hash_hi;
+        spans.push_back(sp);
+    }
+
     std::string decode(const std::vector<int64_t>& ids) const {
         std::string out;
         for (int64_t id : ids)
@@ -423,6 +581,53 @@ struct Tokenizer {
         }
         return s;
     }
+
+    // ---- v0.6.0 Mistral 5 Nano (NemoChonk) Chat Formatter with `reasoning_effort` (`low`|`high`|`max`)
+    // Strictly separate from Qwen4 `format_chat()` so Qwen4 serving stays 100% untouched.
+    static std::string normalize_reasoning_effort(const std::string& raw) {
+        if (raw == "low" || raw == "LOW") return "low";
+        if (raw == "max" || raw == "MAX") return "max";
+        return "high";  // NemoChonk canonical default
+    }
+
+    std::string format_chat_nemochonk(const std::vector<Msg>& msgs, bool add_generation_prompt,
+                                      const std::string& reasoning_effort = "high",
+                                      const std::string& tools_block = std::string()) const {
+        const std::string eff = normalize_reasoning_effort(reasoning_effort);
+        std::string s = "[BOS]";
+        std::string sys_body;
+        for (const Msg& m : msgs) {
+            if (m.role == "system") {
+                if (!sys_body.empty()) sys_body += "\n";
+                sys_body += m.content;
+            }
+        }
+        if (!tools_block.empty()) {
+            if (!sys_body.empty()) sys_body += "\n\n";
+            sys_body += tools_block;
+        }
+        if (!sys_body.empty()) sys_body += "\n";
+        sys_body += "Reasoning effort: " + eff;
+        s += "[SYSTEM_PROMPT]" + sys_body + "[/SYSTEM_PROMPT]";
+
+        for (const Msg& m : msgs) {
+            if (m.role == "system") continue;
+            if (m.role == "user") {
+                s += "[INST]" + m.content + "[/INST]";
+            } else if (m.role == "tool") {
+                s += "[TOOL_RESULTS]" + m.content + "[/TOOL_RESULTS]";
+            } else if (m.role == "assistant") {
+                if (eff == "low") s += "[THINK][/THINK]";
+                s += m.content;
+                if (!m.tool_calls_text.empty()) s += "[TOOL_CALLS]" + m.tool_calls_text;
+                s += "[EOS]";
+            }
+        }
+        if (add_generation_prompt) {
+            s += (eff == "low") ? "[THINK][/THINK]" : "[THINK]";
+        }
+        return s;
+    }
     std::vector<int64_t> stop_ids() const {
         std::vector<int64_t> v;
         if (eos_id >= 0) v.push_back(eos_id);
@@ -437,7 +642,7 @@ struct Tokenizer {
 // the single process-wide tokenizer (loaded from the metadata shard)
 static Tokenizer g_tok;
 
-static int tok_selftest() {
+static inline int tok_selftest() {
     int bad = 0;
     // 1. the canonical short prompt must give the exact llama.cpp/Qwen2 ids
     {
@@ -478,7 +683,7 @@ static int tok_selftest() {
     }
     // 3. ChatML formatting + stop ids
     {
-        const std::string txt = g_tok.format_chat({{"user", "hi"}}, true, false);
+        const std::string txt = g_tok.format_chat({{"user", "hi", ""}}, true, false);
         const bool ok = txt ==
                         "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
         std::printf("tok: chatml format: %s\n", ok ? "PASS" : "FAIL");

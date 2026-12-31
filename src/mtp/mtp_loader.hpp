@@ -532,4 +532,25 @@ static inline int scan_nonfinite(const Pack& pk, std::string* detail) {
     return bad;
 }
 
+// v0.6.0 NemoChonk `blk.40` Native GGUF MTP Loader (`29` tensors, single-stream residual, NO `hc_*`).
+// Validates `drafter_vocab_compatible(mtp_vocab)` before enabling speculative depth <= 3 (`T = 4` verify).
+static inline bool load_mtp_gguf_nemochonk(const gx::tp2::ShardSet& ss, int rank,
+                                           int target_vocab, gx::tp2::LayerBlob& out_blob,
+                                           std::string& err) {
+    if (ss.n <= 0 || ss.s[0] == nullptr) {
+        err = "load_mtp_gguf_nemochonk: empty shard set";
+        return false;
+    }
+    const auto& gf = ss.s[0]->gguf();
+    const int64_t mtp_vocab = gf.get_i64("nemochonk.vocab_size", target_vocab);
+    gx::nemochonk::NemoChonkRuntimeConfig rcfg{};
+    rcfg.n_vocab = target_vocab;
+    if (!rcfg.drafter_vocab_compatible((int)mtp_vocab)) {
+        err = "load_mtp_gguf_nemochonk: drafter vocab mismatch";
+        return false;
+    }
+    return gx::tp2::load_nemochonk_layer(ss, gx::nemochonk::kMtpBlockIndex, rank, out_blob, err,
+                                         /*is_mtp=*/true);
+}
+
 }  // namespace mtp

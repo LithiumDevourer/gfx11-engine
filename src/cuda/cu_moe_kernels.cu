@@ -56,6 +56,7 @@ static constexpr int kT_IQ4_NL  = 20;
 static constexpr int kT_IQ3_S   = 21;
 static constexpr int kT_IQ2_S   = 22;
 static constexpr int kT_IQ4_XS  = 23;
+static constexpr int kT_MXFP4   = 39;
 static constexpr int kT_Q2_0    = 42;
 
 #define GX_CU_MAX_T 16
@@ -119,12 +120,10 @@ static __device__ __forceinline__ float cu_fma(float a, float b, float c) {
     return r;
 }
 
-// Faithful IEEE-754 SiLU (<= 1 ULP expf via Cody-Waite + Cephes degree-7 minimax + div.rn.f32;
+// Faithful IEEE-754 expf(z) core (<= 1 ULP via Cody-Waite + Cephes degree-7 minimax;
 // zero ex2.approx.ftz approximation, identical bit-for-bit across _t1 and _bt).
-static __device__ __forceinline__ float cu_silu(float x) {
-    if (x > 20.0f) return x;
-    if (x < -88.0f) return 0.0f;
-    const float z = -x;
+static __device__ __forceinline__ float cu_expf(float z) {
+    if (z < -88.0f) return 0.0f;
     const float z_log2e = cu_mul_rn(z, 1.4426950408889634f);
     float kf;
     int ki;
@@ -143,8 +142,74 @@ static __device__ __forceinline__ float cu_silu(float x) {
     const uint32_t sbits = (uint32_t)(ki + 127) << 23;
     float scale;
     asm("mov.b32 %0, %1;" : "=f"(scale) : "r"(sbits));
-    const float e = cu_mul_rn(p, scale);
+    return cu_mul_rn(p, scale);
+}
+
+// Faithful IEEE-754 SiLU (<= 1 ULP expf via Cody-Waite + Cephes degree-7 minimax + div.rn.f32;
+// zero ex2.approx.ftz approximation, identical bit-for-bit across _t1 and _bt).
+static __device__ __forceinline__ float cu_silu(float x) {
+    if (x > 20.0f) return x;
+    if (x < -88.0f) return 0.0f;
+    const float e = cu_expf(-x);
     return cu_div_rn(x, cu_add_rn(1.0f, e));
+}
+
+// Asymmetric clamped SwiGLU (act_kind=2: Hy4.1 / DeepSeek-V4.1 / GLM-5.3):
+//   gate <= limit (clamped above only), up in [-limit, +limit] (both sides).
+static __device__ __forceinline__ float cu_swiglu_clamp(float gate, float up, float limit) {
+    if (limit > 0.0f) {
+        if (gate > limit) gate = limit;
+        if (up < -limit) up = -limit;
+        else if (up > limit) up = limit;
+    }
+    return cu_mul_rn(cu_silu(gate), up);
+}
+
+// Non-gated clamped squared-ReLU (act_kind=1: NemoChonk-Nano-95B, clamp=16.0f):
+//   out = relu(clamp * tanh(x / clamp))^2, < 2 ULP IEEE-754, 0-ULP identical across _t1 and _bt.
+static __device__ __forceinline__ float cu_relu2_tanh_clamp(float x, float clamp) {
+    if (x <= 0.0f) return 0.0f;
+    if (clamp <= 0.0f) return cu_mul_rn(x, x);
+    const float u = cu_div_rn(x, clamp);
+    float t;
+    if (u >= 10.0f) {
+        t = 1.0f;
+    } else if (u < 0.0625f) {
+        const float u2 = cu_mul_rn(u, u);
+        float p = cu_fma(u2, -0.05396825396825397f, 0.13333333333333333f);
+        p = cu_fma(u2, -p, 0.33333333333333333f);
+        t = cu_mul_rn(u, cu_fma(u2, -p, 1.0f));
+    } else {
+        const float e2 = cu_expf(cu_mul_rn(-2.0f, u));
+        t = cu_div_rn(cu_add_rn(1.0f, -e2), cu_add_rn(1.0f, e2));
+    }
+    const float r = cu_mul_rn(clamp, t);
+    return cu_mul_rn(r, r);
+}
+
+static __device__ __forceinline__ float cu_fabs(float x) {
+    float r;
+    asm("abs.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+static __device__ __forceinline__ float cu_fmax(float a, float b) {
+    float r;
+    asm("max.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+static __device__ __forceinline__ int32_t cu_dp4a(uint32_t a, uint32_t b, int32_t c) {
+    int32_t r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+static __device__ __forceinline__ float cu_e8m0_to_fp32_half(uint8_t x) {
+    const uint32_t bits = (x < 2u) ? (0x00200000u << x) : ((uint32_t)(x - 1u) << 23);
+    float f;
+    asm("mov.b32 %0, %1;" : "=f"(f) : "r"(bits));
+    return f;
 }
 
 static __device__ __forceinline__ uint32_t cu_prmt(uint32_t a, uint32_t b, uint32_t sel) {
@@ -201,6 +266,56 @@ static __device__ __forceinline__ int8_t iq4nl_val(uint32_t q4) {
     return (int8_t)((q4 & 8u) ? hi : lo);
 }
 
+// 4-nibble MXFP4 (2 * OCP E2M1 -> signed int8 {-12..+12}) LUT via PTX prmt.b32.
+// PTX prmt.b32 packs 4 nibble selectors in bits [15:0] (bytes 0..3 from src a, bytes 4..7 from src b).
+static __device__ __forceinline__ uint32_t cu_mxfp4_lut4(uint32_t nibs4) {
+    const uint32_t sel16 = (nibs4 & 0x7u)
+                         | (((nibs4 >> 8)  & 0x7u) << 4)
+                         | (((nibs4 >> 16) & 0x7u) << 8)
+                         | (((nibs4 >> 24) & 0x7u) << 12);
+    const uint32_t lo = cu_prmt(0x03020100u, 0x0C080604u, sel16);
+    const uint32_t hi = cu_prmt(0xFDFEFF00u, 0xF4F8FAFCu, sel16);
+    const uint32_t m  = ((nibs4 & 0x08080808u) >> 3) * 0xFFu;
+    return (lo & ~m) | (hi & m);
+}
+
+static __device__ __forceinline__ int32_t cu_rni_clamp127(float v) {
+    int32_t q;
+    asm("cvt.rni.s32.f32 %0, %1;" : "=r"(q) : "f"(v));
+    if (q < -127) q = -127;
+    else if (q > 127) q = 127;
+    return q;
+}
+
+static __device__ __forceinline__ uint32_t cu_pack_i8x4(f32x4 v, float inv_d) {
+    const uint32_t q0 = (uint32_t)(uint8_t)(int8_t)cu_rni_clamp127(cu_mul_rn(v.x, inv_d));
+    const uint32_t q1 = (uint32_t)(uint8_t)(int8_t)cu_rni_clamp127(cu_mul_rn(v.y, inv_d));
+    const uint32_t q2 = (uint32_t)(uint8_t)(int8_t)cu_rni_clamp127(cu_mul_rn(v.z, inv_d));
+    const uint32_t q3 = (uint32_t)(uint8_t)(int8_t)cu_rni_clamp127(cu_mul_rn(v.w, inv_d));
+    return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+}
+
+// Per-subblock (32 floats across 4 contiguous lanes: q4 = lane & 3) inline Q8_1 quantizer + dp4a dot.
+// Exact 1:1 counterpart of RDNA3 v_dot4_i32_i8 over 2 * E2M1 signed int8 weights.
+static __device__ __forceinline__ float cu_dot8_mxfp4_dp4a(
+    float dw, uint32_t wlo, uint32_t whi, const float* xp)
+{
+    const f32x4 x0 = ldg_f4(xp);
+    const f32x4 x1 = ldg_f4(xp + 16);
+    float am = cu_fmax(cu_fmax(cu_fabs(x0.x), cu_fabs(x0.y)), cu_fmax(cu_fabs(x0.z), cu_fabs(x0.w)));
+    am = cu_fmax(am, cu_fmax(cu_fmax(cu_fabs(x1.x), cu_fabs(x1.y)), cu_fmax(cu_fabs(x1.z), cu_fabs(x1.w))));
+    float t;
+    asm("shfl.sync.bfly.b32 %0, %1, 2, 31, 0xffffffff;" : "=f"(t) : "f"(am)); am = cu_fmax(am, t);
+    asm("shfl.sync.bfly.b32 %0, %1, 1, 31, 0xffffffff;" : "=f"(t) : "f"(am)); am = cu_fmax(am, t);
+    const float dx    = cu_div_rn(am, 127.0f);
+    const float inv_d = (am > 0.0f) ? cu_div_rn(127.0f, am) : 0.0f;
+    const uint32_t xlo = cu_pack_i8x4(x0, inv_d);
+    const uint32_t xhi = cu_pack_i8x4(x1, inv_d);
+    int32_t isum = cu_dp4a(wlo, xlo, 0);
+    isum         = cu_dp4a(whi, xhi, isum);
+    return cu_mul_rn(cu_mul_rn(dw, dx), (float)isum);
+}
+
 static __device__ __forceinline__ const uint8_t* warp_load_u4(
     const uint8_t* __restrict__ src, int n_bytes, u32x4* dst_smem, int lane)
 {
@@ -230,6 +345,7 @@ static __device__ __forceinline__ int bytes_per_256(int type) {
         case kT_Q5_0:    return 176;
         case kT_Q5_1:    return 192;
         case kT_Q8_0:    return 272;
+        case kT_MXFP4:   return 136;
         default:         return 0;
     }
 }
@@ -447,6 +563,20 @@ static __device__ __forceinline__ bool decode8_from_256(
         }
         x_off = ib * 32 + q4 * 8;
         return false;
+    } else if constexpr (TYPE == kT_MXFP4) {
+        // 8 x 17 B = 136 B / 256 weights (17 % 4 == 1: ALWAYS use byte-safe sm_u32, never uint32_t*!)
+        const uint8_t* sb_blk = blk + ib * 17;
+        const float d = cu_e8m0_to_fp32_half(sb_blk[0]);
+        const uint32_t q32 = sm_u32(sb_blk + 1 + 4 * q4);
+        const uint32_t wlo = cu_mxfp4_lut4(q32 & 0x0F0F0F0Fu);
+        const uint32_t whi = cu_mxfp4_lut4((q32 >> 4) & 0x0F0F0F0Fu);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w[k]     = cu_mul_rn(d, (float)(int8_t)((wlo >> (8 * k)) & 0xFFu));
+            w[k + 4] = cu_mul_rn(d, (float)(int8_t)((whi >> (8 * k)) & 0xFFu));
+        }
+        x_off = ib * 32 + q4 * 4;
+        return true;
     } else {
         #pragma unroll
         for (int j = 0; j < 8; ++j) w[j] = 0.0f;
@@ -475,6 +605,7 @@ static __device__ __forceinline__ bool decode8_rt(
         case kT_Q4_0:    return decode8_from_256<kT_Q4_0>   (blk, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
         case kT_IQ4_NL:  return decode8_from_256<kT_IQ4_NL> (blk, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
         case kT_Q2_0:    return decode8_from_256<kT_Q2_0>   (blk, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
+        case kT_MXFP4:   return decode8_from_256<kT_MXFP4>  (blk, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
         default:
             #pragma unroll
             for (int j = 0; j < 8; ++j) w[j] = 0.0f;
@@ -905,6 +1036,7 @@ DEFINE_GU_PAIR(q4_k,    kT_Q4_K)
 DEFINE_GU_PAIR(q5_k,    kT_Q5_K)
 DEFINE_GU_PAIR(q6_k,    kT_Q6_K)
 DEFINE_GU_PAIR(q8_0,    kT_Q8_0)
+DEFINE_GU_PAIR(mxfp4,   kT_MXFP4)
 DEFINE_GU_PAIR(generic, 0)
 
 DEFINE_DN_PAIR(iq4_nl,  kT_IQ4_NL)
@@ -913,4 +1045,592 @@ DEFINE_DN_PAIR(q5_1,    kT_Q5_1)
 DEFINE_DN_PAIR(q8_0,    kT_Q8_0)
 DEFINE_DN_PAIR(q4_k,    kT_Q4_K)
 DEFINE_DN_PAIR(q6_k,    kT_Q6_K)
+DEFINE_DN_PAIR(mxfp4,   kT_MXFP4)
 DEFINE_DN_PAIR(generic, 0)
+
+// ============================================================================
+// Stage A (v5 / GX_CU_API_VERSION=3):
+//   1. Non-gated Up + Clamped ReLU^2 (`act_kind == 1`, NemoChonk-Nano-95B, reads ONLY up_ptr!)
+//   2. Gated Gate+Up + Clamped SwiGLU (`act_kind == 2`, Hy4.1 / DeepSeek-V4.1 / GLM-5.3)
+//   3. MXFP4 Q8_1 x MXFP4 `__dp4a` (`dp4a.s32.s32`) Stage A & Stage B (opt-in GX_MXFP4_DP4A=1)
+// ============================================================================
+template <int TYPE, bool BT1>
+static __device__ __forceinline__ void up_relu2_v4(
+    const GxCuExpertMeta* __restrict__ experts,
+    const GxCuTaskDev* __restrict__ tasks,
+    const float* __restrict__ x_in,
+    float* __restrict__ h_out,
+    const GxCuIqTables* __restrict__ iq,
+    int T, int embd, int moe_inter, int max_T, float act_clamp)
+{
+    const int tid  = cu_tid_x();
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int u    = cu_bid_x();
+    const int row  = cu_bid_y() * 4 + warp;
+
+    const GxCuTaskDev task = tasks[u];
+    const uint32_t mask = task.tok_mask;
+    if (mask == 0u) return;
+
+    __shared__ u32x4 sh_blk[4][18];
+    __shared__ uint32_t sh_iq3s[(TYPE == kT_IQ3_S || TYPE == 0) ? 512 : 1];
+    __shared__ uint32_t sh_iq3xxs[(TYPE == kT_IQ3_XXS || TYPE == 0) ? 256 : 1];
+    __shared__ uint8_t  sh_ksigns[(TYPE == kT_IQ3_XXS || TYPE == 0) ? 128 : 1];
+    __shared__ uint64_t sh_iq2s[(TYPE == kT_IQ2_S || TYPE == 0) ? 1024 : 1];
+
+    if constexpr (TYPE == kT_IQ3_S || TYPE == 0) {
+        for (int i = tid; i < 512; i += 128) sh_iq3s[i] = iq->iq3s_grid[i];
+    }
+    if constexpr (TYPE == kT_IQ3_XXS || TYPE == 0) {
+        for (int i = tid; i < 256; i += 128) sh_iq3xxs[i] = iq->iq3xxs_grid[i];
+        if (tid < 128) sh_ksigns[tid] = iq->ksigns_iq2xs[tid];
+    }
+    if constexpr (TYPE == kT_IQ2_S || TYPE == 0) {
+        for (int i = tid; i < 1024; i += 128) sh_iq2s[i] = iq->iq2s_grid[i];
+    }
+    if constexpr (TYPE == kT_IQ3_S || TYPE == kT_IQ3_XXS || TYPE == kT_IQ2_S || TYPE == 0) {
+        cu_syncthreads();
+    }
+
+    if (row >= moe_inter) return;
+
+    const GxCuExpertMeta meta = experts[task.cu_slot];
+    const int b256_u = (TYPE > 0) ? bytes_per_256(TYPE) : bytes_per_256(meta.ut);
+    const int n_sb = embd >> 8;
+    const uint8_t* row_u = (const uint8_t*)meta.up_ptr + (int64_t)row * meta.rbu;
+
+    if constexpr (BT1) {
+        const int t0 = __builtin_ctz(mask);
+        const float* xt = x_in + (int64_t)t0 * embd;
+        float au = 0.0f;
+        for (int b = 0; b < n_sb; ++b) {
+            float w[8];
+            int x_off = 0;
+            const uint8_t* bu = warp_load_u4(row_u + b * b256_u, b256_u, sh_blk[warp], lane);
+            bool sp_u = (TYPE > 0)
+                ? decode8_from_256<TYPE>(bu, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off)
+                : decode8_rt(meta.ut, bu, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
+            au = cu_add_rn(au, dot8_ldg(w, xt + b * 256 + x_off, sp_u));
+        }
+        au = cu_warp_sum(au);
+        if (lane == 0) {
+            h_out[((int64_t)u * max_T + t0) * moe_inter + row] = cu_relu2_tanh_clamp(au, act_clamp);
+        }
+    } else {
+        uint32_t rem = mask & ((T >= 32) ? 0xFFFFFFFFu : ((1u << T) - 1u));
+        while (rem != 0u) {
+            int t0 = __builtin_ctz(rem); rem &= rem - 1u;
+            int cnt = 1;
+            int t1=t0, t2=t0, t3=t0, t4=t0, t5=t0, t6=t0, t7=t0;
+            if (rem) { t1 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t2 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t3 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t4 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t5 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t6 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t7 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+
+            float au0=0, au1=0, au2=0, au3=0, au4=0, au5=0, au6=0, au7=0;
+            for (int b = 0; b < n_sb; ++b) {
+                float w[8];
+                int x_off = 0;
+                const int xb = b * 256;
+                const uint8_t* bu = warp_load_u4(row_u + b * b256_u, b256_u, sh_blk[warp], lane);
+                bool sp_u = (TYPE > 0)
+                    ? decode8_from_256<TYPE>(bu, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off)
+                    : decode8_rt(meta.ut, bu, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
+                au0 = cu_add_rn(au0, dot8_ldg(w, x_in + (int64_t)t0 * embd + xb + x_off, sp_u));
+                if (cnt > 1) au1 = cu_add_rn(au1, dot8_ldg(w, x_in + (int64_t)t1 * embd + xb + x_off, sp_u));
+                if (cnt > 2) au2 = cu_add_rn(au2, dot8_ldg(w, x_in + (int64_t)t2 * embd + xb + x_off, sp_u));
+                if (cnt > 3) au3 = cu_add_rn(au3, dot8_ldg(w, x_in + (int64_t)t3 * embd + xb + x_off, sp_u));
+                if (cnt > 4) au4 = cu_add_rn(au4, dot8_ldg(w, x_in + (int64_t)t4 * embd + xb + x_off, sp_u));
+                if (cnt > 5) au5 = cu_add_rn(au5, dot8_ldg(w, x_in + (int64_t)t5 * embd + xb + x_off, sp_u));
+                if (cnt > 6) au6 = cu_add_rn(au6, dot8_ldg(w, x_in + (int64_t)t6 * embd + xb + x_off, sp_u));
+                if (cnt > 7) au7 = cu_add_rn(au7, dot8_ldg(w, x_in + (int64_t)t7 * embd + xb + x_off, sp_u));
+            }
+            #define EMIT_UP8(IDX, TK, AU) \
+                if (cnt > IDX) { \
+                    float up = cu_warp_sum(AU); \
+                    if (lane == 0) h_out[((int64_t)u * max_T + (TK)) * moe_inter + row] = cu_relu2_tanh_clamp(up, act_clamp); \
+                }
+            EMIT_UP8(0, t0, au0); EMIT_UP8(1, t1, au1); EMIT_UP8(2, t2, au2); EMIT_UP8(3, t3, au3);
+            EMIT_UP8(4, t4, au4); EMIT_UP8(5, t5, au5); EMIT_UP8(6, t6, au6); EMIT_UP8(7, t7, au7);
+            #undef EMIT_UP8
+        }
+    }
+}
+
+template <int TYPE, bool BT1>
+static __device__ __forceinline__ void gu_swiglu_clamp_v4(
+    const GxCuExpertMeta* __restrict__ experts,
+    const GxCuTaskDev* __restrict__ tasks,
+    const float* __restrict__ x_in,
+    float* __restrict__ h_out,
+    const GxCuIqTables* __restrict__ iq,
+    int T, int embd, int moe_inter, int max_T, float act_clamp)
+{
+    const int tid  = cu_tid_x();
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int u    = cu_bid_x();
+    const int row  = cu_bid_y() * 4 + warp;
+
+    const GxCuTaskDev task = tasks[u];
+    const uint32_t mask = task.tok_mask;
+    if (mask == 0u) return;
+
+    __shared__ u32x4 sh_blk[4][18];
+    __shared__ uint32_t sh_iq3s[(TYPE == kT_IQ3_S || TYPE == 0) ? 512 : 1];
+    __shared__ uint32_t sh_iq3xxs[(TYPE == kT_IQ3_XXS || TYPE == 0) ? 256 : 1];
+    __shared__ uint8_t  sh_ksigns[(TYPE == kT_IQ3_XXS || TYPE == 0) ? 128 : 1];
+    __shared__ uint64_t sh_iq2s[(TYPE == kT_IQ2_S || TYPE == 0) ? 1024 : 1];
+
+    if constexpr (TYPE == kT_IQ3_S || TYPE == 0) {
+        for (int i = tid; i < 512; i += 128) sh_iq3s[i] = iq->iq3s_grid[i];
+    }
+    if constexpr (TYPE == kT_IQ3_XXS || TYPE == 0) {
+        for (int i = tid; i < 256; i += 128) sh_iq3xxs[i] = iq->iq3xxs_grid[i];
+        if (tid < 128) sh_ksigns[tid] = iq->ksigns_iq2xs[tid];
+    }
+    if constexpr (TYPE == kT_IQ2_S || TYPE == 0) {
+        for (int i = tid; i < 1024; i += 128) sh_iq2s[i] = iq->iq2s_grid[i];
+    }
+    if constexpr (TYPE == kT_IQ3_S || TYPE == kT_IQ3_XXS || TYPE == kT_IQ2_S || TYPE == 0) {
+        cu_syncthreads();
+    }
+
+    if (row >= moe_inter) return;
+
+    const GxCuExpertMeta meta = experts[task.cu_slot];
+    const int b256_g = (TYPE > 0) ? bytes_per_256(TYPE) : bytes_per_256(meta.gt);
+    const int b256_u = (TYPE > 0) ? bytes_per_256(TYPE) : bytes_per_256(meta.ut);
+    const int n_sb = embd >> 8;
+    const uint8_t* row_g = (const uint8_t*)meta.gate_ptr + (int64_t)row * meta.rbg;
+    const uint8_t* row_u = (const uint8_t*)meta.up_ptr   + (int64_t)row * meta.rbu;
+
+    if constexpr (BT1) {
+        const int t0 = __builtin_ctz(mask);
+        const float* xt = x_in + (int64_t)t0 * embd;
+        float ag = 0.0f, au = 0.0f;
+        for (int b = 0; b < n_sb; ++b) {
+            float w[8];
+            int x_off = 0;
+            const uint8_t* bg = warp_load_u4(row_g + b * b256_g, b256_g, sh_blk[warp], lane);
+            bool sp_g = (TYPE > 0)
+                ? decode8_from_256<TYPE>(bg, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off)
+                : decode8_rt(meta.gt, bg, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
+            ag = cu_add_rn(ag, dot8_ldg(w, xt + b * 256 + x_off, sp_g));
+
+            const uint8_t* bu = warp_load_u4(row_u + b * b256_u, b256_u, sh_blk[warp], lane);
+            bool sp_u = (TYPE > 0)
+                ? decode8_from_256<TYPE>(bu, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off)
+                : decode8_rt(meta.ut, bu, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
+            au = cu_add_rn(au, dot8_ldg(w, xt + b * 256 + x_off, sp_u));
+        }
+        ag = cu_warp_sum(ag);
+        au = cu_warp_sum(au);
+        if (lane == 0) {
+            h_out[((int64_t)u * max_T + t0) * moe_inter + row] = cu_swiglu_clamp(ag, au, act_clamp);
+        }
+    } else {
+        uint32_t rem = mask & ((T >= 32) ? 0xFFFFFFFFu : ((1u << T) - 1u));
+        while (rem != 0u) {
+            int t0 = __builtin_ctz(rem); rem &= rem - 1u;
+            int cnt = 1;
+            int t1=t0, t2=t0, t3=t0, t4=t0, t5=t0, t6=t0, t7=t0;
+            if (rem) { t1 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t2 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t3 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t4 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t5 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t6 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t7 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+
+            float ag0=0, ag1=0, ag2=0, ag3=0, ag4=0, ag5=0, ag6=0, ag7=0;
+            float au0=0, au1=0, au2=0, au3=0, au4=0, au5=0, au6=0, au7=0;
+            for (int b = 0; b < n_sb; ++b) {
+                float w[8];
+                int x_off = 0;
+                const int xb = b * 256;
+                const uint8_t* bg = warp_load_u4(row_g + b * b256_g, b256_g, sh_blk[warp], lane);
+                bool sp_g = (TYPE > 0)
+                    ? decode8_from_256<TYPE>(bg, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off)
+                    : decode8_rt(meta.gt, bg, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
+                ag0 = cu_add_rn(ag0, dot8_ldg(w, x_in + (int64_t)t0 * embd + xb + x_off, sp_g));
+                if (cnt > 1) ag1 = cu_add_rn(ag1, dot8_ldg(w, x_in + (int64_t)t1 * embd + xb + x_off, sp_g));
+                if (cnt > 2) ag2 = cu_add_rn(ag2, dot8_ldg(w, x_in + (int64_t)t2 * embd + xb + x_off, sp_g));
+                if (cnt > 3) ag3 = cu_add_rn(ag3, dot8_ldg(w, x_in + (int64_t)t3 * embd + xb + x_off, sp_g));
+                if (cnt > 4) ag4 = cu_add_rn(ag4, dot8_ldg(w, x_in + (int64_t)t4 * embd + xb + x_off, sp_g));
+                if (cnt > 5) ag5 = cu_add_rn(ag5, dot8_ldg(w, x_in + (int64_t)t5 * embd + xb + x_off, sp_g));
+                if (cnt > 6) ag6 = cu_add_rn(ag6, dot8_ldg(w, x_in + (int64_t)t6 * embd + xb + x_off, sp_g));
+                if (cnt > 7) ag7 = cu_add_rn(ag7, dot8_ldg(w, x_in + (int64_t)t7 * embd + xb + x_off, sp_g));
+
+                const uint8_t* bu = warp_load_u4(row_u + b * b256_u, b256_u, sh_blk[warp], lane);
+                bool sp_u = (TYPE > 0)
+                    ? decode8_from_256<TYPE>(bu, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off)
+                    : decode8_rt(meta.ut, bu, lane, sh_iq2s, sh_iq3s, sh_iq3xxs, sh_ksigns, w, x_off);
+                au0 = cu_add_rn(au0, dot8_ldg(w, x_in + (int64_t)t0 * embd + xb + x_off, sp_u));
+                if (cnt > 1) au1 = cu_add_rn(au1, dot8_ldg(w, x_in + (int64_t)t1 * embd + xb + x_off, sp_u));
+                if (cnt > 2) au2 = cu_add_rn(au2, dot8_ldg(w, x_in + (int64_t)t2 * embd + xb + x_off, sp_u));
+                if (cnt > 3) au3 = cu_add_rn(au3, dot8_ldg(w, x_in + (int64_t)t3 * embd + xb + x_off, sp_u));
+                if (cnt > 4) au4 = cu_add_rn(au4, dot8_ldg(w, x_in + (int64_t)t4 * embd + xb + x_off, sp_u));
+                if (cnt > 5) au5 = cu_add_rn(au5, dot8_ldg(w, x_in + (int64_t)t5 * embd + xb + x_off, sp_u));
+                if (cnt > 6) au6 = cu_add_rn(au6, dot8_ldg(w, x_in + (int64_t)t6 * embd + xb + x_off, sp_u));
+                if (cnt > 7) au7 = cu_add_rn(au7, dot8_ldg(w, x_in + (int64_t)t7 * embd + xb + x_off, sp_u));
+            }
+            #define EMIT_GUC8(IDX, TK, AG, AU) \
+                if (cnt > IDX) { \
+                    float g = cu_warp_sum(AG), up = cu_warp_sum(AU); \
+                    if (lane == 0) h_out[((int64_t)u * max_T + (TK)) * moe_inter + row] = cu_swiglu_clamp(g, up, act_clamp); \
+                }
+            EMIT_GUC8(0, t0, ag0, au0); EMIT_GUC8(1, t1, ag1, au1);
+            EMIT_GUC8(2, t2, ag2, au2); EMIT_GUC8(3, t3, ag3, au3);
+            EMIT_GUC8(4, t4, ag4, au4); EMIT_GUC8(5, t5, ag5, au5);
+            EMIT_GUC8(6, t6, ag6, au6); EMIT_GUC8(7, t7, ag7, au7);
+            #undef EMIT_GUC8
+        }
+    }
+}
+
+// Stage A MXFP4 Q8_1 x MXFP4 __dp4a fast path (non-gated relu2_clamp, 17%4==1 safe, 0-ULP _t1==_bt).
+template <bool BT1>
+static __device__ __forceinline__ void up_relu2_mxfp4_dp4a_v4(
+    const GxCuExpertMeta* __restrict__ experts,
+    const GxCuTaskDev* __restrict__ tasks,
+    const float* __restrict__ x_in,
+    float* __restrict__ h_out,
+    int T, int embd, int moe_inter, int max_T, float act_clamp)
+{
+    const int tid  = cu_tid_x();
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int u    = cu_bid_x();
+    const int row  = cu_bid_y() * 4 + warp;
+
+    const GxCuTaskDev task = tasks[u];
+    const uint32_t mask = task.tok_mask;
+    if (mask == 0u || row >= moe_inter) return;
+
+    __shared__ u32x4 sh_blk[4][18];
+    const GxCuExpertMeta meta = experts[task.cu_slot];
+    const int n_sb = embd >> 8;
+    const int ib = lane >> 2;
+    const int q4 = lane & 3;
+    const int x_off = ib * 32 + q4 * 4;
+    const uint8_t* row_u = (const uint8_t*)meta.up_ptr + (int64_t)row * meta.rbu;
+
+    if constexpr (BT1) {
+        const int t0 = __builtin_ctz(mask);
+        const float* xt = x_in + (int64_t)t0 * embd;
+        float au = 0.0f;
+        for (int b = 0; b < n_sb; ++b) {
+            const uint8_t* bu = warp_load_u4(row_u + b * 136, 136, sh_blk[warp], lane);
+            const uint8_t* sb_blk = bu + ib * 17;
+            const float dw = cu_e8m0_to_fp32_half(sb_blk[0]);
+            const uint32_t q32 = sm_u32(sb_blk + 1 + 4 * q4);
+            const uint32_t wlo = cu_mxfp4_lut4(q32 & 0x0F0F0F0Fu);
+            const uint32_t whi = cu_mxfp4_lut4((q32 >> 4) & 0x0F0F0F0Fu);
+            au = cu_add_rn(au, cu_dot8_mxfp4_dp4a(dw, wlo, whi, xt + b * 256 + x_off));
+        }
+        au = cu_warp_sum(au);
+        if (lane == 0) h_out[((int64_t)u * max_T + t0) * moe_inter + row] = cu_relu2_tanh_clamp(au, act_clamp);
+    } else {
+        uint32_t rem = mask & ((T >= 32) ? 0xFFFFFFFFu : ((1u << T) - 1u));
+        while (rem != 0u) {
+            int t0 = __builtin_ctz(rem); rem &= rem - 1u;
+            int cnt = 1;
+            int t1=t0, t2=t0, t3=t0, t4=t0, t5=t0, t6=t0, t7=t0;
+            if (rem) { t1 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t2 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t3 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t4 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t5 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t6 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+            if (rem) { t7 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+
+            float au0=0, au1=0, au2=0, au3=0, au4=0, au5=0, au6=0, au7=0;
+            for (int b = 0; b < n_sb; ++b) {
+                const int xb = b * 256 + x_off;
+                const uint8_t* bu = warp_load_u4(row_u + b * 136, 136, sh_blk[warp], lane);
+                const uint8_t* sb_blk = bu + ib * 17;
+                const float dw = cu_e8m0_to_fp32_half(sb_blk[0]);
+                const uint32_t q32 = sm_u32(sb_blk + 1 + 4 * q4);
+                const uint32_t wlo = cu_mxfp4_lut4(q32 & 0x0F0F0F0Fu);
+                const uint32_t whi = cu_mxfp4_lut4((q32 >> 4) & 0x0F0F0F0Fu);
+                au0 = cu_add_rn(au0, cu_dot8_mxfp4_dp4a(dw, wlo, whi, x_in + (int64_t)t0 * embd + xb));
+                if (cnt > 1) au1 = cu_add_rn(au1, cu_dot8_mxfp4_dp4a(dw, wlo, whi, x_in + (int64_t)t1 * embd + xb));
+                if (cnt > 2) au2 = cu_add_rn(au2, cu_dot8_mxfp4_dp4a(dw, wlo, whi, x_in + (int64_t)t2 * embd + xb));
+                if (cnt > 3) au3 = cu_add_rn(au3, cu_dot8_mxfp4_dp4a(dw, wlo, whi, x_in + (int64_t)t3 * embd + xb));
+                if (cnt > 4) au4 = cu_add_rn(au4, cu_dot8_mxfp4_dp4a(dw, wlo, whi, x_in + (int64_t)t4 * embd + xb));
+                if (cnt > 5) au5 = cu_add_rn(au5, cu_dot8_mxfp4_dp4a(dw, wlo, whi, x_in + (int64_t)t5 * embd + xb));
+                if (cnt > 6) au6 = cu_add_rn(au6, cu_dot8_mxfp4_dp4a(dw, wlo, whi, x_in + (int64_t)t6 * embd + xb));
+                if (cnt > 7) au7 = cu_add_rn(au7, cu_dot8_mxfp4_dp4a(dw, wlo, whi, x_in + (int64_t)t7 * embd + xb));
+            }
+            #define EMIT_UPDP8(IDX, TK, AU) \
+                if (cnt > IDX) { \
+                    float up = cu_warp_sum(AU); \
+                    if (lane == 0) h_out[((int64_t)u * max_T + (TK)) * moe_inter + row] = cu_relu2_tanh_clamp(up, act_clamp); \
+                }
+            EMIT_UPDP8(0, t0, au0); EMIT_UPDP8(1, t1, au1); EMIT_UPDP8(2, t2, au2); EMIT_UPDP8(3, t3, au3);
+            EMIT_UPDP8(4, t4, au4); EMIT_UPDP8(5, t5, au5); EMIT_UPDP8(6, t6, au6); EMIT_UPDP8(7, t7, au7);
+            #undef EMIT_UPDP8
+        }
+    }
+}
+
+// Stage B MXFP4 Q8_1 x MXFP4 __dp4a fast path preserving exact ascending rank_plus1 order (GUARDRAILS §3.22).
+template <bool BT1>
+static __device__ __forceinline__ void down_reduce_mxfp4_dp4a_v4(
+    const GxCuExpertMeta* __restrict__ experts,
+    const GxCuTaskDev* __restrict__ tasks,
+    int n_tasks,
+    const float* __restrict__ h_in,
+    float* __restrict__ y_out,
+    int T, int embd, int moe_inter, int max_T)
+{
+    const int tid  = cu_tid_x();
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row  = cu_bid_x() * 4 + warp;
+    if (row >= embd) return;
+
+    __shared__ u32x4 sh_blk[4][18];
+    __shared__ float sh_ord[4][BT1 ? 1 : 8][GX_CU_MAX_RANKS];
+
+    const int n_full = moe_inter >> 8;
+    const int rem_el = moe_inter & 255;
+    const int rem_lanes = rem_el >> 3;
+    const int ib = lane >> 2;
+    const int q4 = lane & 3;
+    const int x_off = ib * 32 + q4 * 4;
+
+    if constexpr (BT1) {
+        float fb0 = 0.0f;
+        uint32_t seen0 = 0u;
+        for (int u = 0; u < n_tasks; ++u) {
+            if (!(tasks[u].tok_mask & 1u)) continue;
+            const GxCuExpertMeta meta = experts[tasks[u].cu_slot];
+            const uint8_t* row_d = (const uint8_t*)meta.down_ptr + (int64_t)row * meta.rbd;
+            const float* h0 = h_in + ((int64_t)u * max_T) * moe_inter;
+
+            float a0 = 0.0f;
+            for (int b = 0; b < n_full; ++b) {
+                const uint8_t* bd = warp_load_u4(row_d + b * 136, 136, sh_blk[warp], lane);
+                const uint8_t* sb_blk = bd + ib * 17;
+                const float dw = cu_e8m0_to_fp32_half(sb_blk[0]);
+                const uint32_t q32 = sm_u32(sb_blk + 1 + 4 * q4);
+                const uint32_t wlo = cu_mxfp4_lut4(q32 & 0x0F0F0F0Fu);
+                const uint32_t whi = cu_mxfp4_lut4((q32 >> 4) & 0x0F0F0F0Fu);
+                a0 = cu_add_rn(a0, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h0 + b * 256 + x_off));
+            }
+            if (rem_el > 0) {
+                const int b_rem = (136 * rem_el) >> 8;
+                const uint8_t* bd = warp_load_u4(row_d + n_full * 136, b_rem, sh_blk[warp], lane);
+                if (lane < rem_lanes) {
+                    float w[8]; int xo = 0;
+                    bool sp = decode8_from_256<kT_MXFP4>(bd, lane, nullptr, nullptr, nullptr, nullptr, w, xo);
+                    a0 = cu_add_rn(a0, dot8_ldg(w, h0 + n_full * 256 + xo, sp));
+                }
+            }
+            a0 = cu_warp_sum(a0);
+            if (lane == 0) {
+                const float prod = cu_mul_rn(tasks[u].weights[0], a0);
+                const uint32_t rp1 = (uint32_t)tasks[u].rank_plus1[0];
+                if (rp1 >= 1u && rp1 <= (uint32_t)GX_CU_MAX_RANKS) {
+                    const uint32_t rk = rp1 - 1u;
+                    sh_ord[warp][0][rk] = prod;
+                    seen0 |= (1u << rk);
+                } else {
+                    fb0 = cu_add_rn(fb0, prod);
+                }
+            }
+        }
+        if (lane == 0) {
+            float acc = fb0;
+            uint32_t m = seen0;
+            while (m != 0u) {
+                const int rk = __builtin_ctz(m);
+                m &= m - 1u;
+                acc = cu_add_rn(acc, sh_ord[warp][0][rk]);
+            }
+            y_out[row] = acc;
+        }
+    } else {
+        for (int t_base = 0; t_base < T; t_base += 8) {
+            const int t_cnt = (T - t_base < 8) ? (T - t_base) : 8;
+            const uint32_t chunk_mask = (t_cnt >= 32) ? 0xFFFFFFFFu : ((1u << t_cnt) - 1u);
+            float fb0=0, fb1=0, fb2=0, fb3=0, fb4=0, fb5=0, fb6=0, fb7=0;
+            uint32_t seen0=0, seen1=0, seen2=0, seen3=0, seen4=0, seen5=0, seen6=0, seen7=0;
+
+            for (int u = 0; u < n_tasks; ++u) {
+                uint32_t rem = (tasks[u].tok_mask >> t_base) & chunk_mask;
+                if (rem == 0u) continue;
+                int k0 = __builtin_ctz(rem); rem &= rem - 1u;
+                int cnt = 1;
+                int k1=k0, k2=k0, k3=k0, k4=k0, k5=k0, k6=k0, k7=k0;
+                if (rem) { k1 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+                if (rem) { k2 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+                if (rem) { k3 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+                if (rem) { k4 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+                if (rem) { k5 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+                if (rem) { k6 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+                if (rem) { k7 = __builtin_ctz(rem); rem &= rem - 1u; ++cnt; }
+
+                const GxCuExpertMeta meta = experts[tasks[u].cu_slot];
+                const uint8_t* row_d = (const uint8_t*)meta.down_ptr + (int64_t)row * meta.rbd;
+                const float* h_base = h_in + ((int64_t)u * max_T + t_base) * moe_inter;
+
+                float a0=0, a1=0, a2=0, a3=0, a4=0, a5=0, a6=0, a7=0;
+                for (int b = 0; b < n_full; ++b) {
+                    const int xb = b * 256 + x_off;
+                    const uint8_t* bd = warp_load_u4(row_d + b * 136, 136, sh_blk[warp], lane);
+                    const uint8_t* sb_blk = bd + ib * 17;
+                    const float dw = cu_e8m0_to_fp32_half(sb_blk[0]);
+                    const uint32_t q32 = sm_u32(sb_blk + 1 + 4 * q4);
+                    const uint32_t wlo = cu_mxfp4_lut4(q32 & 0x0F0F0F0Fu);
+                    const uint32_t whi = cu_mxfp4_lut4((q32 >> 4) & 0x0F0F0F0Fu);
+                    a0 = cu_add_rn(a0, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h_base + (int64_t)k0 * moe_inter + xb));
+                    if (cnt > 1) a1 = cu_add_rn(a1, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h_base + (int64_t)k1 * moe_inter + xb));
+                    if (cnt > 2) a2 = cu_add_rn(a2, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h_base + (int64_t)k2 * moe_inter + xb));
+                    if (cnt > 3) a3 = cu_add_rn(a3, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h_base + (int64_t)k3 * moe_inter + xb));
+                    if (cnt > 4) a4 = cu_add_rn(a4, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h_base + (int64_t)k4 * moe_inter + xb));
+                    if (cnt > 5) a5 = cu_add_rn(a5, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h_base + (int64_t)k5 * moe_inter + xb));
+                    if (cnt > 6) a6 = cu_add_rn(a6, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h_base + (int64_t)k6 * moe_inter + xb));
+                    if (cnt > 7) a7 = cu_add_rn(a7, cu_dot8_mxfp4_dp4a(dw, wlo, whi, h_base + (int64_t)k7 * moe_inter + xb));
+                }
+                if (rem_el > 0) {
+                    const int b_rem = (136 * rem_el) >> 8;
+                    const uint8_t* bd = warp_load_u4(row_d + n_full * 136, b_rem, sh_blk[warp], lane);
+                    if (lane < rem_lanes) {
+                        float w[8]; int xo = 0;
+                        bool sp = decode8_from_256<kT_MXFP4>(bd, lane, nullptr, nullptr, nullptr, nullptr, w, xo);
+                        const int xb = n_full * 256 + xo;
+                        a0 = cu_add_rn(a0, dot8_ldg(w, h_base + (int64_t)k0 * moe_inter + xb, sp));
+                        if (cnt > 1) a1 = cu_add_rn(a1, dot8_ldg(w, h_base + (int64_t)k1 * moe_inter + xb, sp));
+                        if (cnt > 2) a2 = cu_add_rn(a2, dot8_ldg(w, h_base + (int64_t)k2 * moe_inter + xb, sp));
+                        if (cnt > 3) a3 = cu_add_rn(a3, dot8_ldg(w, h_base + (int64_t)k3 * moe_inter + xb, sp));
+                        if (cnt > 4) a4 = cu_add_rn(a4, dot8_ldg(w, h_base + (int64_t)k4 * moe_inter + xb, sp));
+                        if (cnt > 5) a5 = cu_add_rn(a5, dot8_ldg(w, h_base + (int64_t)k5 * moe_inter + xb, sp));
+                        if (cnt > 6) a6 = cu_add_rn(a6, dot8_ldg(w, h_base + (int64_t)k6 * moe_inter + xb, sp));
+                        if (cnt > 7) a7 = cu_add_rn(a7, dot8_ldg(w, h_base + (int64_t)k7 * moe_inter + xb, sp));
+                    }
+                }
+                #define REDUCE_DNDP8(IDX, LK, A) \
+                    if (cnt > IDX) { \
+                        float v = cu_warp_sum(A); \
+                        if (lane == 0) { \
+                            const float prod = cu_mul_rn(tasks[u].weights[t_base + LK], v); \
+                            const uint32_t rp1 = (uint32_t)tasks[u].rank_plus1[t_base + LK]; \
+                            if (rp1 >= 1u && rp1 <= (uint32_t)GX_CU_MAX_RANKS) { \
+                                const uint32_t rk = rp1 - 1u; \
+                                sh_ord[warp][LK][rk] = prod; \
+                                const uint32_t bit = 1u << rk; \
+                                if (LK == 0) seen0 |= bit; \
+                                else if (LK == 1) seen1 |= bit; \
+                                else if (LK == 2) seen2 |= bit; \
+                                else if (LK == 3) seen3 |= bit; \
+                                else if (LK == 4) seen4 |= bit; \
+                                else if (LK == 5) seen5 |= bit; \
+                                else if (LK == 6) seen6 |= bit; \
+                                else seen7 |= bit; \
+                            } else { \
+                                if (LK == 0) fb0 = cu_add_rn(fb0, prod); \
+                                else if (LK == 1) fb1 = cu_add_rn(fb1, prod); \
+                                else if (LK == 2) fb2 = cu_add_rn(fb2, prod); \
+                                else if (LK == 3) fb3 = cu_add_rn(fb3, prod); \
+                                else if (LK == 4) fb4 = cu_add_rn(fb4, prod); \
+                                else if (LK == 5) fb5 = cu_add_rn(fb5, prod); \
+                                else if (LK == 6) fb6 = cu_add_rn(fb6, prod); \
+                                else fb7 = cu_add_rn(fb7, prod); \
+                            } \
+                        } \
+                    }
+                REDUCE_DNDP8(0, k0, a0); REDUCE_DNDP8(1, k1, a1);
+                REDUCE_DNDP8(2, k2, a2); REDUCE_DNDP8(3, k3, a3);
+                REDUCE_DNDP8(4, k4, a4); REDUCE_DNDP8(5, k5, a5);
+                REDUCE_DNDP8(6, k6, a6); REDUCE_DNDP8(7, k7, a7);
+                #undef REDUCE_DNDP8
+            }
+            if (lane == 0) {
+                #define FINISH_DP8(LK, FB, SEEN) \
+                    if (t_cnt > LK) { \
+                        float acc = FB; \
+                        uint32_t m = SEEN; \
+                        while (m != 0u) { \
+                            const int rk = __builtin_ctz(m); \
+                            m &= m - 1u; \
+                            acc = cu_add_rn(acc, sh_ord[warp][LK][rk]); \
+                        } \
+                        y_out[(int64_t)(t_base + LK) * embd + row] = acc; \
+                    }
+                FINISH_DP8(0, fb0, seen0); FINISH_DP8(1, fb1, seen1);
+                FINISH_DP8(2, fb2, seen2); FINISH_DP8(3, fb3, seen3);
+                FINISH_DP8(4, fb4, seen4); FINISH_DP8(5, fb5, seen5);
+                FINISH_DP8(6, fb6, seen6); FINISH_DP8(7, fb7, seen7);
+                #undef FINISH_DP8
+            }
+        }
+    }
+}
+
+#define DEFINE_UP_RELU2_PAIR(NAME, TYPE) \
+extern "C" __global__ void k_cu_up_relu2_##NAME##_t1( \
+    const GxCuExpertMeta* experts, const GxCuTaskDev* tasks, \
+    const float* x_in, float* h_out, const GxCuIqTables* iq, \
+    int T, int embd, int moe_inter, int max_T, float act_clamp) { \
+    up_relu2_v4<TYPE, true>(experts, tasks, x_in, h_out, iq, T, embd, moe_inter, max_T, act_clamp); \
+} \
+extern "C" __global__ void k_cu_up_relu2_##NAME##_bt( \
+    const GxCuExpertMeta* experts, const GxCuTaskDev* tasks, \
+    const float* x_in, float* h_out, const GxCuIqTables* iq, \
+    int T, int embd, int moe_inter, int max_T, float act_clamp) { \
+    up_relu2_v4<TYPE, false>(experts, tasks, x_in, h_out, iq, T, embd, moe_inter, max_T, act_clamp); \
+}
+
+#define DEFINE_GU_CLAMP_PAIR(NAME, TYPE) \
+extern "C" __global__ void k_cu_gu_clamp_##NAME##_t1( \
+    const GxCuExpertMeta* experts, const GxCuTaskDev* tasks, \
+    const float* x_in, float* h_out, const GxCuIqTables* iq, \
+    int T, int embd, int moe_inter, int max_T, float act_clamp) { \
+    gu_swiglu_clamp_v4<TYPE, true>(experts, tasks, x_in, h_out, iq, T, embd, moe_inter, max_T, act_clamp); \
+} \
+extern "C" __global__ void k_cu_gu_clamp_##NAME##_bt( \
+    const GxCuExpertMeta* experts, const GxCuTaskDev* tasks, \
+    const float* x_in, float* h_out, const GxCuIqTables* iq, \
+    int T, int embd, int moe_inter, int max_T, float act_clamp) { \
+    gu_swiglu_clamp_v4<TYPE, false>(experts, tasks, x_in, h_out, iq, T, embd, moe_inter, max_T, act_clamp); \
+}
+
+DEFINE_UP_RELU2_PAIR(mxfp4,   kT_MXFP4)
+DEFINE_UP_RELU2_PAIR(iq3_xxs, kT_IQ3_XXS)
+DEFINE_UP_RELU2_PAIR(generic, 0)
+
+DEFINE_GU_CLAMP_PAIR(mxfp4,   kT_MXFP4)
+DEFINE_GU_CLAMP_PAIR(q4_k,    kT_Q4_K)
+DEFINE_GU_CLAMP_PAIR(generic, 0)
+
+extern "C" __global__ void k_cu_up_relu2_mxfp4_dp4a_t1(
+    const GxCuExpertMeta* experts, const GxCuTaskDev* tasks,
+    const float* x_in, float* h_out,
+    int T, int embd, int moe_inter, int max_T, float act_clamp) {
+    up_relu2_mxfp4_dp4a_v4<true>(experts, tasks, x_in, h_out, T, embd, moe_inter, max_T, act_clamp);
+}
+extern "C" __global__ void k_cu_up_relu2_mxfp4_dp4a_bt(
+    const GxCuExpertMeta* experts, const GxCuTaskDev* tasks,
+    const float* x_in, float* h_out,
+    int T, int embd, int moe_inter, int max_T, float act_clamp) {
+    up_relu2_mxfp4_dp4a_v4<false>(experts, tasks, x_in, h_out, T, embd, moe_inter, max_T, act_clamp);
+}
+extern "C" __global__ void k_cu_dn_mxfp4_dp4a_t1(
+    const GxCuExpertMeta* experts, const GxCuTaskDev* tasks, int n_tasks,
+    const float* h_in, float* y_out,
+    int T, int embd, int moe_inter, int max_T) {
+    down_reduce_mxfp4_dp4a_v4<true>(experts, tasks, n_tasks, h_in, y_out, T, embd, moe_inter, max_T);
+}
+extern "C" __global__ void k_cu_dn_mxfp4_dp4a_bt(
+    const GxCuExpertMeta* experts, const GxCuTaskDev* tasks, int n_tasks,
+    const float* h_in, float* y_out,
+    int T, int embd, int moe_inter, int max_T) {
+    down_reduce_mxfp4_dp4a_v4<false>(experts, tasks, n_tasks, h_in, y_out, T, embd, moe_inter, max_T);
+}

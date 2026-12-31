@@ -13,6 +13,7 @@
 
 #include "cu_moe_api.h"
 #include "kernels/iq_moe_dot.hip"
+#include "kernels/mxfp4_rdna3.cuh"
 
 static_assert(sizeof(GxCuTask) == 88, "GxCuTask layout must match host ABI");
 
@@ -34,7 +35,7 @@ static_assert(sizeof(GxCuTask) == 88, "GxCuTask layout must match host ABI");
 
 namespace gx_hip_moe {
 
-static constexpr int kMaxTasksPerLaunch = 160;
+static constexpr int kMaxTasksPerLaunch = GX_CU_MAX_TASKS; // 256 (covers T=16 x top_k=16)
 
 struct GxHipExpertMeta {
     const uint8_t* gate_ptr;
@@ -50,6 +51,172 @@ struct GxHipExpertMeta {
 
 __device__ __forceinline__ float hip_silu_f(float x) {
     return x * (1.0f / (1.0f + __expf(-x)));
+}
+
+// ============================================================================================
+// Stage A (Non-Gated Relu2Clamp, act_kind=1, NemoChonk-Nano-95B): reads ONLY up_ptr!
+// ============================================================================================
+template <int T_EX, bool BT1, int MIN_BLKS>
+__global__ void __launch_bounds__(256, MIN_BLKS)
+k_hip_up_relu2(const GxHipExpertMeta* __restrict__ metas,
+               const GxCuTask* __restrict__ tasks,
+               const float* __restrict__ x_in,
+               float* __restrict__ d_h,
+               int T, int embd, int moe_inter, int max_T, float act_clamp) {
+    GX_KACQ();
+    extern __shared__ __align__(16) float smX[];
+
+    const int u    = (int)blockIdx.x;
+    const int tid  = (int)threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int row  = (int)blockIdx.y * 8 + wid;
+
+    const GxCuTask task = tasks[u];
+    const uint32_t full_mask = (T >= 32) ? 0xFFFFFFFFu : ((1u << T) - 1u);
+    const uint32_t mask = task.tok_mask & full_mask;
+    if (mask == 0u) return;
+
+    const GxHipExpertMeta m_ex = metas[task.cu_slot];
+    const int64_t nbs = (int64_t)embd >> 5;
+    const int embd4 = embd >> 2;
+    const bool vec4_ok = ((embd & 3) == 0);
+
+    if constexpr (BT1) {
+        if ((mask & 1u) == 0u) return;
+        if (vec4_ok) {
+            const float4* src4 = reinterpret_cast<const float4*>(x_in);
+            float4* dst4 = reinterpret_cast<float4*>(smX);
+            for (int i = tid; i < embd4; i += 256) dst4[i] = src4[i];
+        } else {
+            for (int i = tid; i < embd; i += 256) smX[i] = x_in[i];
+        }
+        __syncthreads();
+
+        if (row < moe_inter) {
+            const uint8_t* row_u = m_ex.up_ptr + (int64_t)row * (int64_t)m_ex.rbu;
+            float au = 0.0f;
+            for (int64_t sb = lane; sb < nbs; sb += 32) {
+                au += gx::iqmoe::dot32_or_rt<T_EX>(row_u, sb, m_ex.ut, smX);
+            }
+            au = gx::iqmoe::warp_sum(au);
+            if (lane == 0) {
+                d_h[(size_t)u * (size_t)max_T * (size_t)moe_inter + (size_t)row] =
+                    gx::mxfp4::relu2_tanh_clamp_f32(au, act_clamp);
+            }
+        }
+    } else {
+        for (uint32_t m = mask; m != 0u; m &= (m - 1u)) {
+            const int t = __ffs((int)m) - 1;
+            const float* xt = x_in + (size_t)t * (size_t)embd;
+            if (vec4_ok) {
+                const float4* src4 = reinterpret_cast<const float4*>(xt);
+                float4* dst4 = reinterpret_cast<float4*>(smX);
+                for (int i = tid; i < embd4; i += 256) dst4[i] = src4[i];
+            } else {
+                for (int i = tid; i < embd; i += 256) smX[i] = xt[i];
+            }
+            __syncthreads();
+
+            if (row < moe_inter) {
+                const uint8_t* row_u = m_ex.up_ptr + (int64_t)row * (int64_t)m_ex.rbu;
+                float au = 0.0f;
+                for (int64_t sb = lane; sb < nbs; sb += 32) {
+                    au += gx::iqmoe::dot32_or_rt<T_EX>(row_u, sb, m_ex.ut, smX);
+                }
+                au = gx::iqmoe::warp_sum(au);
+                if (lane == 0) {
+                    d_h[((size_t)u * (size_t)max_T + (size_t)t) * (size_t)moe_inter + (size_t)row] =
+                        gx::mxfp4::relu2_tanh_clamp_f32(au, act_clamp);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// ============================================================================================
+// Stage A (Clamped SwiGLU, act_kind=2, Hy4.1 / DeepSeek-V4.1 / GLM-5.3)
+// ============================================================================================
+template <int T_EX, bool BT1, int MIN_BLKS>
+__global__ void __launch_bounds__(256, MIN_BLKS)
+k_hip_gu_clamp(const GxHipExpertMeta* __restrict__ metas,
+               const GxCuTask* __restrict__ tasks,
+               const float* __restrict__ x_in,
+               float* __restrict__ d_h,
+               int T, int embd, int moe_inter, int max_T, float act_clamp) {
+    GX_KACQ();
+    extern __shared__ __align__(16) float smX[];
+
+    const int u    = (int)blockIdx.x;
+    const int tid  = (int)threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int row  = (int)blockIdx.y * 8 + wid;
+
+    const GxCuTask task = tasks[u];
+    const uint32_t full_mask = (T >= 32) ? 0xFFFFFFFFu : ((1u << T) - 1u);
+    const uint32_t mask = task.tok_mask & full_mask;
+    if (mask == 0u) return;
+
+    const GxHipExpertMeta m_ex = metas[task.cu_slot];
+    const int64_t nbs = (int64_t)embd >> 5;
+    const int embd4 = embd >> 2;
+    const bool vec4_ok = ((embd & 3) == 0);
+
+    if constexpr (BT1) {
+        if ((mask & 1u) == 0u) return;
+        if (vec4_ok) {
+            const float4* src4 = reinterpret_cast<const float4*>(x_in);
+            float4* dst4 = reinterpret_cast<float4*>(smX);
+            for (int i = tid; i < embd4; i += 256) dst4[i] = src4[i];
+        } else {
+            for (int i = tid; i < embd; i += 256) smX[i] = x_in[i];
+        }
+        __syncthreads();
+
+        if (row < moe_inter) {
+            const uint8_t* row_g = m_ex.gate_ptr + (int64_t)row * (int64_t)m_ex.rbg;
+            const uint8_t* row_u = m_ex.up_ptr   + (int64_t)row * (int64_t)m_ex.rbu;
+            float ag = 0.0f, au = 0.0f;
+            for (int64_t sb = lane; sb < nbs; sb += 32) ag += gx::iqmoe::dot32_or_rt<T_EX>(row_g, sb, m_ex.gt, smX);
+            for (int64_t sb = lane; sb < nbs; sb += 32) au += gx::iqmoe::dot32_or_rt<T_EX>(row_u, sb, m_ex.ut, smX);
+            ag = gx::iqmoe::warp_sum(ag);
+            au = gx::iqmoe::warp_sum(au);
+            if (lane == 0) {
+                d_h[(size_t)u * (size_t)max_T * (size_t)moe_inter + (size_t)row] =
+                    gx::mxfp4::swiglu_clamp_f32(ag, au, act_clamp);
+            }
+        }
+    } else {
+        for (uint32_t m = mask; m != 0u; m &= (m - 1u)) {
+            const int t = __ffs((int)m) - 1;
+            const float* xt = x_in + (size_t)t * (size_t)embd;
+            if (vec4_ok) {
+                const float4* src4 = reinterpret_cast<const float4*>(xt);
+                float4* dst4 = reinterpret_cast<float4*>(smX);
+                for (int i = tid; i < embd4; i += 256) dst4[i] = src4[i];
+            } else {
+                for (int i = tid; i < embd; i += 256) smX[i] = xt[i];
+            }
+            __syncthreads();
+
+            if (row < moe_inter) {
+                const uint8_t* row_g = m_ex.gate_ptr + (int64_t)row * (int64_t)m_ex.rbg;
+                const uint8_t* row_u = m_ex.up_ptr   + (int64_t)row * (int64_t)m_ex.rbu;
+                float ag = 0.0f, au = 0.0f;
+                for (int64_t sb = lane; sb < nbs; sb += 32) ag += gx::iqmoe::dot32_or_rt<T_EX>(row_g, sb, m_ex.gt, smX);
+                for (int64_t sb = lane; sb < nbs; sb += 32) au += gx::iqmoe::dot32_or_rt<T_EX>(row_u, sb, m_ex.ut, smX);
+                ag = gx::iqmoe::warp_sum(ag);
+                au = gx::iqmoe::warp_sum(au);
+                if (lane == 0) {
+                    d_h[((size_t)u * (size_t)max_T + (size_t)t) * (size_t)moe_inter + (size_t)row] =
+                        gx::mxfp4::swiglu_clamp_f32(ag, au, act_clamp);
+                }
+            }
+            __syncthreads();
+        }
+    }
 }
 
 // ============================================================================================
@@ -227,6 +394,12 @@ k_hip_dn(const GxHipExpertMeta* __restrict__ metas,
 #define GX_INST_GU(CODE, MB) \
     template __global__ void k_hip_gu<CODE, true,  MB>(const GxHipExpertMeta*, const GxCuTask*, const float*, float*, int, int, int, int); \
     template __global__ void k_hip_gu<CODE, false, MB>(const GxHipExpertMeta*, const GxCuTask*, const float*, float*, int, int, int, int)
+#define GX_INST_UP_RELU2(CODE, MB) \
+    template __global__ void k_hip_up_relu2<CODE, true,  MB>(const GxHipExpertMeta*, const GxCuTask*, const float*, float*, int, int, int, int, float); \
+    template __global__ void k_hip_up_relu2<CODE, false, MB>(const GxHipExpertMeta*, const GxCuTask*, const float*, float*, int, int, int, int, float)
+#define GX_INST_GU_CLAMP(CODE, MB) \
+    template __global__ void k_hip_gu_clamp<CODE, true,  MB>(const GxHipExpertMeta*, const GxCuTask*, const float*, float*, int, int, int, int, float); \
+    template __global__ void k_hip_gu_clamp<CODE, false, MB>(const GxHipExpertMeta*, const GxCuTask*, const float*, float*, int, int, int, int, float)
 #define GX_INST_DN(CODE, MB) \
     template __global__ void k_hip_dn<CODE, true,  MB>(const GxHipExpertMeta*, const GxCuTask*, int, const float*, float*, int, int, int, int); \
     template __global__ void k_hip_dn<CODE, false, MB>(const GxHipExpertMeta*, const GxCuTask*, int, const float*, float*, int, int, int, int)
@@ -239,7 +412,16 @@ GX_INST_GU(12, 4);
 GX_INST_GU(13, 4);
 GX_INST_GU(14, 4);
 GX_INST_GU(8,  2);
+GX_INST_GU(39, 4);
 GX_INST_GU(0,  2);
+
+GX_INST_UP_RELU2(39, 4);
+GX_INST_UP_RELU2(18, 2);
+GX_INST_UP_RELU2(0,  2);
+
+GX_INST_GU_CLAMP(39, 4);
+GX_INST_GU_CLAMP(12, 4);
+GX_INST_GU_CLAMP(0,  2);
 
 GX_INST_DN(20, 4);
 GX_INST_DN(42, 4);
@@ -247,9 +429,12 @@ GX_INST_DN(7,  4);
 GX_INST_DN(8,  4);
 GX_INST_DN(12, 4);
 GX_INST_DN(14, 4);
+GX_INST_DN(39, 4);
 GX_INST_DN(0,  2);
 
 #undef GX_INST_GU
+#undef GX_INST_UP_RELU2
+#undef GX_INST_GU_CLAMP
 #undef GX_INST_DN
 
 // ============================================================================================
@@ -360,12 +545,55 @@ static void launch_hip_gu(int t_ex, bool is_t1,
         CASE_GU(13, 4);  // Q5_K
         CASE_GU(14, 4);  // Q6_K
         CASE_GU(8,  2);  // Q8_0
+        CASE_GU(39, 4);  // MXFP4
         default:
             if (is_t1) k_hip_gu<0, true,  2><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T);
             else       k_hip_gu<0, false, 2><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T);
             break;
     }
 #undef CASE_GU
+}
+
+static void launch_hip_up_relu2(int t_ex, bool is_t1,
+                                dim3 grid, size_t smem, hipStream_t stream,
+                                const GxHipExpertMeta* d_meta, const GxCuTask* d_tasks,
+                                const float* d_x, float* d_h,
+                                int T, int embd, int moe_inter, int max_T, float act_clamp) {
+#define CASE_UP(CODE, MB) \
+    case CODE: \
+        if (is_t1) k_hip_up_relu2<CODE, true,  MB><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T, act_clamp); \
+        else       k_hip_up_relu2<CODE, false, MB><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T, act_clamp); \
+        break
+    switch (t_ex) {
+        CASE_UP(39, 4);  // MXFP4
+        CASE_UP(18, 2);  // IQ3_XXS
+        default:
+            if (is_t1) k_hip_up_relu2<0, true,  2><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T, act_clamp);
+            else       k_hip_up_relu2<0, false, 2><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T, act_clamp);
+            break;
+    }
+#undef CASE_UP
+}
+
+static void launch_hip_gu_clamp(int t_ex, bool is_t1,
+                                dim3 grid, size_t smem, hipStream_t stream,
+                                const GxHipExpertMeta* d_meta, const GxCuTask* d_tasks,
+                                const float* d_x, float* d_h,
+                                int T, int embd, int moe_inter, int max_T, float act_clamp) {
+#define CASE_GUC(CODE, MB) \
+    case CODE: \
+        if (is_t1) k_hip_gu_clamp<CODE, true,  MB><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T, act_clamp); \
+        else       k_hip_gu_clamp<CODE, false, MB><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T, act_clamp); \
+        break
+    switch (t_ex) {
+        CASE_GUC(39, 4);  // MXFP4
+        CASE_GUC(12, 4);  // Q4_K
+        default:
+            if (is_t1) k_hip_gu_clamp<0, true,  2><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T, act_clamp);
+            else       k_hip_gu_clamp<0, false, 2><<<grid, 256, smem, stream>>>(d_meta, d_tasks, d_x, d_h, T, embd, moe_inter, max_T, act_clamp);
+            break;
+    }
+#undef CASE_GUC
 }
 
 static void launch_hip_dn(int t_ex, bool is_t1,
@@ -385,6 +613,7 @@ static void launch_hip_dn(int t_ex, bool is_t1,
         CASE_DN(8,  4);  // Q8_0
         CASE_DN(12, 4);  // Q4_K
         CASE_DN(14, 4);  // Q6_K
+        CASE_DN(39, 4);  // MXFP4
         default:
             if (is_t1) k_hip_dn<0, true,  2><<<grid, 256, smem, stream>>>(d_meta, d_tasks, n_tasks, d_h, d_y, T, embd, moe_inter, max_T);
             else       k_hip_dn<0, false, 2><<<grid, 256, smem, stream>>>(d_meta, d_tasks, n_tasks, d_h, d_y, T, embd, moe_inter, max_T);
@@ -417,6 +646,12 @@ static bool probe_all_kernel_attrs() {
 #define REG_GU(TAG, CODE, MB) \
     if (!reg("k_hip_gu_" TAG "_t1", reinterpret_cast<const void*>(&k_hip_gu<CODE, true,  MB>)) || \
         !reg("k_hip_gu_" TAG "_bt", reinterpret_cast<const void*>(&k_hip_gu<CODE, false, MB>))) return false
+#define REG_UP(TAG, CODE, MB) \
+    if (!reg("k_hip_up_relu2_" TAG "_t1", reinterpret_cast<const void*>(&k_hip_up_relu2<CODE, true,  MB>)) || \
+        !reg("k_hip_up_relu2_" TAG "_bt", reinterpret_cast<const void*>(&k_hip_up_relu2<CODE, false, MB>))) return false
+#define REG_GUC(TAG, CODE, MB) \
+    if (!reg("k_hip_gu_clamp_" TAG "_t1", reinterpret_cast<const void*>(&k_hip_gu_clamp<CODE, true,  MB>)) || \
+        !reg("k_hip_gu_clamp_" TAG "_bt", reinterpret_cast<const void*>(&k_hip_gu_clamp<CODE, false, MB>))) return false
 #define REG_DN(TAG, CODE, MB) \
     if (!reg("k_hip_dn_" TAG "_t1", reinterpret_cast<const void*>(&k_hip_dn<CODE, true,  MB>)) || \
         !reg("k_hip_dn_" TAG "_bt", reinterpret_cast<const void*>(&k_hip_dn<CODE, false, MB>))) return false
@@ -429,7 +664,16 @@ static bool probe_all_kernel_attrs() {
     REG_GU("q5_k",    13, 4);
     REG_GU("q6_k",    14, 4);
     REG_GU("q8_0",    8,  2);
+    REG_GU("mxfp4",   39, 4);
     REG_GU("generic", 0,  2);
+
+    REG_UP("mxfp4",   39, 4);
+    REG_UP("iq3_xxs", 18, 2);
+    REG_UP("generic", 0,  2);
+
+    REG_GUC("mxfp4",   39, 4);
+    REG_GUC("q4_k",    12, 4);
+    REG_GUC("generic", 0,  2);
 
     REG_DN("iq4_nl",  20, 4);
     REG_DN("q2_0",    42, 4);
@@ -437,9 +681,12 @@ static bool probe_all_kernel_attrs() {
     REG_DN("q8_0",    8,  4);
     REG_DN("q4_k",    12, 4);
     REG_DN("q6_k",    14, 4);
+    REG_DN("mxfp4",   39, 4);
     REG_DN("generic", 0,  2);
 
 #undef REG_GU
+#undef REG_UP
+#undef REG_GUC
 #undef REG_DN
     return true;
 }
@@ -609,13 +856,15 @@ GX_HIP_EXPORT int gx_cu_alloc_expert_slot(
     const void* down_raw, size_t down_b, int down_type, int down_rb,
     int32_t* out_slot)
 {
-    if (!g_pool.initialized || !out_slot) return EINVAL;
+    if (!g_pool.initialized || !out_slot || !up_raw || up_b == 0 || !down_raw || down_b == 0) return EINVAL;
+    const bool has_gate = (gate_raw != nullptr && gate_b > 0);
+    if (gate_b > 0 && !gate_raw) return EINVAL;
     std::lock_guard<std::mutex> lk(g_pool.alloc_mu);
     HipDevGuard dg(g_pool.device_id);
 
     auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
     const uint64_t off_g = align256(g_pool.slab_used);
-    const uint64_t off_u = align256(off_g + gate_b);
+    const uint64_t off_u = has_gate ? align256(off_g + gate_b) : off_g;
     const uint64_t off_d = align256(off_u + up_b);
     const uint64_t end_d = align256(off_d + down_b);
     if (end_d > g_pool.slab_size) {
@@ -623,10 +872,10 @@ GX_HIP_EXPORT int gx_cu_alloc_expert_slot(
         return ENOMEM;
     }
 
-    uint8_t* pg = g_pool.d_slab + off_g;
+    uint8_t* pg = has_gate ? (g_pool.d_slab + off_g) : nullptr;
     uint8_t* pu = g_pool.d_slab + off_u;
     uint8_t* pd = g_pool.d_slab + off_d;
-    if (hipMemcpy(pg, gate_raw, gate_b, hipMemcpyHostToDevice) != hipSuccess ||
+    if ((has_gate && hipMemcpy(pg, gate_raw, gate_b, hipMemcpyHostToDevice) != hipSuccess) ||
         hipMemcpy(pu, up_raw,   up_b,   hipMemcpyHostToDevice) != hipSuccess ||
         hipMemcpy(pd, down_raw, down_b, hipMemcpyHostToDevice) != hipSuccess) {
         g_last_err = "hipMemcpy H2D failed during expert upload";
@@ -638,10 +887,10 @@ GX_HIP_EXPORT int gx_cu_alloc_expert_slot(
     m.gate_ptr = pg;
     m.up_ptr   = pu;
     m.down_ptr = pd;
-    m.rbg = gate_rb;
+    m.rbg = has_gate ? gate_rb : 0;
     m.rbu = up_rb;
     m.rbd = down_rb;
-    m.gt  = gate_type;
+    m.gt  = has_gate ? gate_type : 0;
     m.ut  = up_type;
     m.dt  = down_type;
 
@@ -719,25 +968,42 @@ GX_HIP_EXPORT int gx_cu_submit_async(
     const GxCuTask* d_tasks = reinterpret_cast<const GxCuTask*>(sl.d_in_stage + tasks_off);
 
     const GxHipExpertMeta& m0 = g_pool.h_meta[(size_t)tasks[0].cu_slot];
+    const int act_kind = g_pool.desc.act_kind;
+    const float act_clamp = g_pool.desc.act_clamp;
     bool same_gu = (m0.gt == m0.ut);
+    bool same_up = true;
     bool same_dn = true;
     for (int i = 1; i < n_tasks; ++i) {
         const GxHipExpertMeta& mi = g_pool.h_meta[(size_t)tasks[i].cu_slot];
         if (mi.gt != m0.gt || mi.ut != m0.ut) same_gu = false;
+        if (mi.ut != m0.ut) same_up = false;
         if (mi.dt != m0.dt) same_dn = false;
+    }
+    if (act_kind != GX_CU_ACT_RELU2_CLAMP && m0.gate_ptr == nullptr) {
+        g_last_err = "Gated activation requested for non-gated expert (gate_ptr == nullptr)";
+        return EINVAL;
     }
     const bool is_t1 = (T == 1);
     const int t_gu = same_gu ? m0.gt : 0;
+    const int t_up = same_up ? m0.ut : 0;
     const int t_dn = same_dn ? m0.dt : 0;
 
     if (sl.profile_active) (void)hipEventRecord(sl.ev_k0, sl.stream);
 
-    // Stage A: k_hip_gu
+    // Stage A: SwiGLU (act_kind=0), Non-Gated Relu2Clamp (act_kind=1), or Clamped SwiGLU (act_kind=2)
     {
         const dim3 grid_gu((unsigned)n_tasks, (unsigned)((moe_inter + 7) / 8), 1u);
         const size_t smem_gu = (size_t)embd * sizeof(float);
-        launch_hip_gu(t_gu, is_t1, grid_gu, smem_gu, sl.stream,
-                      g_pool.d_meta, d_tasks, d_x, sl.d_h, T, embd, moe_inter, max_T);
+        if (act_kind == GX_CU_ACT_RELU2_CLAMP) {
+            launch_hip_up_relu2(t_up, is_t1, grid_gu, smem_gu, sl.stream,
+                                g_pool.d_meta, d_tasks, d_x, sl.d_h, T, embd, moe_inter, max_T, act_clamp);
+        } else if (act_kind == GX_CU_ACT_SWIGLU_CLAMP) {
+            launch_hip_gu_clamp(t_gu, is_t1, grid_gu, smem_gu, sl.stream,
+                                g_pool.d_meta, d_tasks, d_x, sl.d_h, T, embd, moe_inter, max_T, act_clamp);
+        } else {
+            launch_hip_gu(t_gu, is_t1, grid_gu, smem_gu, sl.stream,
+                          g_pool.d_meta, d_tasks, d_x, sl.d_h, T, embd, moe_inter, max_T);
+        }
     }
 
     if (sl.profile_active) (void)hipEventRecord(sl.ev_kmid, sl.stream);

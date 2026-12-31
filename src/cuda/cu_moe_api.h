@@ -11,17 +11,24 @@
 extern "C" {
 #endif
 
-#define GX_CU_API_VERSION 2
+#define GX_CU_API_VERSION 3
 #define GX_CU_MAX_T 16
 #define GX_CU_MAX_STREAMS 2
 #define GX_CU_MAX_RANKS 16
+#define GX_CU_MAX_TASKS 256
+
+#define GX_CU_ACT_SWIGLU       0   // Qwen4: silu(gate) * up
+#define GX_CU_ACT_RELU2_CLAMP  1   // NemoChonk: non-gated relu(clamp * tanh(up / clamp))^2 (gate_raw == NULL)
+#define GX_CU_ACT_SWIGLU_CLAMP 2   // Hy4.1 / DeepSeek-V4.1 / GLM-5.3: silu(min(gate, clamp)) * clamp(up, -clamp, +clamp)
 
 typedef struct GxCuModelDesc {
     int32_t n_layers;
-    int32_t embd;        // e.g. 2560 (QFN) or 2048 (35B)
-    int32_t moe_inter;   // e.g. 640 (QFN) or 512 (35B)
-    int32_t top_k;       // e.g. 10 (QFN) or 8 (35B)
+    int32_t embd;        // MoE input/output dim: ActiveSpec::kMoeInputDim (768 NemoChonk, 1536 Hy4.1, 2560 QFN, 2048 35B)
+    int32_t moe_inter;   // e.g. 4096 (NemoChonk), 1536 (Hy4.1), 640 (QFN), 512 (35B)
+    int32_t top_k;       // e.g. 10 (NemoChonk/QFN), 16 (Hy4.1), 8 (35B)
     int32_t max_T;       // <= GX_CU_MAX_T (16)
+    int32_t act_kind;    // GX_CU_ACT_* (0 default = SwiGLU for backwards safety with 5-field init)
+    float   act_clamp;   // 16.0f (NemoChonk relu2_clamp), 10.0f (Hy4.1/DS-V4.1 swiglu_clamp), 0.0f (unclamped)
 } GxCuModelDesc;
 
 // One cold expert task in a layer batch (flat-token-batched, T <= 16).

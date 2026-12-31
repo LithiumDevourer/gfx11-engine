@@ -173,7 +173,7 @@ struct FnPair {
     CUfunction bt = nullptr;
 };
 
-static constexpr int kMaxTasksPerLaunch = 160;
+static constexpr int kMaxTasksPerLaunch = GX_CU_MAX_TASKS; // 256 (covers T=16 x top_k=16 for Hy4.1 / DS-V4.1 / NemoChonk)
 
 struct StreamSlot {
     CUstream    stream = nullptr;
@@ -194,6 +194,7 @@ struct PoolState {
     CuApi api;
     bool initialized = false;
     bool profile_events = false;
+    bool mxfp4_dp4a = false;
     int device_id = 0;
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
@@ -209,10 +210,14 @@ struct PoolState {
     int total_spill_bytes = 0;
 
     FnPair fn_gu_iq3_xxs, fn_gu_iq2_s, fn_gu_iq3_s, fn_gu_iq4_xs;
-    FnPair fn_gu_q4_k, fn_gu_q5_k, fn_gu_q6_k, fn_gu_q8_0, fn_gu_generic;
+    FnPair fn_gu_q4_k, fn_gu_q5_k, fn_gu_q6_k, fn_gu_q8_0, fn_gu_mxfp4, fn_gu_generic;
+
+    FnPair fn_up_relu2_mxfp4, fn_up_relu2_iq3_xxs, fn_up_relu2_generic;
+    FnPair fn_up_relu2_mxfp4_dp4a;
+    FnPair fn_gu_clamp_mxfp4, fn_gu_clamp_q4_k, fn_gu_clamp_generic;
 
     FnPair fn_dn_iq4_nl, fn_dn_q2_0, fn_dn_q5_1, fn_dn_q8_0;
-    FnPair fn_dn_q4_k, fn_dn_q6_k, fn_dn_generic;
+    FnPair fn_dn_q4_k, fn_dn_q6_k, fn_dn_mxfp4, fn_dn_mxfp4_dp4a, fn_dn_generic;
 
     std::vector<KernelAttrInfo> k_attrs;
 
@@ -266,7 +271,30 @@ static CUfunction pick_gu_fn(int gt, int ut, bool t1) {
             case 13: p = &g_pool.fn_gu_q5_k;    break;
             case 14: p = &g_pool.fn_gu_q6_k;    break;
             case 8:  p = &g_pool.fn_gu_q8_0;    break;
+            case 39: p = &g_pool.fn_gu_mxfp4;   break;
             default: p = &g_pool.fn_gu_generic; break;
+        }
+    }
+    return t1 ? p->t1 : p->bt;
+}
+
+static CUfunction pick_up_relu2_fn(int ut, bool t1) {
+    const FnPair* p = &g_pool.fn_up_relu2_generic;
+    switch (ut) {
+        case 39: p = &g_pool.fn_up_relu2_mxfp4;   break;
+        case 18: p = &g_pool.fn_up_relu2_iq3_xxs; break;
+        default: p = &g_pool.fn_up_relu2_generic; break;
+    }
+    return t1 ? p->t1 : p->bt;
+}
+
+static CUfunction pick_gu_clamp_fn(int gt, int ut, bool t1) {
+    const FnPair* p = &g_pool.fn_gu_clamp_generic;
+    if (gt == ut) {
+        switch (gt) {
+            case 39: p = &g_pool.fn_gu_clamp_mxfp4;   break;
+            case 12: p = &g_pool.fn_gu_clamp_q4_k;    break;
+            default: p = &g_pool.fn_gu_clamp_generic; break;
         }
     }
     return t1 ? p->t1 : p->bt;
@@ -281,6 +309,7 @@ static CUfunction pick_dn_fn(int dt, bool t1) {
         case 8:  p = &g_pool.fn_dn_q8_0;    break;
         case 12: p = &g_pool.fn_dn_q4_k;    break;
         case 14: p = &g_pool.fn_dn_q6_k;    break;
+        case 39: p = &g_pool.fn_dn_mxfp4;   break;
         default: p = &g_pool.fn_dn_generic; break;
     }
     return t1 ? p->t1 : p->bt;
@@ -329,6 +358,8 @@ int gx_cu_init(int device_id, uint64_t max_vram_bytes, const GxCuModelDesc* desc
     g_pool.desc = *desc;
     const char* pe = std::getenv("GX_CUDA_MOE_PROFILE");
     g_pool.profile_events = (pe && pe[0] == '1');
+    const char* dp4a_env = std::getenv("GX_MXFP4_DP4A");
+    g_pool.mxfp4_dp4a = (dp4a_env && dp4a_env[0] == '1');
 
     rc = g_pool.api.cuDeviceGet(&g_pool.dev, device_id);
     if (rc != CUDA_SUCCESS) { g_last_err = "cuDeviceGet failed"; return EIO; }
@@ -383,13 +414,23 @@ int gx_cu_init(int device_id, uint64_t max_vram_bytes, const GxCuModelDesc* desc
         !get_pair(g_pool.fn_gu_q5_k,    "k_cu_gu_q5_k_t1",    "k_cu_gu_q5_k_bt") ||
         !get_pair(g_pool.fn_gu_q6_k,    "k_cu_gu_q6_k_t1",    "k_cu_gu_q6_k_bt") ||
         !get_pair(g_pool.fn_gu_q8_0,    "k_cu_gu_q8_0_t1",    "k_cu_gu_q8_0_bt") ||
+        !get_pair(g_pool.fn_gu_mxfp4,   "k_cu_gu_mxfp4_t1",   "k_cu_gu_mxfp4_bt") ||
         !get_pair(g_pool.fn_gu_generic, "k_cu_gu_generic_t1", "k_cu_gu_generic_bt") ||
+        !get_pair(g_pool.fn_up_relu2_mxfp4,      "k_cu_up_relu2_mxfp4_t1",      "k_cu_up_relu2_mxfp4_bt") ||
+        !get_pair(g_pool.fn_up_relu2_iq3_xxs,    "k_cu_up_relu2_iq3_xxs_t1",    "k_cu_up_relu2_iq3_xxs_bt") ||
+        !get_pair(g_pool.fn_up_relu2_generic,    "k_cu_up_relu2_generic_t1",    "k_cu_up_relu2_generic_bt") ||
+        !get_pair(g_pool.fn_up_relu2_mxfp4_dp4a, "k_cu_up_relu2_mxfp4_dp4a_t1", "k_cu_up_relu2_mxfp4_dp4a_bt") ||
+        !get_pair(g_pool.fn_gu_clamp_mxfp4,      "k_cu_gu_clamp_mxfp4_t1",      "k_cu_gu_clamp_mxfp4_bt") ||
+        !get_pair(g_pool.fn_gu_clamp_q4_k,       "k_cu_gu_clamp_q4_k_t1",       "k_cu_gu_clamp_q4_k_bt") ||
+        !get_pair(g_pool.fn_gu_clamp_generic,    "k_cu_gu_clamp_generic_t1",    "k_cu_gu_clamp_generic_bt") ||
         !get_pair(g_pool.fn_dn_iq4_nl,  "k_cu_dn_iq4_nl_t1",  "k_cu_dn_iq4_nl_bt") ||
         !get_pair(g_pool.fn_dn_q2_0,    "k_cu_dn_q2_0_t1",    "k_cu_dn_q2_0_bt") ||
         !get_pair(g_pool.fn_dn_q5_1,    "k_cu_dn_q5_1_t1",    "k_cu_dn_q5_1_bt") ||
         !get_pair(g_pool.fn_dn_q8_0,    "k_cu_dn_q8_0_t1",    "k_cu_dn_q8_0_bt") ||
         !get_pair(g_pool.fn_dn_q4_k,    "k_cu_dn_q4_k_t1",    "k_cu_dn_q4_k_bt") ||
         !get_pair(g_pool.fn_dn_q6_k,    "k_cu_dn_q6_k_t1",    "k_cu_dn_q6_k_bt") ||
+        !get_pair(g_pool.fn_dn_mxfp4,      "k_cu_dn_mxfp4_t1",      "k_cu_dn_mxfp4_bt") ||
+        !get_pair(g_pool.fn_dn_mxfp4_dp4a, "k_cu_dn_mxfp4_dp4a_t1", "k_cu_dn_mxfp4_dp4a_bt") ||
         !get_pair(g_pool.fn_dn_generic, "k_cu_dn_generic_t1", "k_cu_dn_generic_bt")) {
         gx_cu_shutdown();
         return EIO;
@@ -505,13 +546,15 @@ int gx_cu_alloc_expert_slot(
     const void* down_raw, size_t down_b, int down_type, int down_rb,
     int32_t* out_slot)
 {
-    if (!g_pool.initialized || !out_slot) return EINVAL;
+    if (!g_pool.initialized || !out_slot || !up_raw || up_b == 0 || !down_raw || down_b == 0) return EINVAL;
+    const bool has_gate = (gate_raw != nullptr && gate_b > 0);
+    if (gate_b > 0 && !gate_raw) return EINVAL;
     std::lock_guard<std::mutex> lk(g_pool.alloc_mu);
     ensure_ctx();
 
     auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
     const uint64_t off_g = align256(g_pool.slab_used);
-    const uint64_t off_u = align256(off_g + gate_b);
+    const uint64_t off_u = has_gate ? align256(off_g + gate_b) : off_g;
     const uint64_t off_d = align256(off_u + up_b);
     const uint64_t end_d = align256(off_d + down_b);
     if (end_d > g_pool.slab_size) {
@@ -519,10 +562,10 @@ int gx_cu_alloc_expert_slot(
         return ENOMEM;
     }
 
-    const CUdeviceptr pg = g_pool.d_slab + off_g;
+    const CUdeviceptr pg = has_gate ? (g_pool.d_slab + off_g) : 0;
     const CUdeviceptr pu = g_pool.d_slab + off_u;
     const CUdeviceptr pd = g_pool.d_slab + off_d;
-    if (g_pool.api.cuMemcpyHtoD_v2(pg, gate_raw, gate_b) != CUDA_SUCCESS ||
+    if ((has_gate && g_pool.api.cuMemcpyHtoD_v2(pg, gate_raw, gate_b) != CUDA_SUCCESS) ||
         g_pool.api.cuMemcpyHtoD_v2(pu, up_raw,   up_b)   != CUDA_SUCCESS ||
         g_pool.api.cuMemcpyHtoD_v2(pd, down_raw, down_b) != CUDA_SUCCESS) {
         g_last_err = "cuMemcpyHtoD_v2 failed during expert upload";
@@ -534,10 +577,10 @@ int gx_cu_alloc_expert_slot(
     m.gate_ptr = pg;
     m.up_ptr   = pu;
     m.down_ptr = pd;
-    m.rbg = gate_rb;
+    m.rbg = has_gate ? gate_rb : 0;
     m.rbu = up_rb;
     m.rbd = down_rb;
-    m.gt  = gate_type;
+    m.gt  = has_gate ? gate_type : 0;
     m.ut  = up_type;
     m.dt  = down_type;
 
@@ -613,43 +656,96 @@ int gx_cu_submit_async(
     CUdeviceptr d_tasks = sl.d_in_stage + tasks_off;
 
     const GxCuExpertMeta& m0 = g_pool.h_meta[(size_t)tasks[0].cu_slot];
+    const int act_kind = g_pool.desc.act_kind;
+    float act_clamp = g_pool.desc.act_clamp;
     bool same_gu = (m0.gt == m0.ut);
+    bool same_up = true;
     bool same_dn = true;
     for (int i = 1; i < n_tasks; ++i) {
         const GxCuExpertMeta& mi = g_pool.h_meta[(size_t)tasks[i].cu_slot];
         if (mi.gt != m0.gt || mi.ut != m0.ut) same_gu = false;
+        if (mi.ut != m0.ut) same_up = false;
         if (mi.dt != m0.dt) same_dn = false;
     }
+    if (act_kind != GX_CU_ACT_RELU2_CLAMP && m0.gate_ptr == 0) {
+        g_last_err = "Gated activation requested for non-gated expert (gate_ptr == 0)";
+        return EINVAL;
+    }
     const bool is_t1 = (T == 1);
-    CUfunction fn_gu = same_gu ? pick_gu_fn(m0.gt, m0.ut, is_t1) : (is_t1 ? g_pool.fn_gu_generic.t1 : g_pool.fn_gu_generic.bt);
-    CUfunction fn_dn = same_dn ? pick_dn_fn(m0.dt, is_t1)        : (is_t1 ? g_pool.fn_dn_generic.t1 : g_pool.fn_dn_generic.bt);
+    const bool use_dp4a_up = (act_kind == GX_CU_ACT_RELU2_CLAMP && g_pool.mxfp4_dp4a &&
+                              same_up && m0.ut == 39 && (embd & 255) == 0);
+    const bool use_dp4a_dn = (g_pool.mxfp4_dp4a && same_dn && m0.dt == 39);
 
     if (sl.profile_active) g_pool.api.cuEventRecord(sl.ev_k0, sl.stream);
 
-    // Stage A: k_cu_gu_*
+    // Stage A: SwiGLU (act_kind=0), Non-Gated Relu2Clamp (act_kind=1), or Clamped SwiGLU (act_kind=2)
     {
-        void* params[9] = {
-            &g_pool.d_meta, &d_tasks, &d_x, &sl.d_h, &g_pool.d_iq,
-            &T, (void*)&embd, (void*)&moe_inter, (void*)&max_T
-        };
         const unsigned int gx = (unsigned int)n_tasks;
         const unsigned int gy = (unsigned int)((moe_inter + 3) / 4);
-        if (g_pool.api.cuLaunchKernel(fn_gu, gx, gy, 1, 128, 1, 1, 0, sl.stream, params, nullptr) != CUDA_SUCCESS) {
-            g_last_err = "cuLaunchKernel(gu) failed";
+        CUresult lrc = CUDA_SUCCESS;
+        if (act_kind == GX_CU_ACT_RELU2_CLAMP) {
+            if (use_dp4a_up) {
+                CUfunction fn = is_t1 ? g_pool.fn_up_relu2_mxfp4_dp4a.t1 : g_pool.fn_up_relu2_mxfp4_dp4a.bt;
+                void* params[9] = {
+                    &g_pool.d_meta, &d_tasks, &d_x, &sl.d_h,
+                    &T, (void*)&embd, (void*)&moe_inter, (void*)&max_T, &act_clamp
+                };
+                lrc = g_pool.api.cuLaunchKernel(fn, gx, gy, 1, 128, 1, 1, 0, sl.stream, params, nullptr);
+            } else {
+                CUfunction fn = same_up ? pick_up_relu2_fn(m0.ut, is_t1)
+                                        : (is_t1 ? g_pool.fn_up_relu2_generic.t1 : g_pool.fn_up_relu2_generic.bt);
+                void* params[10] = {
+                    &g_pool.d_meta, &d_tasks, &d_x, &sl.d_h, &g_pool.d_iq,
+                    &T, (void*)&embd, (void*)&moe_inter, (void*)&max_T, &act_clamp
+                };
+                lrc = g_pool.api.cuLaunchKernel(fn, gx, gy, 1, 128, 1, 1, 0, sl.stream, params, nullptr);
+            }
+        } else if (act_kind == GX_CU_ACT_SWIGLU_CLAMP) {
+            CUfunction fn = same_gu ? pick_gu_clamp_fn(m0.gt, m0.ut, is_t1)
+                                    : (is_t1 ? g_pool.fn_gu_clamp_generic.t1 : g_pool.fn_gu_clamp_generic.bt);
+            void* params[10] = {
+                &g_pool.d_meta, &d_tasks, &d_x, &sl.d_h, &g_pool.d_iq,
+                &T, (void*)&embd, (void*)&moe_inter, (void*)&max_T, &act_clamp
+            };
+            lrc = g_pool.api.cuLaunchKernel(fn, gx, gy, 1, 128, 1, 1, 0, sl.stream, params, nullptr);
+        } else {
+            CUfunction fn_gu = same_gu ? pick_gu_fn(m0.gt, m0.ut, is_t1)
+                                       : (is_t1 ? g_pool.fn_gu_generic.t1 : g_pool.fn_gu_generic.bt);
+            void* params[9] = {
+                &g_pool.d_meta, &d_tasks, &d_x, &sl.d_h, &g_pool.d_iq,
+                &T, (void*)&embd, (void*)&moe_inter, (void*)&max_T
+            };
+            lrc = g_pool.api.cuLaunchKernel(fn_gu, gx, gy, 1, 128, 1, 1, 0, sl.stream, params, nullptr);
+        }
+        if (lrc != CUDA_SUCCESS) {
+            g_last_err = "cuLaunchKernel(stageA) failed";
             return EIO;
         }
     }
 
     if (sl.profile_active) g_pool.api.cuEventRecord(sl.ev_kmid, sl.stream);
 
-    // Stage B: k_cu_dn_*
+    // Stage B: k_cu_dn_* (or k_cu_dn_mxfp4_dp4a_*)
     {
-        void* params[10] = {
-            &g_pool.d_meta, &d_tasks, &n_tasks, &sl.d_h, &sl.d_y, &g_pool.d_iq,
-            &T, (void*)&embd, (void*)&moe_inter, (void*)&max_T
-        };
         const unsigned int gx = (unsigned int)((embd + 3) / 4);
-        if (g_pool.api.cuLaunchKernel(fn_dn, gx, 1, 1, 128, 1, 1, 0, sl.stream, params, nullptr) != CUDA_SUCCESS) {
+        CUresult lrc = CUDA_SUCCESS;
+        if (use_dp4a_dn) {
+            CUfunction fn = is_t1 ? g_pool.fn_dn_mxfp4_dp4a.t1 : g_pool.fn_dn_mxfp4_dp4a.bt;
+            void* params[9] = {
+                &g_pool.d_meta, &d_tasks, &n_tasks, &sl.d_h, &sl.d_y,
+                &T, (void*)&embd, (void*)&moe_inter, (void*)&max_T
+            };
+            lrc = g_pool.api.cuLaunchKernel(fn, gx, 1, 1, 128, 1, 1, 0, sl.stream, params, nullptr);
+        } else {
+            CUfunction fn_dn = same_dn ? pick_dn_fn(m0.dt, is_t1)
+                                       : (is_t1 ? g_pool.fn_dn_generic.t1 : g_pool.fn_dn_generic.bt);
+            void* params[10] = {
+                &g_pool.d_meta, &d_tasks, &n_tasks, &sl.d_h, &sl.d_y, &g_pool.d_iq,
+                &T, (void*)&embd, (void*)&moe_inter, (void*)&max_T
+            };
+            lrc = g_pool.api.cuLaunchKernel(fn_dn, gx, 1, 1, 128, 1, 1, 0, sl.stream, params, nullptr);
+        }
+        if (lrc != CUDA_SUCCESS) {
             g_last_err = "cuLaunchKernel(dn) failed";
             return EIO;
         }

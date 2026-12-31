@@ -8,12 +8,12 @@
 - ROCm with HIP. Other distributions build through `ROCM_PATH` (default `/opt/rocm`); the build scripts auto-detect `clang++` under `$ROCM_PATH/lib/llvm/bin` or `$ROCM_PATH/llvm/bin`.
 - One or two RDNA3 discrete GPUs: `gfx1100`, `gfx1101`, or `gfx1102`.
 - Optional static expert sidecar: secondary AMD GPU (`build/libgx_hip_moe.so`, `--hip-moe`, no PCIe P2P required) **or** NVIDIA GPU (`build/libgx_cuda_moe.so`, `--cuda-moe`), both loaded via `dlopen()` only when requested (zero mandatory link dependency).
-- Host RAM for the `QFN` 125B models: 64 GB DDR5. `v0.3.0` uses zero-copy read-only `mmap` for static cold experts (`--cpu-moe-mmap`, default ON): `QFN IQ3_S` uses `4.09 GiB` net host RAM drop (`5.87 GiB` 1-tok `VmHWM`), `QFN UD-Q4_K_XL` (`77 GiB` backbone + `27 GiB` NVMe-streamed PLE shard, `103.7 GiB` across 4 shards) uses `5.34 GiB` net drop (`6.75 GiB` 1-tok `VmHWM`), and `QFN UD-Q5_K_XL` (147.4 GiB) uses `3.78 GiB` net drop (`6.75 GiB` 1-tok `VmHWM`), fitting comfortably inside 64 GB.
+- Host RAM for the `QFN` 125B models: 64 GB DDR5. `v0.6.0` uses zero-copy read-only `mmap` for static cold experts (`--cpu-moe-mmap`, default ON): `QFN IQ3_S` uses `4.09 GiB` (`TP=2`) or `3.84 GiB` (`TP=1`, 1× XTX) net host RAM drop, `QFN UD-Q4_K_XL` (`77 GiB` backbone + `27 GiB` NVMe-streamed PLE shard, `103.7 GiB` across 4 shards) uses `5.34 GiB` net drop (`6.75 GiB` 1-tok `VmHWM`), and `QFN UD-Q5_K_XL` (147.4 GiB) uses `3.78 GiB` net drop (`6.75 GiB` 1-tok `VmHWM`), fitting comfortably inside 64 GB.
 - CPU: runtime CPUID dispatch selects **AVX-512** (Zen 4/5) → **AVX2+FMA+F16C** → portable scalar for CPU-offloaded experts (`-march=x86-64-v3` base build).
 
 ### Memory and storage
 
-Measured `v0.3.0` `VmHWM` and peak per-card VRAM (pure dual RX 7900 XTX; see [BENCHMARKS.md](BENCHMARKS.md)):
+Measured `v0.6.0` `VmHWM` and peak per-card VRAM (pure AMD RX 7900 XTX; see [BENCHMARKS.md](BENCHMARKS.md)):
 
 | Workload | Peak VRAM | Host RAM (`VmHWM` / 1-tok drop) | Notes |
 |---|---|---|---|
@@ -29,7 +29,7 @@ Measured `v0.3.0` `VmHWM` and peak per-card VRAM (pure dual RX 7900 XTX; see [BE
 
 For the NVMe KV / session tiers (`--kv-auto <dir>`, `--kv-cache-dir <dir>`), use a dedicated `ext4` or `xfs` directory on a non-OS NVMe drive with at least 4 GiB free and working `O_DIRECT`. Both tiers are opt-in and off by default. `v0.3.0` includes `NV-KV+` batched window-union paging, MoE-first `3.0 GiB` auto KV-RAM partitioning, and configurable lazy auto-pruning (`--kv-disk-budget-gib`, default `128`; `--kv-ttl-days`, default `30`). For strict `HipFile` NVMe-to-GPU P2P DMA (optional; automatic `io_uring` fallback otherwise), install an AIS-capable `amdgpu-dkms` driver (e.g., `amdgpu/7.2.3` in `dkms status`, KFD AIS capability `0x40`, verified via `ais-check -v`) and set `options nvme_core multipath=N`.
 
-### Not supported in `v0.3.0`
+### Not supported in `v0.6.0`
 
 - WSL2.
 - RDNA3 APUs (`gfx1103`, `gfx115x`).
@@ -81,9 +81,10 @@ Set `ROCM_PATH` to your ROCm installation, then run the build helper:
 ```sh
 export ROCM_PATH=/opt/rocm
 ./tools/build_tp2_fast.sh                                  # default: QFN TP=2 -> build/gfx11-qfn-tp2
+GX_BUILD_TARGET=gfx11-qfn-tp1 ./tools/build_tp2_fast.sh    # QFN TP=1 (single GPU) -> build/gfx11-qfn-tp1
 GX_BUILD_TARGET=gfx11-35b-tp2 ./tools/build_tp2_fast.sh    # Qwen4-35B-A3B TP=2 -> build/gfx11-35b-tp2
 GX_BUILD_TARGET=gfx11-35b-tp1 ./tools/build_tp2_fast.sh    # Qwen4-35B-A3B TP=1 -> build/gfx11-35b-tp1
-GX_BUILD_TARGET=all ./tools/build_tp2_fast.sh              # serially build all three
+GX_BUILD_TARGET=all ./tools/build_tp2_fast.sh              # serially build all primary targets
 GPU_ARCH=gfx1100,gfx1101,gfx1102 ./tools/build_tp2_fast.sh # multi-arch offload
 ```
 
@@ -94,6 +95,7 @@ Outputs (each with a `build/test_*` compatibility symlink used by `tools/commit_
 | `GX_BUILD_TARGET` | Compile-time spec | Binary (symlink) |
 |---|---|---|
 | unset / `qfn` / `gfx11-qfn-tp2` | `QfnSpec` | `build/gfx11-qfn-tp2` (`build/test_tp2_fast`) |
+| `qfn_tp1` / `gfx11-qfn-tp1` | `Qfn_TP1_Spec` | `build/gfx11-qfn-tp1` (`build/test_qfn_tp1`) |
 | `q4_35b_tp2` / `gfx11-35b-tp2` | `Qwen4_35B_TP2_Spec` | `build/gfx11-35b-tp2` (`build/test_q4_35b_tp2`) |
 | `q4_35b_tp1` / `gfx11-35b-tp1` | `Qwen4_35B_TP1_Spec` | `build/gfx11-35b-tp1` (`build/test_q4_35b_tp1`) |
 

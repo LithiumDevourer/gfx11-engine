@@ -25,6 +25,7 @@
 #include "common/iq_decode.hpp"
 #include "common/iq_tables.hpp"
 #include "common/quant_all.hpp"
+#include "kernels/mxfp4_rdna3.cuh"
 
 namespace gx {
 namespace cpumoe {
@@ -582,6 +583,142 @@ static inline void dot_row_avx2_core(const uint8_t* __restrict__ row, int K, uin
                 unpack8_q20_avx2(q2, vsh_lo, vm3, vm1), unpack8_q20_avx2(q2, vsh_hi, vm3, vm1),
                 unpack8_q20_avx2(q3, vsh_lo, vm3, vm1), unpack8_q20_avx2(q3, vsh_hi, vm3, vm1),
                 (b << 6) + 32, x0, ax, nact, acc0, acc1);
+        }
+    } else if (type == gx::kT_MXFP4) {
+        const __m128i vlut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12,
+                                           0, -1, -2, -3, -4, -6, -8, -12);
+        const __m128i m0f  = _mm_set1_epi8(0x0F);
+        const int nsb = K >> 5;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = row + (size_t)sb * 17;
+            if constexpr (NTA) {
+                if (sb + 6 < nsb) _mm_prefetch((const char*)(blk + 6 * 17), _MM_HINT_NTA);
+            }
+            const __m256 vd  = _mm256_set1_ps(gx::mxfp4::e8m0_to_fp32_half(blk[0]));
+            const __m128i qb = _mm_loadu_si128((const __m128i*)(blk + 1));
+            const __m128i b0 = _mm_shuffle_epi8(vlut, _mm_and_si128(qb, m0f));
+            const __m128i b1 = _mm_shuffle_epi8(vlut, _mm_and_si128(_mm_srli_epi16(qb, 4), m0f));
+            const __m256 w00 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b0));
+            const __m256 w01 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b0, 8)));
+            const __m256 w10 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b1));
+            const __m256 w11 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b1, 8)));
+            fold_quad32_avx2<SINGLE>(vd, w00, w01, w10, w11, sb << 5, x0, ax, nact, acc0, acc1);
+        }
+    } else if (type == gx::kT_Q2_K) {
+        const __m256i m3 = _mm256_set1_epi32(3);
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 84;
+            if constexpr (NTA) {
+                if (b + 2 < nb) {
+                    const char* pf = (const char*)(blk + 2 * 84);
+                    _mm_prefetch(pf, _MM_HINT_NTA);
+                    _mm_prefetch(pf + 64, _MM_HINT_NTA);
+                }
+            }
+            const float d    = _cvtsh_ss(gx::u16_load(blk + 80));
+            const float dmin = _cvtsh_ss(gx::u16_load(blk + 82));
+            const uint8_t* scales = blk;
+            const uint8_t* qs     = blk + 16;
+            for (int n = 0; n < 2; ++n) {
+                const __m128i q0_16 = _mm_loadu_si128((const __m128i*)(qs + n * 32));
+                const __m128i q1_16 = _mm_loadu_si128((const __m128i*)(qs + n * 32 + 16));
+                const __m256i q00_raw = _mm256_cvtepu8_epi32(q0_16);
+                const __m256i q01_raw = _mm256_cvtepu8_epi32(_mm_srli_si128(q0_16, 8));
+                const __m256i q10_raw = _mm256_cvtepu8_epi32(q1_16);
+                const __m256i q11_raw = _mm256_cvtepu8_epi32(_mm_srli_si128(q1_16, 8));
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int ib = 4 * n + jj;
+                    const int sh = 2 * jj;
+                    const uint8_t sc0 = scales[2 * ib];
+                    const uint8_t sc1 = scales[2 * ib + 1];
+                    const __m256 vdl0 = _mm256_set1_ps(d * (float)(sc0 & 0x0Fu));
+                    const __m256 vml0 = _mm256_set1_ps(dmin * (float)(sc0 >> 4));
+                    const __m256 vdl1 = _mm256_set1_ps(d * (float)(sc1 & 0x0Fu));
+                    const __m256 vml1 = _mm256_set1_ps(dmin * (float)(sc1 >> 4));
+                    const __m256 w00 = _mm256_fmsub_ps(vdl0, _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(q00_raw, sh), m3)), vml0);
+                    const __m256 w01 = _mm256_fmsub_ps(vdl0, _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(q01_raw, sh), m3)), vml0);
+                    const __m256 w10 = _mm256_fmsub_ps(vdl1, _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(q10_raw, sh), m3)), vml1);
+                    const __m256 w11 = _mm256_fmsub_ps(vdl1, _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(q11_raw, sh), m3)), vml1);
+                    fold_raw32_avx2<SINGLE>(w00, w01, w10, w11, (b << 8) + (ib << 5), x0, ax, nact, acc0, acc1);
+                }
+            }
+        }
+    } else if (type == gx::kT_IQ2_XXS) {
+        const __m256i vbit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 66;
+            if constexpr (NTA) {
+                if (b + 2 < nb) _mm_prefetch((const char*)(blk + 2 * 66), _MM_HINT_NTA);
+            }
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t aux0 = gx::u32_load(blk + 2 + 8 * ib);
+                const uint32_t aux1 = gx::u32_load(blk + 6 + 8 * ib);
+                const __m256 vdb = _mm256_set1_ps(d * (0.5f + (float)(aux1 >> 28)) * 0.25f);
+                const uint64_t g0 = gx::iq::iq2xxs_grid[aux0 & 0xFFu];
+                const uint64_t g1 = gx::iq::iq2xxs_grid[(aux0 >> 8) & 0xFFu];
+                const uint64_t g2 = gx::iq::iq2xxs_grid[(aux0 >> 16) & 0xFFu];
+                const uint64_t g3 = gx::iq::iq2xxs_grid[aux0 >> 24];
+                const __m256 w00 = _mm256_mul_ps(vdb, sign8_avx2(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)g0))), gx::iq::ksigns_iq2xs[aux1 & 127u], vbit));
+                const __m256 w01 = _mm256_mul_ps(vdb, sign8_avx2(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)g1))), gx::iq::ksigns_iq2xs[(aux1 >> 7) & 127u], vbit));
+                const __m256 w10 = _mm256_mul_ps(vdb, sign8_avx2(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)g2))), gx::iq::ksigns_iq2xs[(aux1 >> 14) & 127u], vbit));
+                const __m256 w11 = _mm256_mul_ps(vdb, sign8_avx2(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)g3))), gx::iq::ksigns_iq2xs[(aux1 >> 21) & 127u], vbit));
+                fold_raw32_avx2<SINGLE>(w00, w01, w10, w11, (b << 8) + (ib << 5), x0, ax, nact, acc0, acc1);
+            }
+        }
+    } else if (type == gx::kT_IQ2_XS) {
+        const __m256i vbit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 74;
+            if constexpr (NTA) {
+                if (b + 2 < nb) _mm_prefetch((const char*)(blk + 2 * 74), _MM_HINT_NTA);
+            }
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            const uint8_t* sc = blk + 66;
+            for (int ib = 0; ib < 8; ++ib) {
+                const __m256 vd0 = _mm256_set1_ps(d * (0.5f + (float)(sc[ib] & 0x0Fu)) * 0.25f);
+                const __m256 vd1 = _mm256_set1_ps(d * (0.5f + (float)(sc[ib] >> 4)) * 0.25f);
+                const uint16_t q0 = gx::u16_load(blk + 2 + 2 * (4 * ib + 0));
+                const uint16_t q1 = gx::u16_load(blk + 2 + 2 * (4 * ib + 1));
+                const uint16_t q2 = gx::u16_load(blk + 2 + 2 * (4 * ib + 2));
+                const uint16_t q3 = gx::u16_load(blk + 2 + 2 * (4 * ib + 3));
+                const __m256 w00 = _mm256_mul_ps(vd0, sign8_avx2(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)gx::iq::iq2xs_grid[q0 & 511u]))), gx::iq::ksigns_iq2xs[q0 >> 9], vbit));
+                const __m256 w01 = _mm256_mul_ps(vd0, sign8_avx2(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)gx::iq::iq2xs_grid[q1 & 511u]))), gx::iq::ksigns_iq2xs[q1 >> 9], vbit));
+                const __m256 w10 = _mm256_mul_ps(vd1, sign8_avx2(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)gx::iq::iq2xs_grid[q2 & 511u]))), gx::iq::ksigns_iq2xs[q2 >> 9], vbit));
+                const __m256 w11 = _mm256_mul_ps(vd1, sign8_avx2(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)gx::iq::iq2xs_grid[q3 & 511u]))), gx::iq::ksigns_iq2xs[q3 >> 9], vbit));
+                fold_raw32_avx2<SINGLE>(w00, w01, w10, w11, (b << 8) + (ib << 5), x0, ax, nact, acc0, acc1);
+            }
+        }
+    } else if (type == gx::kT_IQ1_S) {
+        const __m256i vsh = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+        const __m256i vm3 = _mm256_set1_epi32(3);
+        const __m256i vm1 = _mm256_set1_epi32(1);
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t)b * 50;
+            if constexpr (NTA) {
+                if (b + 2 < nb) _mm_prefetch((const char*)(blk + 2 * 50), _MM_HINT_NTA);
+            }
+            const float d = _cvtsh_ss(gx::u16_load(blk));
+            const uint8_t* qs = blk + 2;
+            const uint8_t* qh = blk + 34;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t qhi = gx::u16_load(qh + 2 * ib);
+                const __m256 vdl = _mm256_set1_ps(d * (float)(2u * ((qhi >> 12) & 7u) + 1u));
+                const __m256 vdt = _mm256_set1_ps((qhi & 0x8000u) ? -0.125f : 0.125f);
+                const uint32_t g0 = gx::iq::iq1s_grid16[(uint32_t)qs[4 * ib + 0] | (((uint32_t)(qhi >> 0) & 7u) << 8)];
+                const uint32_t g1 = gx::iq::iq1s_grid16[(uint32_t)qs[4 * ib + 1] | (((uint32_t)(qhi >> 3) & 7u) << 8)];
+                const uint32_t g2 = gx::iq::iq1s_grid16[(uint32_t)qs[4 * ib + 2] | (((uint32_t)(qhi >> 6) & 7u) << 8)];
+                const uint32_t g3 = gx::iq::iq1s_grid16[(uint32_t)qs[4 * ib + 3] | (((uint32_t)(qhi >> 9) & 7u) << 8)];
+                const __m256 w00 = _mm256_mul_ps(vdl, _mm256_add_ps(unpack8_q20_avx2(g0, vsh, vm3, vm1), vdt));
+                const __m256 w01 = _mm256_mul_ps(vdl, _mm256_add_ps(unpack8_q20_avx2(g1, vsh, vm3, vm1), vdt));
+                const __m256 w10 = _mm256_mul_ps(vdl, _mm256_add_ps(unpack8_q20_avx2(g2, vsh, vm3, vm1), vdt));
+                const __m256 w11 = _mm256_mul_ps(vdl, _mm256_add_ps(unpack8_q20_avx2(g3, vsh, vm3, vm1), vdt));
+                fold_raw32_avx2<SINGLE>(w00, w01, w10, w11, (b << 8) + (ib << 5), x0, ax, nact, acc0, acc1);
+            }
         }
     } else {
         if constexpr (SINGLE) {

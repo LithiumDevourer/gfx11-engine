@@ -1,6 +1,6 @@
 # Usage
 
-Binaries are built per target: `build/gfx11-qfn-tp2` for QFN (`TP=2`), `build/gfx11-35b-tp2` and `build/gfx11-35b-tp1` for `Qwen4-35B-A3B`. Each has a `build/test_*` compatibility symlink. Examples below assume the matching binary. Run `--help` for the current list of flags.
+Binaries are built per target: `build/gfx11-qfn-tp2` and `build/gfx11-qfn-tp1` for QFN (`TP=2` / `TP=1`), `build/gfx11-35b-tp2` and `build/gfx11-35b-tp1` for `Qwen4-35B-A3B`. Each has a `build/test_*` compatibility symlink. Examples below assume the matching binary. Run `--help` for the current list of flags.
 
 ## Model selection
 
@@ -27,6 +27,8 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 |---|---|
 | `--model <path>` | GGUF file, shard-1 file, or model directory (see above). |
 | `--ngram <path>` | Explicit PLE/n-gram GGUF shard. |
+| `--mmproj <path>` | Vision projector / ViT GGUF checkpoint (`--mmproj-selftest` verifies parity). |
+| `--vision-residency <auto|vram|dram>` | Vision encoder residency (`auto`/`dram`: on-demand DRAM→VRAM staging with `0 B` persistent ViT VRAM; `vram`: static VRAM). |
 | `--dflash2 <path>` | DFlash-2 speculative drafter checkpoint (`.gguf` or `.safetensors`). |
 | `--mtp <dir>` | MTP draft pack directory. |
 | `--device <id[,id2]>` | HIP device index for `TP=1`, or a comma-separated pair for `TP=2` (honors `HIP_VISIBLE_DEVICES`). |
@@ -40,7 +42,7 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 |---|---|
 | `--kv <fp16|int8|nvfp4>` | KV cache format. `int8` is required on QFN; `nvfp4` is training-native for `Qwen4-35B-A3B` and rejected on QFN. |
 | `--max-context <N>` | Maximum context length (default: `tp2::kMaxPos` = `16896` cells for the non-paged decode layout; when a pager is enabled, `P.kv_max` is at least `max(N, --kv-resident)`). |
-| `--kv-resident <N>` | VRAM-resident KV tokens. In `v0.3.0`, auto-sized to free VRAM first (respecting `--max-batch` and a `384 MiB/card` expert-floor guard on cold-MoE packs). Pass an explicit value to override. |
+| `--kv-resident <N>` | VRAM-resident KV tokens. In `v0.6.0`, auto-sized to free VRAM first (respecting `--max-batch` and a `384 MiB/card` expert-floor guard on cold-MoE packs). Pass an explicit value to override. |
 | `--kv-auto <dir>` | Unified KV v2 pager under `DIR`: VRAM hot ring → host DRAM → `HipFile` P2P / `io_uring` `O_DIRECT` NVMe (`DIR/r<rank>/kv_t3_r<rank>.bin`). Off by default. `--kv-nvme-tier` is an alias. |
 | `--kv-dram-only` | Unpaged Tier-2 host DRAM KV spill; no directory, no disk writes. Mutually exclusive with `--kv-auto` / `--kv-nvme-tier`; requires `--kv int8` or `nvfp4`. Overflow aborts with `ENOMEM` rather than dropping pages. |
 | `--kv-dram-mib <M>` | Per-card Tier-2 DRAM LRU capacity in MiB when using `--kv-auto`. When omitted, auto-sized from `MemAvailable`. Must be `> 0`. |
@@ -77,11 +79,13 @@ If the per-layer embedding (PLE) table is not in the main shard, pass the PLE/n-
 | `--kv-dc-box` | Opt-in calibration-free Dual-Channel Exact Bounding-Box KV indexer (`GX_KV_DC_BOX=1`, default OFF). Use with `--qsa-indexer 0 --kv-auto <dir>` for sparse Tier-3 NVMe KV paging on models without a native trained `QSAIndexer`. |
 | `--mtp-selftest` | MTP parity self-test. |
 | `--mtp-parity <N>` | Greedy vs. speculative parity over `--eval-file` (requires `--eval-file`). |
-| `--temp F`, `--top-k N`, `--top-p F`, `--min-p F`, `--seed N` | Sampling controls. There is no `--presence-penalty` CLI flag in `v0.3.0`. |
+| `--temp F`, `--top-k N`, `--top-p F`, `--min-p F`, `--seed N` | Sampling controls. There is no `--presence-penalty` CLI flag in `v0.6.0`. |
 | `--draft-vocab <path>` | Trimmed lossless draft-vocabulary file for speculative decoding. |
 | `--treewy` | Enable the opt-in TreeWY comb-tree verifier. |
-| `--burst`, `--burst-exact` | Enable opt-in `PfBurst` `T=64–128` lossless WMMA file-edit verification (`GX_BURST_EXACT=1`; default OFF, `--no-burst` disables). |
-| `--max-batch <N>` | Continuous batching slot count for `--serve` (`B=1` uses full `DFlash-2 + SAM`; `B>=2` runs concurrent batched decode with chunked-prefill interleaving). |
+| `--ddtree` | Opt-in fork-calibrated `DFlash-2 + DDTree` speculative tree verification inside a single static `TreeWY` HIP graph (`--ddtree-selftest` verifies parity). |
+| `--prefix-cache-nvme <path>` | Opt-in Tier-3 NVMe backing file for the hybrid GDN/QSA radix prefix cache (must reside on a non-OS disk). |
+| `--burst`, `--burst-exact` | Enable opt-in `PfBurst` `T=64–128` lossless Wave32 WMMA file-edit verification (`GX_BURST_EXACT=1`; default OFF, `--no-burst` disables). |
+| `--max-batch <N>` | Continuous batching slot count for `--serve` (up to `B=32` with CoW paged KV + hybrid GDN/QSA radix prefix cache and Sarathi `tau=256` chunked-prefill interleaving). |
 | `--cal-text FILE --cal-tokens N --cal-experts OUT.cal` | Capture expert-hotness calibration from a text corpus and write an Ostinato `.cal` profile. `--cal-tokens` defaults to `4096`. |
 | `--cal-load CAL` | Load a `.cal` profile for planning without changing residency. |
 | `--ep-maxcut` | Solve the balanced 2-way EP2 partition from the loaded calibration. Requires `--ostinato` or `--cal-load`. |

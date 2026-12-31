@@ -16,13 +16,16 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>
+#include <hipblaslt/hipblaslt-ext.hpp>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "kernels/f16_f32_wmma_fast.hip"
+#include "prefill/hipblaslt_table_v055.hpp"
 #include "prefill/prefill_w6d3_fast.hip"
 
 namespace gx_w6d {
@@ -241,6 +244,7 @@ struct PfHipBlasLt {
     };
 
     hipblasLtHandle_t h = nullptr;
+    const gx::v055::lt::TuningTable* table = nullptr;
     void* ws = nullptr;
     size_t ws_bytes = 0;
     bool ws_owned = false;
@@ -289,6 +293,7 @@ struct PfHipBlasLt {
         ws_bytes = 0;
         ws_owned = false;
         if (h) { (void)hipblasLtDestroy(h); h = nullptr; }
+        table = nullptr;
         dev = -1;
     }
 
@@ -318,8 +323,15 @@ struct PfHipBlasLt {
     // Computes Y[N][M] (f32) = (beta==1 ? Y : 0) + X[N][K] (f16) @ W[M][K]^T (f16)
     bool gemm_f16_f32(const __half* A_W, const __half* B_X, float* Cf,
                       int M, int N, int K, float beta, hipStream_t s) {
-        const int target_hi = h ? static_lt_heur_idx(M, N, K) : -1;
-        if (target_hi < 0) {
+        if (!h || N < 1024 || (K & 31) != 0) {
+            return gx_w6d3::launch_f16_f32_wmma_swz(A_W, B_X, Cf, M, N, K, beta, s);
+        }
+        const gx::v055::lt::TuningRow* tbl_row =
+            (table != nullptr && table->loaded())
+                ? table->closest(gx::v055::lt::InputType::f16, M, K, M, N)
+                : nullptr;
+        const int target_hi = static_lt_heur_idx(M, N, K);
+        if (tbl_row == nullptr && target_hi < 0) {
             return gx_w6d3::launch_f16_f32_wmma_swz(A_W, B_X, Cf, M, N, K, beta, s);
         }
         // Lookup cached descriptor + algo
@@ -342,25 +354,53 @@ struct PfHipBlasLt {
             if (ok) ok = (hipblasLtMatrixLayoutCreate(&layA, HIP_R_16F, K, M, K) == HIPBLAS_STATUS_SUCCESS);
             if (ok) ok = (hipblasLtMatrixLayoutCreate(&layB, HIP_R_16F, K, N, K) == HIPBLAS_STATUS_SUCCESS);
             if (ok) ok = (hipblasLtMatrixLayoutCreate(&layC, HIP_R_32F, M, N, M) == HIPBLAS_STATUS_SUCCESS);
-            if (ok) ok = (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS);
-            uint64_t ws_lim = (uint64_t)ws_bytes;
-            if (ok) ok = (hipblasLtMatmulPreferenceSetAttribute(
-                pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim)) == HIPBLAS_STATUS_SUCCESS);
 
-            constexpr int kReq = 16;
-            hipblasLtMatmulHeuristicResult_t heur[kReq];
-            int found = 0;
-            if (ok && hipblasLtMatmulAlgoGetHeuristic(h, desc, layA, layB, layC, layC,
-                                                      pref, kReq, heur, &found) == HIPBLAS_STATUS_SUCCESS &&
-                target_hi < found && heur[target_hi].state == HIPBLAS_STATUS_SUCCESS &&
-                heur[target_hi].workspaceSize <= ws_bytes) {
-                E.use_lt = true;
-                E.desc = desc; E.layA = layA; E.layB = layB; E.layC = layC;
-                E.algo = heur[target_hi].algo;
-                desc = nullptr; layA = nullptr; layB = nullptr; layC = nullptr;
-                if (std::getenv("GX_PF_LT_LOG") != nullptr) {
-                    std::printf("  [pf-lt dev=%d] (%5d,%4d,%5d): deterministic LT[%d/%d]\n",
-                                dev, M, N, K, target_hi, found);
+            // 1) Try version-guarded static TuningTable solution_id first (opt-in GX_V055_LT_TABLE=1).
+            if (ok && tbl_row != nullptr) {
+                std::vector<int> algo_idx = {tbl_row->solution_id};
+                std::vector<hipblasLtMatmulHeuristicResult_t> cands;
+                if (hipblaslt_ext::getAlgosFromIndex(h, algo_idx, cands) == HIPBLAS_STATUS_SUCCESS &&
+                    !cands.empty()) {
+                    const float alpha_chk = 1.0f;
+                    size_t req_ws = 0;
+                    if (hipblaslt_ext::matmulIsAlgoSupported(
+                            h, desc, &alpha_chk, layA, layB, &beta, layC, layC,
+                            cands[0].algo, req_ws) == HIPBLAS_STATUS_SUCCESS &&
+                        req_ws <= ws_bytes) {
+                        E.use_lt = true;
+                        E.desc = desc; E.layA = layA; E.layB = layB; E.layC = layC;
+                        E.algo = cands[0].algo;
+                        desc = nullptr; layA = nullptr; layB = nullptr; layC = nullptr;
+                        if (std::getenv("GX_PF_LT_LOG") != nullptr) {
+                            std::printf("  [pf-lt dev=%d] (%5d,%4d,%5d): table sol=%d (t_bkt=%d ws=%zu)\n",
+                                        dev, M, N, K, tbl_row->solution_id, tbl_row->t_bucket, req_ws);
+                        }
+                    }
+                }
+            }
+
+            // 2) Deterministic fallback to static_lt_heur_idx(M, N, K) if table misses or declines.
+            if (!E.use_lt && ok && target_hi >= 0) {
+                ok = (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS);
+                uint64_t ws_lim = (uint64_t)ws_bytes;
+                if (ok) ok = (hipblasLtMatmulPreferenceSetAttribute(
+                    pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim)) == HIPBLAS_STATUS_SUCCESS);
+
+                constexpr int kReq = 16;
+                hipblasLtMatmulHeuristicResult_t heur[kReq];
+                int found = 0;
+                if (ok && hipblasLtMatmulAlgoGetHeuristic(h, desc, layA, layB, layC, layC,
+                                                          pref, kReq, heur, &found) == HIPBLAS_STATUS_SUCCESS &&
+                    target_hi < found && heur[target_hi].state == HIPBLAS_STATUS_SUCCESS &&
+                    heur[target_hi].workspaceSize <= ws_bytes) {
+                    E.use_lt = true;
+                    E.desc = desc; E.layA = layA; E.layB = layB; E.layC = layC;
+                    E.algo = heur[target_hi].algo;
+                    desc = nullptr; layA = nullptr; layB = nullptr; layC = nullptr;
+                    if (std::getenv("GX_PF_LT_LOG") != nullptr) {
+                        std::printf("  [pf-lt dev=%d] (%5d,%4d,%5d): deterministic LT[%d/%d]\n",
+                                    dev, M, N, K, target_hi, found);
+                    }
                 }
             }
             if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);

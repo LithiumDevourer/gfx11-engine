@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.3.0` as released under MIT.
+Public-facing guide for coding agents working on `gfx11-engine`: build targets, preflight checks, verification gates, invariants, and known dead ends. All facts below describe `v0.6.0` as released under MIT.
 
 ## 1. Repo map and build targets
 
@@ -24,6 +24,7 @@ The engine is one translation unit per model/topology target. Build with `./tool
 | `GX_BUILD_TARGET` | Compile-time spec | Public binary (compat symlink) |
 |---|---|---|
 | unset / `qfn` / `gfx11-qfn-tp2` | `QfnSpec` (QFN, `TP=2`) | `build/gfx11-qfn-tp2` (`build/test_tp2_fast`) |
+| `qfn_tp1` / `gfx11-qfn-tp1` | `Qfn_TP1_Spec` (QFN, `TP=1`) | `build/gfx11-qfn-tp1` (`build/test_qfn_tp1`) |
 | `q4_35b_tp2` / `gfx11-35b-tp2` | `Qwen4_35B_TP2_Spec` | `build/gfx11-35b-tp2` (`build/test_q4_35b_tp2`) |
 | `q4_35b_tp1` / `gfx11-35b-tp1` | `Qwen4_35B_TP1_Spec` | `build/gfx11-35b-tp1` (`build/test_q4_35b_tp1`) |
 
@@ -106,7 +107,7 @@ Every change must pass all of the following on the target hardware before it is 
    python3 tools/readelf_desc.py build/gfx11-35b-tp2  > /tmp/readelf_35b_tp2.txt
    python3 tools/readelf_desc.py build/gfx11-35b-tp1  > /tmp/readelf_35b_tp1.txt
    ```
-   Compare the `spill` column per kernel against the pre-change build. The recorded `v0.3.0` baseline is **`SPILL_SUM == 82`** on each of the three binaries, with `0` new spills and `0` spills on newly added kernels. Do not raise the baseline.
+   Compare the `spill` column per kernel against the pre-change build. The recorded `v0.6.0` baseline is **`SPILL_SUM == 82`** on each of the four Qwen4/QFN binaries (`audit_tu_split.py` PASS), with `0` new spills and `0` spills on newly added kernels. Do not raise the baseline.
 
 4. **Non-AVX-512 host audit — zero stray AVX-512 instructions**
    Run an `objdump -d -C` scan over each binary and require every `%zmm`/mask-register/EVEX instruction outside the `gx::cpumoe::*avx512*` symbols to be absent:
@@ -130,7 +131,7 @@ Every change must pass all of the following on the target hardware before it is 
        if bad_syms: sys.exit(1)
    PY
    ```
-   The `v0.3.0` baseline is `STRAY_NON_AVX512_SYMS == 0` on all three binaries (17 AVX-512 symbols).
+   The `v0.6.0` baseline is `STRAY_NON_AVX512_SYMS == 0` on all production binaries.
 
 5. **GCVM delta — zero new lines**
    Capture `dmesg | grep -i gcvm` before and after each test session and diff the exact lines (counts alone are not enough; the ring buffer can evict old lines). Any new `GCVM` / `amdgpu` fault means stop, revert, and report.
@@ -189,4 +190,4 @@ These were measured and rejected on RDNA3; re-testing them without new evidence 
 
 ## 6. Benchmarks and claims
 
-Follow [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The `v0.3.0` dataset (228 new recorded rows + carried-forward `v0.2.0`/`v0.2.1` untouched-subsystem rows) passed fixed-seed DICE parity, `0` `io_err`, `0` `dup_writes`, `0` new `dmesg gcvm`, `SPILL_SUM == 82`, and `STRAY_NON_AVX512_SYMS == 0`. Do not invent numbers. Competitor throughput on identical hardware is not yet measured; those cells remain `[TBD]`, while competitor host RAM / VRAM is measured in Suite G (`Strata-rdna3`, `Carnelian`, `Pyroclast 0.6.3`). Any change that intends to alter a published number needs pre/post raw logs, `MAXRSS`, peak VRAM, and the exact CLI command. Comparisons must run on identical hardware, identical model files, and identical sampling settings against the same competitor builds (`Carnelian`, `Strata-rdna3`, `Pyroclast`, `Crimson`, `llama.cpp` ROCm/Vulkan).
+Follow [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The `v0.6.0` dataset (162 new unique rows + carried-forward `v0.3.0` baseline rows) passed 17/17 zero-env selftests, fixed-seed DICE parity (`DIFF=0`), `0` `io_err`, `0` `dup_writes`, `0` new `dmesg gcvm`, `SPILL_SUM == 82`, and `STRAY_NON_AVX512_SYMS == 0`. Do not invent numbers. Any change that intends to alter a published number needs pre/post raw logs, `MAXRSS`/`VmHWM`, peak VRAM, and the exact CLI command.

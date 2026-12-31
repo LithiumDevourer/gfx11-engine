@@ -28,6 +28,9 @@ constexpr uint32_t kT_IQ2_S = 22;
 constexpr int iq_block_elems(uint32_t type) {
     switch (type) {
         case kT_IQ4_NL: return 32;
+        case kT_IQ2_XXS: return 256;
+        case kT_IQ2_XS: return 256;
+        case kT_IQ1_S: return 256;
         case kT_IQ3_XXS: return 256;
         case kT_IQ3_S: return 256;
         case kT_IQ2_S: return 256;
@@ -37,6 +40,9 @@ constexpr int iq_block_elems(uint32_t type) {
 constexpr int iq_block_bytes(uint32_t type) {
     switch (type) {
         case kT_IQ4_NL: return 18;
+        case kT_IQ2_XXS: return 66;
+        case kT_IQ2_XS: return 74;
+        case kT_IQ1_S: return 50;
         case kT_IQ3_XXS: return 98;
         case kT_IQ3_S: return 110;
         case kT_IQ2_S: return 82;
@@ -137,11 +143,73 @@ inline void iq3xxs_decode_block(const BlockIQ3_XXS& b, float* y) {
     }
 }
 
+inline void iq2xxs_decode_block(const uint8_t* blk, float* y) {
+    const float d = f16_to_f32(u16_load(blk));
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint32_t aux0 = u32_load(blk + 2 + 8 * ib);
+        const uint32_t aux1 = u32_load(blk + 6 + 8 * ib);
+        const float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+            const uint8_t sg = iq::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            float* out = y + 32 * ib + 8 * l;
+            for (int j = 0; j < 8; ++j) {
+                const float w = (float)(int)((g >> (8 * j)) & 0xFFull);
+                out[j] = db * w * ((sg & (1u << j)) ? -1.0f : 1.0f);
+            }
+        }
+    }
+}
+
+inline void iq2xs_decode_block(const uint8_t* blk, float* y) {
+    const float d = f16_to_f32(u16_load(blk));
+    const uint8_t* sc = blk + 66;
+    for (int ib = 0; ib < 8; ++ib) {
+        const float db0 = d * (0.5f + (float)(sc[ib] & 0xFu)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(sc[ib] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const float dl = (l < 2) ? db0 : db1;
+            const uint16_t q16 = u16_load(blk + 2 + 2 * (4 * ib + l));
+            const uint64_t g = iq::iq2xs_grid[q16 & 511u];
+            const uint8_t sg = iq::ksigns_iq2xs[q16 >> 9];
+            float* out = y + 32 * ib + 8 * l;
+            for (int j = 0; j < 8; ++j) {
+                const float w = (float)(int)((g >> (8 * j)) & 0xFFull);
+                out[j] = dl * w * ((sg & (1u << j)) ? -1.0f : 1.0f);
+            }
+        }
+    }
+}
+
+inline void iq1s_decode_block(const uint8_t* blk, float* y) {
+    const float d = f16_to_f32(u16_load(blk));
+    const uint8_t* qs = blk + 2;
+    const uint8_t* qh = blk + 34;
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint16_t qhi = u16_load(qh + 2 * ib);
+        const float dl = d * (float)(2u * ((qhi >> 12) & 7u) + 1u);
+        const float delta = (qhi & 0x8000u) ? -0.125f : 0.125f;
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t gi = (uint32_t)qs[4 * ib + l] | (((uint32_t)(qhi >> (3 * l)) & 7u) << 8);
+            const uint16_t g16 = iq::iq1s_grid16[gi & 2047u];
+            float* out = y + 32 * ib + 8 * l;
+            for (int j = 0; j < 8; ++j) {
+                const int gv = (int)((g16 >> (2 * j)) & 3u) - 1;
+                out[j] = dl * ((float)gv + delta);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------- whole rows
 // Decode `cols` values of one row (cols must be a multiple of the type's block size).
 inline void iq_row_decode(const void* src, uint32_t type, int64_t cols, float* y) {
     const int be = iq_block_elems(type);
     const int bb = iq_block_bytes(type);
+    if (be == 0 || bb == 0) {
+        (void)dequant_row(type, src, y, cols);
+        return;
+    }
     const int64_t nb = cols / be;
     const uint8_t* p = (const uint8_t*)src;
     for (int64_t i = 0; i < nb; ++i) {
@@ -149,6 +217,9 @@ inline void iq_row_decode(const void* src, uint32_t type, int64_t cols, float* y
         float* out = y + i * (int64_t)be;
         switch (type) {
             case kT_IQ4_NL: iq4nl_decode_block(*(const BlockIQ4_NL*)blk, out); break;
+            case kT_IQ2_XXS: iq2xxs_decode_block(blk, out); break;
+            case kT_IQ2_XS: iq2xs_decode_block(blk, out); break;
+            case kT_IQ1_S: iq1s_decode_block(blk, out); break;
             case kT_IQ2_S: iq2s_decode_block(*(const BlockIQ2_S*)blk, out); break;
             case kT_IQ3_S: iq3s_decode_block(*(const BlockIQ3_S*)blk, out); break;
             case kT_IQ3_XXS: iq3xxs_decode_block(*(const BlockIQ3_XXS*)blk, out); break;

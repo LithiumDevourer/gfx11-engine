@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "common/model_spec.hpp"
 #include "common/quant_all.hpp"
 #include "kernels/gemv_i8soa_sdot4.hip"
 #include "kernels/kacq_s50.cuh"
@@ -90,8 +91,17 @@ GX_HD inline size_t q5k_exact_bytes(int64_t M, int64_t K) {
     return compact_codes_bytes(M, K) + q5k_qh_bytes(M, K) + q5k_scm_bytes(M, K) +
            4u * (size_t)M * (size_t)(K >> 8);
 }
+// Q4KSoA (dm16 == 12): 100% weight-lossless Q4_K compact SoA = Q5KSoA without qh!
+// Layout: ql[M][K/2] + u16 scm[M*K/32] + half2 ddmin[M*K/256] = 148 B / 256 = 0.578125 B/w (-23% vs N4SoA!).
+GX_HD inline size_t q4k_exact_bytes(int64_t M, int64_t K) {
+    return compact_codes_bytes(M, K) + q5k_scm_bytes(M, K) +
+           4u * (size_t)M * (size_t)(K >> 8);
+}
 GX_HD inline size_t q50_exact_bytes(int64_t M, int64_t K) {
     return compact_codes_bytes(M, K) + q5k_qh_bytes(M, K) + 2u * (size_t)M * (size_t)(K >> 5);
+}
+GX_HD inline size_t nvfp4_dm11_exact_bytes(int64_t M, int64_t K) {
+    return compact_codes_bytes(M, K) + 16u + (size_t)M * (size_t)(K >> 4);
 }
 GX_HD inline size_t q6ksoa_qh_bytes(int64_t M, int64_t K) {
     return cmp_align256(8u * (size_t)M * (size_t)(K >> 5));
@@ -125,10 +135,21 @@ __device__ __forceinline__ uint16_t cmp_ld_nt_u16(const uint16_t* p) {
     return __builtin_nontemporal_load(p);
 }
 
+inline bool q4ksoa_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("GX_Q4KSOA");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 inline bool compact_type_ok(uint32_t type) {
     if (type == gx::kT_Q8_0 && q8h16_enabled()) return true;
+#if GX_ACTIVE_IS_GLIMMER15
+    if (type == gx::kT_Q4_K && q4ksoa_enabled()) return true;
+#endif
     if (type == gx::kT_IQ4_XS || type == gx::kT_IQ4_NL || type == gx::kT_Q5_K ||
-        type == gx::kT_Q6_K)
+        type == gx::kT_Q6_K || type == gx::kT_NVFP4)
         return true;
     if ((gx::s4_mask() & 1) && (type == gx::kT_Q3_K || type == gx::kT_Q5_0)) return true;
     return false;
@@ -355,6 +376,44 @@ __device__ __forceinline__ float compact_row_dot_32(int dm16, const void* __rest
             const float m1 = dd.y * (float)(scm >> 8);
             acc = fmaf(d1 * bk.d, (float)a, acc) - m1 * (bk.d * (bk.sy0 + bk.sy1));
         }
+    } else if (dm16 == 12) {
+        // Exact Q4KSoA (148 B / 256): NT-streamed ql[M][K/2] + L1/L2-cached u16 scm[M*nb] + half2 ddmin[M*nsb]
+        const uint16_t* scm_row = (const uint16_t*)Wdm + row * nb;
+        const uint32_t* dd_row =
+            (const uint32_t*)((const uint8_t*)Wdm + q5k_scm_bytes(M, K)) + row * nsb;
+        auto q4k_step = [&](const uint4& v, int64_t bi) {
+            const uint16_t scm = scm_row[bi];
+            const BlockQ8_1& bk = bq[bi];
+            const uint4 qx0 = *(const uint4*)(bk.qs + 0);
+            const uint4 qx1 = *(const uint4*)(bk.qs + 16);
+            int a = sdot4((int)(v.x & 0x0f0f0f0fu), (int)qx0.x, 0);
+            a = sdot4((int)(v.y & 0x0f0f0f0fu), (int)qx0.y, a);
+            a = sdot4((int)(v.z & 0x0f0f0f0fu), (int)qx0.z, a);
+            a = sdot4((int)(v.w & 0x0f0f0f0fu), (int)qx0.w, a);
+            a = sdot4((int)((v.x >> 4) & 0x0f0f0f0fu), (int)qx1.x, a);
+            a = sdot4((int)((v.y >> 4) & 0x0f0f0f0fu), (int)qx1.y, a);
+            a = sdot4((int)((v.z >> 4) & 0x0f0f0f0fu), (int)qx1.z, a);
+            a = sdot4((int)((v.w >> 4) & 0x0f0f0f0fu), (int)qx1.w, a);
+            const float2 dd = cmp_h22f2(dd_row[bi >> 3]);
+            const float d1 = dd.x * (float)(scm & 0xFFu);
+            const float m1 = dd.y * (float)(scm >> 8);
+            const float t = fmaf(d1 * bk.d, (float)a, acc);
+            acc = fmaf(-m1, bk.d * (bk.sy0 + bk.sy1), t);
+        };
+        int64_t b = lane;
+        for (; b + 96 < nb; b += 128) {
+            const uint4 v0 = cmp_ld_nt_u4(wrow + ((b +  0) << 4));
+            const uint4 v1 = cmp_ld_nt_u4(wrow + ((b + 32) << 4));
+            const uint4 v2 = cmp_ld_nt_u4(wrow + ((b + 64) << 4));
+            const uint4 v3 = cmp_ld_nt_u4(wrow + ((b + 96) << 4));
+            q4k_step(v0, b +  0);
+            q4k_step(v1, b + 32);
+            q4k_step(v2, b + 64);
+            q4k_step(v3, b + 96);
+        }
+        for (; b < nb; b += 32) {
+            q4k_step(cmp_ld_nt_u4(wrow + (b << 4)), b);
+        }
     } else if (dm16 == 9) {
         // Exact Q5_0: ql + u32 qh[M*nb] + native f16 d[M*nb]
         const uint32_t* qh_row = (const uint32_t*)Wdm + row * nb;
@@ -538,6 +597,7 @@ static inline void gemv_sdot4_l1(const void* Wq, const void* Wdm, int dm16,
         case 8: k_gemv_sdot4_l1<8><<<blocks, 256, 0, s>>>(Wq, Wdm, bq, y, M, K, accum); break;
         case 9: k_gemv_sdot4_l1<9><<<blocks, 256, 0, s>>>(Wq, Wdm, bq, y, M, K, accum); break;
         case 10: k_gemv_sdot4_l1<10><<<blocks, 256, 0, s>>>(Wq, Wdm, bq, y, M, K, accum); break;
+        case 12: k_gemv_sdot4_l1<12><<<blocks, 256, 0, s>>>(Wq, Wdm, bq, y, M, K, accum); break;
         default: break;
     }
 }
@@ -562,6 +622,8 @@ static inline void gemv_compact_f32(const void* Wq, const void* Wdm, int dm16,
         k_gemv_compact_f32<9><<<blocks, 256, smem, s>>>(Wq, Wdm, x, y, M, K, accum, coop);
     else if (dm16 == 10)
         k_gemv_compact_f32<10><<<blocks, 256, smem, s>>>(Wq, Wdm, x, y, M, K, accum, coop);
+    else if (dm16 == 12)
+        k_gemv_compact_f32<12><<<blocks, 256, smem, s>>>(Wq, Wdm, x, y, M, K, accum, coop);
 }
 
 // ------------------------------------------------------------------ f32 dequantizer for chunked prefill
@@ -614,6 +676,12 @@ __global__ void k_deq_compact_f32(const void* __restrict__ Wq, const void* __res
         const float2 dd = cmp_h22f2(ddu);
         const int hi = ((qh >> ((lane & 3) * 8 + (lane >> 2))) & 1u) ? 16 : 0;
         val = (dd.x * (float)(scm & 0xFFu)) * (float)(q4 + hi) - (dd.y * (float)(scm >> 8));
+    } else if constexpr (DM16 == 12) {
+        const uint16_t scm = ((const uint16_t*)Wdm)[row * nb + b];
+        const uint32_t ddu =
+            ((const uint32_t*)((const uint8_t*)Wdm + q5k_scm_bytes(M, K)))[row * nsb + (b >> 3)];
+        const float2 dd = cmp_h22f2(ddu);
+        val = (dd.x * (float)(scm & 0xFFu)) * (float)q4 - (dd.y * (float)(scm >> 8));
     } else if constexpr (DM16 == 9) {
         const uint32_t qh = ((const uint32_t*)Wdm)[row * nb + b];
         const uint16_t dh =
@@ -690,6 +758,12 @@ __global__ void k_deq_compact_f16(const void* __restrict__ Wq, const void* __res
         const float2 dd = cmp_h22f2(ddu);
         const int hi = ((qh >> ((lane & 3) * 8 + (lane >> 2))) & 1u) ? 16 : 0;
         val = (dd.x * (float)(scm & 0xFFu)) * (float)(q4 + hi) - (dd.y * (float)(scm >> 8));
+    } else if constexpr (DM16 == 12) {
+        const uint16_t scm = ((const uint16_t*)Wdm)[row * nb + b];
+        const uint32_t ddu =
+            ((const uint32_t*)((const uint8_t*)Wdm + q5k_scm_bytes(M, K)))[row * nsb + (b >> 3)];
+        const float2 dd = cmp_h22f2(ddu);
+        val = (dd.x * (float)(scm & 0xFFu)) * (float)q4 - (dd.y * (float)(scm >> 8));
     } else if constexpr (DM16 == 9) {
         const uint32_t qh = ((const uint32_t*)Wdm)[row * nb + b];
         const uint16_t dh =
@@ -812,6 +886,19 @@ k_s505_deq_compact_f16_v8(const void* __restrict__ Wq, const void* __restrict__ 
             const int hi = ((qh >> ((lane & 3) * 8 + (lane >> 2))) & 1u) ? 16 : 0;
             h_out[j] = __half_as_ushort(__float2half_rn(d1 * (float)(q4 + hi) - m1));
         }
+    } else if constexpr (DM16 == 12) {
+        const uint16_t scm = reinterpret_cast<const uint16_t*>(Wdm)[blk_idx];
+        const uint32_t ddu = reinterpret_cast<const uint32_t*>(
+            (const uint8_t*)Wdm + q5k_scm_bytes(M, K))[row * nsb + (b >> 3)];
+        const float2 dd = cmp_h22f2(ddu);
+        const float d1 = dd.x * (float)(scm & 0xFFu);
+        const float m1 = dd.y * (float)(scm >> 8);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t wb = ((j < 4 ? w0 : w1) >> ((j & 3) * 8)) & 0xFFu;
+            const int q4 = hi_half ? (int)(wb >> 4) : (int)(wb & 0x0Fu);
+            h_out[j] = __half_as_ushort(__float2half_rn(d1 * (float)q4 - m1));
+        }
     }
     uint4 out_v;
     out_v.x = (uint32_t)h_out[0] | ((uint32_t)h_out[1] << 16);
@@ -828,12 +915,13 @@ static inline void dequant_compact_f16(const void* Wq, const void* Wdm, int dm16
         return !(e && e[0] == '0');
     }();
     if (use_v8 && (K & 255) == 0 && M > 0 && M <= 65535 &&
-        (dm16 == 4 || dm16 == 5 || dm16 == 6 || dm16 == 8)) {
+        (dm16 == 4 || dm16 == 5 || dm16 == 6 || dm16 == 8 || dm16 == 12)) {
         const dim3 grd((unsigned)(((K >> 5) + 63) / 64), (unsigned)M);
-        if (dm16 == 4)      k_s505_deq_compact_f16_v8<4><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
-        else if (dm16 == 5) k_s505_deq_compact_f16_v8<5><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
-        else if (dm16 == 6) k_s505_deq_compact_f16_v8<6><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
-        else                k_s505_deq_compact_f16_v8<8><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
+        if (dm16 == 4)       k_s505_deq_compact_f16_v8<4><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
+        else if (dm16 == 5)  k_s505_deq_compact_f16_v8<5><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
+        else if (dm16 == 6)  k_s505_deq_compact_f16_v8<6><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
+        else if (dm16 == 12) k_s505_deq_compact_f16_v8<12><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
+        else                 k_s505_deq_compact_f16_v8<8><<<grd, 256, 0, s>>>(Wq, Wdm, dst, M, K);
         return;
     }
     const int64_t tot_blks = M * (K >> 5);
@@ -852,6 +940,8 @@ static inline void dequant_compact_f16(const void* Wq, const void* Wdm, int dm16
         k_deq_compact_f16<9><<<blocks, 256, 0, s>>>(Wq, Wdm, dst, M, K);
     else if (dm16 == 10)
         k_deq_compact_f16<10><<<blocks, 256, 0, s>>>(Wq, Wdm, dst, M, K);
+    else if (dm16 == 12)
+        k_deq_compact_f16<12><<<blocks, 256, 0, s>>>(Wq, Wdm, dst, M, K);
 }
 
 static inline void dequant_compact_f32(const void* Wq, const void* Wdm, int dm16, float* dst,
@@ -872,6 +962,8 @@ static inline void dequant_compact_f32(const void* Wq, const void* Wdm, int dm16
         k_deq_compact_f32<9><<<blocks, 256, 0, s>>>(Wq, Wdm, dst, M, K);
     else if (dm16 == 10)
         k_deq_compact_f32<10><<<blocks, 256, 0, s>>>(Wq, Wdm, dst, M, K);
+    else if (dm16 == 12)
+        k_deq_compact_f32<12><<<blocks, 256, 0, s>>>(Wq, Wdm, dst, M, K);
 }
 
 // ------------------------------------------------------------------ Host lossless packers
@@ -978,6 +1070,49 @@ inline bool compact_repack(const uint8_t* src, uint32_t type, int64_t ne0, int64
             }
         }
         *out_dm = 8;
+        return true;
+    }
+
+    if (type == gx::kT_Q4_K) {
+        if ((ne0 % 256) != 0) return false;
+        const int64_t nsb = ne0 >> 8;
+        const size_t scm_b = q5k_scm_bytes(nrows, ne0);
+        out.assign(q4k_exact_bytes(nrows, ne0), 0);
+        uint8_t* ql_out = out.data();
+        uint16_t* scm_out = (uint16_t*)(out.data() + cb);
+        uint32_t* dd_out = (uint32_t*)(out.data() + cb + scm_b);
+        for (int64_t r = 0; r < nrows; ++r) {
+            const uint8_t* row = src + (size_t)r * (size_t)rb;
+            uint8_t* ql_r = ql_out + (size_t)r * (size_t)(ne0 >> 1);
+            uint16_t* scm_r = scm_out + (size_t)r * (size_t)nb;
+            uint32_t* dd_r = dd_out + (size_t)r * (size_t)nsb;
+            for (int64_t sb = 0; sb < nsb; ++sb) {
+                const uint8_t* blk = row + (size_t)sb * 144u;
+                dd_r[sb] = gx::u32_load(blk);  // exact native half2 {d, dmin}
+                const uint8_t* sc12 = blk + 4;
+                const uint8_t* ql_bptr = blk + 16;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int64_t b = sb * 8 + ib;
+                    const int j64 = ib >> 1;
+                    const int sub = ib & 1;
+                    uint8_t sc = 0, m = 0;
+                    gx::get_scale_min_k4(ib, sc12, &sc, &m);
+                    uint8_t* dst_ql = ql_r + (size_t)b * 16u;
+                    const uint8_t* qs32 = ql_bptr + j64 * 32;
+                    if (sub == 0) {
+                        for (int j = 0; j < 16; ++j) {
+                            dst_ql[j] = (uint8_t)((qs32[j] & 0x0Fu) | ((qs32[j + 16] & 0x0Fu) << 4));
+                        }
+                    } else {
+                        for (int j = 0; j < 16; ++j) {
+                            dst_ql[j] = (uint8_t)((qs32[j] >> 4) | (qs32[j + 16] & 0xF0u));
+                        }
+                    }
+                    scm_r[b] = (uint16_t)sc | ((uint16_t)m << 8);
+                }
+            }
+        }
+        *out_dm = 12;
         return true;
     }
 
@@ -1154,7 +1289,55 @@ inline bool compact_repack(const uint8_t* src, uint32_t type, int64_t ne0, int64
         return true;
     }
 
+    if (type == gx::kT_NVFP4) {
+        if ((ne0 % 64) != 0) return false;
+        out.assign(nvfp4_dm11_exact_bytes(nrows, ne0), 0);
+        uint8_t* ql_out = out.data();
+        uint8_t* dm_out = out.data() + cb;
+        // 16-byte header: float half_tensor_scale (caller may update via nvfp4_dm11_set_tensor_scale).
+        const float half_sc = 0.5f;
+        std::memcpy(dm_out, &half_sc, 4);
+        uint8_t* sc_out = dm_out + 16;
+        const int64_t nb64 = ne0 >> 6;
+        for (int64_t r = 0; r < nrows; ++r) {
+            const uint8_t* row = src + (size_t)r * (size_t)rb;
+            uint8_t* ql_r = ql_out + (size_t)r * (size_t)(ne0 >> 1);
+            uint8_t* sc_r = sc_out + (size_t)r * (size_t)(ne0 >> 4);
+            for (int64_t b64 = 0; b64 < nb64; ++b64) {
+                const uint8_t* blk = row + (size_t)b64 * 36u;  // BlockNVFP4: d[4] + qs[32]
+                for (int h = 0; h < 2; ++h) {
+                    const int s0 = h * 2 + 0;
+                    const int s1 = h * 2 + 1;
+                    sc_r[b64 * 4 + s0] = blk[s0];
+                    sc_r[b64 * 4 + s1] = blk[s1];
+                    const uint8_t* q0 = blk + 4 + s0 * 8;
+                    const uint8_t* q1 = blk + 4 + s1 * 8;
+                    uint8_t* dst16 = ql_r + (size_t)(b64 * 2 + h) * 16u;
+                    // Pack 32-elem block: byte j in 0..15 has lo=elem[j] (sub s0), hi=elem[j+16] (sub s1).
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t a_lo = q0[j] & 0x0Fu;
+                        const uint8_t a_hi = q0[j] >> 4;
+                        const uint8_t b_lo = q1[j] & 0x0Fu;
+                        const uint8_t b_hi = q1[j] >> 4;
+                        dst16[j]     = (uint8_t)(a_lo | (b_lo << 4));
+                        dst16[j + 8] = (uint8_t)(a_hi | (b_hi << 4));
+                    }
+                }
+            }
+        }
+        *out_dm = 11;
+        return true;
+    }
+
     return false;
+}
+
+inline void nvfp4_dm11_set_tensor_scale(std::vector<uint8_t>& blob, int64_t nrows, int64_t ne0,
+                                        float tensor_scale) {
+    const size_t cb = compact_codes_bytes(nrows, ne0);
+    if (blob.size() < cb + 16u) return;
+    const float half_sc = 0.5f * tensor_scale;
+    std::memcpy(blob.data() + cb, &half_sc, 4);
 }
 
 

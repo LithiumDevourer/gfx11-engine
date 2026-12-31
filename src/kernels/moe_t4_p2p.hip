@@ -51,15 +51,19 @@ namespace gx {
 namespace nvmemoe {
 
 #if !defined(GX_T4_HOST_UNIT)
-static constexpr int kT4Embd    = gx::ActiveSpec::kEmbd;
-static constexpr int kT4Ffn     = gx::ActiveSpec::kFfn;
-static constexpr int kT4TopK    = gx::ActiveSpec::kTopK;
-static constexpr int kT4MaxT    = (kT4Embd <= 2048) ? 16 : 8;
+static constexpr int kT4Layers   = gx::ActiveSpec::kMoeLayers;
+static constexpr int kT4NExperts = gx::ActiveSpec::kNExperts;
+static constexpr int kT4Embd     = gx::ActiveSpec::kMoeInputDim;
+static constexpr int kT4Ffn      = gx::ActiveSpec::kFfn;
+static constexpr int kT4TopK     = gx::ActiveSpec::kTopK;
+static constexpr int kT4MaxT     = 16;
 #else
-static constexpr int kT4Embd    = 2560;
-static constexpr int kT4Ffn     = 640;
-static constexpr int kT4TopK    = 10;
-static constexpr int kT4MaxT    = 8;
+static constexpr int kT4Layers   = 48;
+static constexpr int kT4NExperts = 512;
+static constexpr int kT4Embd     = 2560;
+static constexpr int kT4Ffn      = 640;
+static constexpr int kT4TopK     = 10;
+static constexpr int kT4MaxT     = 8;
 #endif
 static constexpr int kMaxT4Slots     = 32;
 static constexpr int kMaxT4VramSlots = 64;
@@ -1102,8 +1106,8 @@ static inline void dot_row_t4_exact(const uint8_t* __restrict__ row, int K, uint
 // opt-out, =1 force-on).
 struct DraftExpertController {
     double   t4_frac      = 0.0;
-    int      n_layers     = 48;
-    int      n_experts    = 512;
+    int      n_layers     = kT4Layers;
+    int      n_experts    = kT4NExperts;
     int      top_k        = kT4TopK;
     uint64_t expert_bytes = 0ull;
     uint32_t quant_type   = 12u;

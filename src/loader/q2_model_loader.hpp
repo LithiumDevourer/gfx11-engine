@@ -34,6 +34,7 @@
 
 #include "common/quant_all.hpp"
 #include "common/ple_cache.hpp"
+#include "kernels/nemochonk_spec.hpp"
 #include "loader/gguf_pack.hpp"
 
 namespace gx {
@@ -80,7 +81,12 @@ public:
                 err = "data_offset past end of file: " + path;
                 return false;
             }
+            skipped_vision_tensors_ = 0;
             for (const GgufTensor& t : gguf_.tensors) {
+                if (gx::nemochonk::is_vision_or_skip_tensor(t.name)) {
+                    ++skipped_vision_tensors_;
+                    continue;
+                }
                 if (data_off_ + t.offset + t.bytes > bytes_) {
                     err = "tensor past end of file: " + t.name + " in " + path;
                     return false;
@@ -103,6 +109,7 @@ public:
     const uint8_t* base() const { return base_; }
     int fd() const { return fd_; }
     const std::string& path() const { return path_; }
+    size_t skipped_vision_tensors() const { return skipped_vision_tensors_; }
 
     /// Tensor body pointer (nullptr when the tensor is absent).
     const uint8_t* data(const char* name) const {
@@ -121,6 +128,7 @@ private:
     uint64_t bytes_ = 0;
     uint64_t data_off_ = 0;
     const uint8_t* base_ = nullptr;
+    size_t skipped_vision_tensors_ = 0;
     GgufFile gguf_;
 };
 

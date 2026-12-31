@@ -57,6 +57,17 @@ static void fill_quant_bytes(std::vector<uint8_t>& buf, int type, int nrows, int
     else if (type == 12 || type == 13) { df = 0.0005f; mf = 0.0002f; } // Q4_K / Q5_K
     else if (type == 8) { df = 0.0005f; }   // Q8_0: d * qs[-128..127]
     else if (type == 20 || type == 23) { df = 0.0005f; } // IQ4_NL / IQ4_XS
+    else if (type == 39) {
+        // MXFP4: 1B UE8M0 exponent + 16B nibbles (17 B / 32 weights, 17 % 4 == 1).
+        for (int r = 0; r < nrows; ++r) {
+            uint8_t* row = buf.data() + (size_t)r * rb;
+            for (size_t b = 0; b < nblk_row; ++b) {
+                uint8_t* blk = row + b * (size_t)bb;
+                blk[0] = (uint8_t)(119u + (xorshift32(rng) & 3u));  // 0.5 * 2^(-8..-5)
+            }
+        }
+        return;
+    }
 
     const uint16_t d_pos = f32_to_f16(df);
     const uint16_t m_pos = f32_to_f16(mf);
@@ -94,6 +105,19 @@ static float ref_dot_row(const uint8_t* row, int K, int type, const float* x) {
 }
 
 static inline float silu_ref(float x) { return x / (1.0f + std::exp(-x)); }
+static inline float relu2_clamp_ref(float x, float clamp) {
+    if (x <= 0.0f) return 0.0f;
+    const float c = (clamp > 0.0f) ? (clamp * std::tanh(x / clamp)) : x;
+    return (c > 0.0f) ? (c * c) : 0.0f;
+}
+static inline float swiglu_clamp_ref(float g, float u, float lim) {
+    if (lim > 0.0f) {
+        if (g > lim) g = lim;
+        if (u < -lim) u = -lim;
+        else if (u > lim) u = lim;
+    }
+    return silu_ref(g) * u;
+}
 
 struct CuSym {
     int  (*init)(int, uint64_t, const GxCuModelDesc*) = nullptr;
@@ -194,7 +218,7 @@ int main(int argc, char** argv) {
 
     const int embd = 2560;
     const int moe_inter = 640;
-    GxCuModelDesc desc{48, embd, moe_inter, 10, 16};
+    GxCuModelDesc desc{48, embd, moe_inter, 10, 16, GX_CU_ACT_SWIGLU, 0.0f};
     if (cu.init(dev_id, 2ull * 1024ull * 1024ull * 1024ull, &desc) != 0) {
         std::fprintf(stderr, "FAIL: gx_cu_init(dev=%d): %s\n", dev_id, cu.last_error());
         return 1;
@@ -394,6 +418,201 @@ int main(int argc, char** argv) {
     run_bw_suite(cu, "IQ3_S/IQ4_NL", 21, 20, embd, moe_inter, x_in, rng);
     run_bw_suite(cu, "Q4_K/Q5_1",    12, 7,  embd, moe_inter, x_in, rng);
     cu.shutdown();
+
+    // 2b. Wave N1 (GX_CU_API_VERSION=3): NemoChonk MXFP4 (type=39, embd=768, inter=4096, rbu=408, rbd=2176,
+    //     act_kind=1 non-gated relu2_clamp=16.0f, gate_raw=nullptr) parity + 0-ULP T=1==T=8 + BW!
+    {
+        const int nc_embd = 768;
+        const int nc_inter = 4096;
+        const int rbu = (nc_embd / 32) * 17;   // 408 B
+        const int rbd = (nc_inter / 32) * 17;  // 2176 B
+        GxCuModelDesc nc_desc{40, nc_embd, nc_inter, 10, 16, GX_CU_ACT_RELU2_CLAMP, 16.0f};
+        if (cu.init(dev_id, 2ull * 1024ull * 1024ull * 1024ull, &nc_desc) != 0) {
+            std::fprintf(stderr, "FAIL: NemoChonk MXFP4 gx_cu_init: %s\n", cu.last_error());
+            return 1;
+        }
+        GxCuStats nst{};
+        cu.query_stats(&nst);
+        if (nst.total_spill_bytes != 0) {
+            std::fprintf(stderr, "FAIL: NemoChonk MXFP4 non-zero spill bytes (%d)\n", nst.total_spill_bytes);
+            cu.shutdown();
+            return 1;
+        }
+        std::vector<float> nx_in(16 * nc_embd);
+        for (float& v : nx_in) v = ((float)(int)(xorshift32(rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+        std::vector<uint8_t> u0, d0, u1, d1, u2, d2;
+        fill_quant_bytes(u0, 39, nc_inter, nc_embd, rng);
+        fill_quant_bytes(d0, 39, nc_embd, nc_inter, rng);
+        fill_quant_bytes(u1, 39, nc_inter, nc_embd, rng);
+        fill_quant_bytes(d1, 39, nc_embd, nc_inter, rng);
+        fill_quant_bytes(u2, 39, nc_inter, nc_embd, rng);
+        fill_quant_bytes(d2, 39, nc_embd, nc_inter, rng);
+        int32_t s0 = -1, s1 = -1, s2 = -1;
+        // Explicitly pass gate_raw == nullptr, gate_b == 0 (33% less VRAM!)
+        if (cu.alloc_slot(0, nullptr, 0, 0, 0, u0.data(), u0.size(), 39, rbu, d0.data(), d0.size(), 39, rbd, &s0) != 0 ||
+            cu.alloc_slot(0, nullptr, 0, 0, 0, u1.data(), u1.size(), 39, rbu, d1.data(), d1.size(), 39, rbd, &s1) != 0 ||
+            cu.alloc_slot(0, nullptr, 0, 0, 0, u2.data(), u2.size(), 39, rbu, d2.data(), d2.size(), 39, rbd, &s2) != 0 ||
+            cu.finalize() != 0) {
+            std::fprintf(stderr, "FAIL: NemoChonk MXFP4 upload: %s\n", cu.last_error());
+            cu.shutdown();
+            return 1;
+        }
+        int nc_fails = 0;
+        for (int T : {1, 8}) {
+            GxCuTask tasks[2]{};
+            tasks[0].cu_slot = s0; tasks[0].tok_mask = (1u << T) - 1u;
+            tasks[1].cu_slot = s1; tasks[1].tok_mask = ((1u << T) - 1u) & 0x5555u;
+            if (tasks[1].tok_mask == 0) tasks[1].tok_mask = 1u;
+            for (int t = 0; t < T; ++t) {
+                tasks[0].weights[t] = 0.35f + 0.01f * t; tasks[0].rank_plus1[t] = 1u;
+                tasks[1].weights[t] = 0.25f + 0.02f * t; tasks[1].rank_plus1[t] = 2u;
+            }
+            std::vector<float> y_cu((size_t)T * nc_embd, 0.0f), y_ref((size_t)T * nc_embd, 0.0f);
+            if (cu.dispatch_sync(0, 0, T, nx_in.data(), nc_embd, tasks, 2, y_cu.data(), nc_embd, 0) != 0) {
+                std::fprintf(stderr, "FAIL: NemoChonk MXFP4 dispatch T=%d: %s\n", T, cu.last_error());
+                cu.shutdown();
+                return 1;
+            }
+            for (int t = 0; t < T; ++t) {
+                const float* xt = nx_in.data() + (size_t)t * nc_embd;
+                for (int u = 0; u < 2; ++u) {
+                    if (!((tasks[u].tok_mask >> t) & 1u)) continue;
+                    const auto& uu = (u == 0) ? u0 : u1;
+                    const auto& dd = (u == 0) ? d0 : d1;
+                    std::vector<float> h((size_t)nc_inter);
+                    for (int r = 0; r < nc_inter; ++r) {
+                        float uv = ref_dot_row(uu.data() + (size_t)r * rbu, nc_embd, 39, xt);
+                        h[(size_t)r] = relu2_clamp_ref(uv, 16.0f);
+                    }
+                    for (int r = 0; r < nc_embd; ++r) {
+                        float dv = ref_dot_row(dd.data() + (size_t)r * rbd, nc_inter, 39, h.data());
+                        y_ref[(size_t)t * nc_embd + r] += tasks[u].weights[t] * dv;
+                    }
+                }
+            }
+            double dot = 0, na = 0, nb = 0, maxabs = 0;
+            int nans = 0;
+            for (size_t i = 0; i < y_cu.size(); ++i) {
+                if (!std::isfinite(y_cu[i])) { ++nans; continue; }
+                double a = y_cu[i], b = y_ref[i];
+                dot += a * b; na += a * a; nb += b * b;
+                double d = std::fabs(a - b);
+                if (d > maxabs) maxabs = d;
+            }
+            double cos_v = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+            const char* dp4a_env = std::getenv("GX_MXFP4_DP4A");
+            const bool dp4a_on = (dp4a_env && dp4a_env[0] == '1');
+            bool ok = dp4a_on ? (nans == 0 && cos_v >= 0.999) : (nans == 0 && cos_v >= 0.999999 && maxabs <= 5e-4);
+            if (!ok) ++nc_fails;
+            std::printf("  [parity] MXFP4/relu2(16) T=%2d  cos=%.9f  maxabs=%.2e  dp4a=%d  %s\n",
+                        T, cos_v, maxabs, dp4a_on ? 1 : 0, ok ? "PASS" : "FAIL");
+        }
+        // Strict 0-ULP T=1 == T=8 permuted ascending rank_plus1 check for MXFP4 non-gated!
+        {
+            const int T8 = 8;
+            const int32_t slots3[3] = {s0, s1, s2};
+            static const uint8_t kPerm[8][3] = {
+                {1, 2, 3}, {3, 1, 2}, {2, 3, 1}, {3, 2, 1},
+                {2, 1, 3}, {1, 3, 2}, {3, 1, 0}, {0, 3, 1}
+            };
+            GxCuTask bt_tasks[3]{};
+            for (int u = 0; u < 3; ++u) {
+                bt_tasks[u].cu_slot = slots3[u];
+                for (int t = 0; t < T8; ++t) {
+                    if (kPerm[t][u] > 0u) {
+                        bt_tasks[u].tok_mask |= (1u << t);
+                        bt_tasks[u].weights[t] = 0.15f + 0.07f * (float)u + 0.013f * (float)t;
+                        bt_tasks[u].rank_plus1[t] = kPerm[t][u];
+                    }
+                }
+            }
+            std::vector<float> y_bt((size_t)T8 * nc_embd, 0.0f);
+            cu.dispatch_sync(0, 0, T8, nx_in.data(), nc_embd, bt_tasks, 3, y_bt.data(), nc_embd, 0);
+            int bit_diffs = 0;
+            for (int t = 0; t < T8; ++t) {
+                GxCuTask t1_tasks[3]{};
+                int n1 = 0;
+                for (uint8_t rk = 1; rk <= 3; ++rk) {
+                    for (int u = 0; u < 3; ++u) {
+                        if (kPerm[t][u] == rk) {
+                            t1_tasks[n1].cu_slot = slots3[u];
+                            t1_tasks[n1].tok_mask = 1u;
+                            t1_tasks[n1].weights[0] = bt_tasks[u].weights[t];
+                            t1_tasks[n1].rank_plus1[0] = rk;
+                            ++n1;
+                        }
+                    }
+                }
+                std::vector<float> y_t1((size_t)nc_embd, 0.0f);
+                cu.dispatch_sync(0, 0, 1, nx_in.data() + (size_t)t * nc_embd, nc_embd, t1_tasks, n1, y_t1.data(), nc_embd, 0);
+                for (int r = 0; r < nc_embd; ++r) {
+                    uint32_t b_bt = 0, b_t1 = 0;
+                    std::memcpy(&b_bt, &y_bt[(size_t)t * nc_embd + (size_t)r], 4);
+                    std::memcpy(&b_t1, &y_t1[(size_t)r], 4);
+                    if (b_bt != b_t1) ++bit_diffs;
+                }
+            }
+            if (bit_diffs != 0) ++nc_fails;
+            std::printf("  [0-ULP t1==bt] MXFP4/relu2(16) T=8 permuted-ranks  bit_diffs=%d  %s\n",
+                        bit_diffs, bit_diffs == 0 ? "PASS" : "FAIL");
+        }
+        cu.shutdown();
+        if (nc_fails > 0) {
+            std::fprintf(stderr, "NEMOCHONK MXFP4 PARITY FAILED (%d cases)\n", nc_fails);
+            return 1;
+        }
+        // Quick act_kind=2 (asymmetric clamped SwiGLU limit=10.0) smoke check (Hy4.1 / DS-V4.1 ready!)
+        GxCuModelDesc c2_desc{40, 768, 512, 16, 16, GX_CU_ACT_SWIGLU_CLAMP, 10.0f};
+        if (cu.init(dev_id, 512ull * 1024ull * 1024ull, &c2_desc) != 0) {
+            std::fprintf(stderr, "FAIL: ClampedSwiGLU gx_cu_init: %s\n", cu.last_error());
+            return 1;
+        }
+        std::vector<uint8_t> cg, cuw, cd;
+        fill_quant_bytes(cg, 39, 512, 768, rng);
+        fill_quant_bytes(cuw, 39, 512, 768, rng);
+        fill_quant_bytes(cd, 39, 768, 512, rng);
+        int32_t cs0 = -1;
+        const int rbg2 = (768 / 32) * 17, rbd2 = (512 / 32) * 17;
+        if (cu.alloc_slot(0, cg.data(), cg.size(), 39, rbg2, cuw.data(), cuw.size(), 39, rbg2,
+                          cd.data(), cd.size(), 39, rbd2, &cs0) != 0 || cu.finalize() != 0) {
+            std::fprintf(stderr, "FAIL: ClampedSwiGLU upload\n");
+            cu.shutdown();
+            return 1;
+        }
+        GxCuTask c2t{};
+        c2t.cu_slot = cs0; c2t.tok_mask = 1u; c2t.weights[0] = 0.5f; c2t.rank_plus1[0] = 1u;
+        std::vector<float> y_c2(768, 0.0f), y_c2ref(768, 0.0f);
+        cu.dispatch_sync(0, 0, 1, nx_in.data(), 768, &c2t, 1, y_c2.data(), 768, 0);
+        std::vector<float> h2(512);
+        for (int r = 0; r < 512; ++r) {
+            float gv = ref_dot_row(cg.data() + (size_t)r * rbg2, 768, 39, nx_in.data());
+            float uv = ref_dot_row(cuw.data() + (size_t)r * rbg2, 768, 39, nx_in.data());
+            h2[(size_t)r] = swiglu_clamp_ref(gv, uv, 10.0f);
+        }
+        double maxabs2 = 0.0, dot2 = 0.0, na2 = 0.0, nb2 = 0.0;
+        int nans2 = 0;
+        for (int r = 0; r < 768; ++r) {
+            y_c2ref[(size_t)r] = 0.5f * ref_dot_row(cd.data() + (size_t)r * rbd2, 512, 39, h2.data());
+            if (!std::isfinite(y_c2[(size_t)r])) { ++nans2; continue; }
+            double a = y_c2[(size_t)r], b = y_c2ref[(size_t)r];
+            dot2 += a * b; na2 += a * a; nb2 += b * b;
+            double d = std::fabs(a - b);
+            if (d > maxabs2) maxabs2 = d;
+        }
+        cu.shutdown();
+        const double cos2 = (na2 > 0 && nb2 > 0) ? dot2 / std::sqrt(na2 * nb2) : 0.0;
+        const char* dp4a_env2 = std::getenv("GX_MXFP4_DP4A");
+        const bool dp4a_on2 = (dp4a_env2 && dp4a_env2[0] == '1');
+        const bool ok2 = dp4a_on2 ? (nans2 == 0 && cos2 >= 0.999 && maxabs2 <= 2e-2)
+                                  : (nans2 == 0 && cos2 >= 0.999999 && maxabs2 <= 5e-4);
+        if (!ok2) {
+            std::fprintf(stderr, "FAIL: ClampedSwiGLU cos=%.9f maxabs=%.2e dp4a=%d\n",
+                         cos2, maxabs2, dp4a_on2 ? 1 : 0);
+            return 1;
+        }
+        std::printf("  [parity] MXFP4/swiglu_clamp(10) T=1  cos=%.9f  maxabs=%.2e  dp4a=%d  PASS\n",
+                    cos2, maxabs2, dp4a_on2 ? 1 : 0);
+    }
 
     // 3. Full 10.5 GiB Static Pool Upload Test
     std::printf("\n=== Full 10.5 GiB Static Pool Upload Test ===\n");
