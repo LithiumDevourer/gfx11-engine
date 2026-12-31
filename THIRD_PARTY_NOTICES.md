@@ -1,6 +1,12 @@
 # Third-Party Notices
 
-This project implements its own inference engine. Its model loaders, quantization formats, and algorithmic ideas draw on the work listed below. No third-party source code is vendored in this repository; these notices identify formats, papers, and reference implementations that informed the implementation.
+This project implements its own inference engine. Its model loaders, quantization formats, and algorithmic ideas draw on the work listed below. Aside from the single-header public-domain/MIT image decoder `src/vision/stb_image.h`, no third-party source code is vendored in this repository; these notices identify formats, papers, and reference implementations that informed the implementation.
+
+## Vendored single-header libraries
+
+- **`stb_image.h`** (`src/vision/stb_image.h`) — Sean Barrett et al. Single-file public domain / MIT image decoder used for vision (`--mmproj`) input decoding.
+  - Project: https://github.com/nothings/stb
+  - License: Public Domain / MIT
 
 ## GGUF and GGML quantization formats
 
@@ -43,16 +49,25 @@ This project implements its own inference engine. Its model loaders, quantizatio
   - Blog: https://inco.ai/blog/dflash2/
   - `QFN` DFlash-2: https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2 · https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF
   - `Qwen4-35B-A3B` DFlash-2: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
+- **`DFly-2`** — zero-KV block-diffusion drafter architecture (`src/mtp/dfly2_loader.hpp`, `src/mtp/dfly2_runtime.cuh`).
+  - Paper: arXiv:2611.34776. https://arxiv.org/abs/2611.34776
 - **MTP (Multi-Token Prediction)** — Qwen4-family baked-in and standalone MTP heads.
 - **`DICE`** — distribution-exact stochastic rejection sampling; own implementation in `src/mtp/dice_prng.hpp` (Philox-based counter PRNG).
-- **`SAM` / `PfBurst` / `EVICT` / `TreeWY` / `HybridSpec`** — own implementation; concepts follow the published literature cited below.
+- **`SAM` / `Splice` / `PfBurst` / `EVICT` / `TreeWY` / `DDTree`** — own implementation; concepts follow the published literature cited below.
 
 ## Papers and technical references
 
 - **Ostinato** — *Low-Latency CPU–GPU MoE Inference for Local Agents.* arXiv:2611.11533. https://arxiv.org/abs/2611.11533
 - **DDTree** — Liran Ringel, Yaniv Romano. *Accelerating Speculative Decoding with Block Diffusion Draft Trees.* arXiv:2604.12989. https://arxiv.org/abs/2604.12989 · https://github.com/liranringel/ddtree (MIT)
 - **DForkTree** — Zheng et al. *Accelerating Speculative Decoding with Fork-Aware Block Diffusion Draft Trees.* arXiv:2611.12356. https://arxiv.org/abs/2611.12356 · https://github.com/Perseus037/DForkTree (Apache-2.0)
+- **Routing the Speculation Footprint** — *Cold-tier MoE speculation footprint modeling (`src/mtp/tree_evict_v045.hpp`).* arXiv:2612.32635. https://arxiv.org/abs/2612.32635
 - **Sarathi-Serve** — Amey Agrawal et al. *Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve.* OSDI 2024. https://arxiv.org/abs/2403.02310
+- **POD-Attention** — *Single-launch CTA-parallel decode and prefill attention co-scheduling (`src/kernels/hybrid_piggyback_v05.hip`).* arXiv:2410.18038. https://arxiv.org/abs/2410.18038
+- **HeteroMoE & AdaOffload** — *Activation-count-aware heterogeneous MoE batch scheduling and adaptive offload (`src/serve/hetero_moe_batch_v05.hpp`).* arXiv:2611.40668 (https://arxiv.org/abs/2611.40668) · arXiv:2611.10219 (https://arxiv.org/abs/2611.10219)
+- **Marconi & HiState** — *FLOP-aware sparse hybrid linear-attention checkpointing and 3-tier prefix cache hierarchy (`src/serve/hybrid_radix_cache_v05.hpp`).*
+- **ReplaySSM** — *Zero-snapshot multi-slot lazy verification and single-launch commit for hybrid state-space models (`src/kernels/decode_v05_ms_rollback.hip`).* arXiv:2610.13778. https://arxiv.org/abs/2610.13778
+- **Batched & Ragged Speculative Serving (`ForeSpark`, `DScale`, `TableTune`, `D-cut`, `CurveK`)** — *Work-conserving batched speculative decoding, zero-padding ragged packing, online step-time modeling, and confidence-based depth pruning (`src/mtp/ragged_spec_v05.hpp`).* arXiv:2611.13442 · arXiv:2609.37532 · arXiv:2610.38968 · arXiv:2607.14647 · arXiv:2612.05252
+- **Splice** — *Source-cursor splice tracking for multi-hunk file-edit speculative decoding (`src/mtp/sam_splice_v04.hpp`).* arXiv:2612.09699. https://arxiv.org/abs/2612.09699
 - **Self-Sampling Guess-Verify-Refine (`GVR`)** — Cheng et al. *Self-Sampling Guess-Verify-Refine: Fast and Exact Top-K Selection for Long-Context Sparse Attention.* arXiv:2612.38217. https://arxiv.org/abs/2612.38217
 - **Early Reduction for Multi-GPU TP Hybrid Inference** — Samuel. *Hiding the MoE All-Reduce Behind the CPU Experts: Early Reduction for Multi-GPU Tensor-Parallel Hybrid Inference.* arXiv:2612.28329. https://arxiv.org/abs/2612.28329
 - **DC-Box** — *Dual-Channel Exact Bounding-Box KV Indexing for Sparse Long-Context Attention.* arXiv:2612.17084. https://arxiv.org/abs/2612.17084
@@ -62,11 +77,10 @@ This project implements its own inference engine. Its model loaders, quantizatio
 - **HybriMoE** — *Makespan-Equalized CPU–GPU–SSD MoE Scheduling.* arXiv:2504.05897. https://arxiv.org/abs/2504.05897
 - **DualPath** — *Dual-Channel NVMe Ingress & I/O Pacing.* arXiv:2602.21548. https://arxiv.org/abs/2602.21548
 - **FlashQLA** — Xi Lin, Chengruidong Zhang, Huiqiang Jiang, Xiao Li, Zekun Wang, Junda Feng, et al. *FlashQLA: Efficient Context Parallelism for Gated DeltaNet.* arXiv:2611.32039. https://arxiv.org/abs/2611.32039
-- **StateQuant** — Minseok Shin. *Joint KV-Cache and Recurrent-State Quantization in Hybrid Linear-Attention LLMs.* arXiv:2611.38968. https://arxiv.org/abs/2611.38968
+- **StateQuant & BDR** — Minseok Shin. *Joint KV-Cache and Recurrent-State Quantization in Hybrid Linear-Attention LLMs* (arXiv:2611.38968, https://arxiv.org/abs/2611.38968) & BDR state quantization reference (arXiv:2610.15709, https://arxiv.org/abs/2610.15709).
 - **EVICT** — Lehan Pan, Ziyang Tao, Xiao Wang, Zhimeng Zhao, Meng Wang, Yanyong Zhang. *Making Every Verified Token Count: Adaptive Verification for MoE Speculative Decoding.* arXiv:2605.00342. https://arxiv.org/abs/2605.00342
 - **SAM Decoding** — *Suffix Automaton Lossless Speculative Decoding.* arXiv:2411.10666. https://arxiv.org/abs/2411.10666
 - **SuffixDecoding** — *Extreme Speculative Decoding for Emerging AI Applications.* arXiv:2411.04975. https://arxiv.org/abs/2411.04975
-- **HybridSpec** — *Throughput-Aware Speculative Decoding for Hybrid GDN–MoE Models.* arXiv:2611.04055. https://arxiv.org/abs/2611.04055
 - **TreeWY** — *Speculative Verification for Gated DeltaNet Hybrids.* arXiv:2608.20961. https://arxiv.org/abs/2608.20961
 - **DICE** — *Speculative Decoding Is Less Speculative Than You Think.* arXiv:2611.27891. https://arxiv.org/abs/2611.27891
 - **Tail-Replay** — *Escaping the Curse of Linear Attention in Prefix Caching for Hybrid LLMs.* arXiv:2608.30310. https://arxiv.org/abs/2608.30310
