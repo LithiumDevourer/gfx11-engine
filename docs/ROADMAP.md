@@ -29,8 +29,9 @@
 
 ## Planned model support (future)
 
-- **`Hy4.1-Flash` & `DeepSeek-V4.1-Flash`:** Live GGUF staging, full silicon parity, and release benchmarking (preview targets already compile cleanly with `0` new spills).
-- **All future `Qwen4`-family models** as they release.
+1. **All future `Qwen4`-family models** as they release.
+2. **`Kimi K3.2-Flash` *(to be released)*:** Top next model priority (behind `Qwen4`-family releases) once `v0.6.2` ships `NemoChonk` and `Glimmer 1.5`.
+3. **`Hy4.1-Flash` & `DeepSeek-V4.1-Flash`:** Live GGUF staging, full silicon parity, and release benchmarking (preview targets already compile cleanly with `0` new spills).
 
 ## Later & backlog
 
