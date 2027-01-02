@@ -49,15 +49,66 @@ Every table uses Qwen's recommended sampling presets. Greedy (`temp=0`) is used 
 
 ## Suite H — `B=32` CoW Continuous Batching & Hybrid Radix Prefix Cache (`35B Q8_0 TP=2`)
 
-- **Engine kernel floor (`--batch-selftest --max-batch 32`, pure-VRAM `nvfp4`):** `B=4` staggered `DICE` **`0/156 diffs`**, chunked-prefill interleave **`0/72 diffs`**, **`B=32` unthrottled `1,024.12 tok/s` (`31.246 ms/step`, `32.0 tok/s/stream`, `5.59×` vs `B=1`)**, `B=32` multislot `DICE` parity **`0/512 diffs` (`891.19 tok/s`)**.
-- **Live HTTP `--serve --max-batch 32` (Sarathi `tau=256`, `bench_multi_agent_v05.py`):**
+Suite H tests two separate regimes on `Qwen4-35B-A3B` `Q8_0` (`TP=2`, pure dual RX 7900 XTX, `nvfp4` KV):
 
-| Suite | Concurrency | OK/Tot | Agg `tok/s` | Per-Slot `tok/s` | TTFT p50 (`ms`) | ITL p50 / p99 (`ms`) | Highlight |
-|---|---:|---:|---:|---:|---:|---|---|
-| **M1** Coding Swarm (`14.5K` shared repo) | `1 / 8 / 32` | `1/1 · 8/8 · 32/32` | `128.7 / 242.7 / 271.1` | `139.0 / 62.2 / 22.8` | `147 / 2,176 / 9,009` | `7.4/402 · 14.5/789 · 43.1/2360` | **`93.7%–93.8%` radix prefix reuse (`13,632` tok)** |
-| **M2** Structured `json_schema` Swarm | `1 / 4 / 8 / 16 / 32` | `61/61 (100%)` | `48.1 / 109.2 / 125.7 / 139.5 / 136.0` | `54.7 / 40.8 / 23.0 / 13.5 / 7.7` | `312 / 1,065 / 1,685 / 3,139 / 6,050` | `0.02/98 · 18.8/120 · 34.9/134 · 59.6/176 · 107.7/230` | **`100.0%` schema-valid at ALL `C=1..32`** |
-| **M3** Staggered Poisson ITL Stress | `1 / 8 / 32` | `4/4 · 11/11 · 35/35` | `26.3 / 113.6 / 279.6` | — | `11,970 / 14,859 / 26,914` | `76.6/114 · 84.3/159 · 44.4/116` | Sarathi `tau=256` bounds p99 ITL `<= 194 ms` |
-| **M4** Throughput Sweep (`B=1..32`) | `1 / 8 / 16 / 32` | `1/1 · 8/8 · 16/16 · 32/32` | **`218.5 / 289.7 / 353.6 / 352.3`** | `248.5 / 60.6 / 39.8 / 21.5` | `145 / 2,498 / 5,243 / 10,624` | `p99: 21.0 / 79.2 / 93.0 / 113.9` | **`1.62×` HTTP peak at `B=16` (`353.6 tok/s`)** |
+### 1. Engine kernel floor (`--batch-selftest --max-batch 32`, `--spec 0`, `ctx=64`)
+
+Pure steady-state batched decode with **no speculative decoding** (`1 tok/step` per slot, no HTTP or prefill overhead). This measures raw multi-slot scaling (`DFlash-2` is what lifts single-stream `B=1` from `140.7–183.3 tok/s` to `247–327 tok/s` in Suite A):
+
+| Batch (`B`) | Step (`ms`) | Per-stream (`tok/s`) | Total (`tok/s`) | Scaling vs `B=1` |
+|---:|---:|---:|---:|---:|
+| 1 | 5.456 | 183.3 | 183.3 | 1.00× |
+| 2 | 6.805 | 147.0 | 293.9 | 1.60× |
+| 4 | 8.603 | 116.2 | **464.9** | 2.54× |
+| 8 | 10.931 | 91.5 | **731.9** | 3.99× |
+| 16 | 16.310 | 61.3 | **981.0** | 5.35× |
+| 32 | 31.246 | 32.0 | **1,024.1** | **5.59×** |
+
+Parity checks: `B=4` staggered `DICE` **`0/156 diffs`**, chunked-prefill interleave **`0/72 diffs`**, `B=32` multislot `DICE` **`0/512 diffs`** (`891.2 tok/s`).
+
+### 2. Live HTTP server (`--serve --max-batch 32 --dflash2 auto --spec 15`, Sarathi `tau=256`)
+
+Measured end-to-end with `tools/bench_multi_agent_v05.py` over short **256-token** completions (`Agg tok/s = total_completion_tokens / total_wall_time`, so it includes prompt prefill, queuing/TTFT, and HTTP/SSE overhead). `DFlash-2` (`--spec 15`) accelerates `B=1`; once `B >= 2` slots are active simultaneously, the server switches to `1 tok/step` multi-slot batched decode.
+
+**M4 — Throughput Sweep:** clean concurrent burst of short prompts (`256`-token replies). At `B=4..32`, all requests arrive simultaneously and chunk-prefill (`--prefill-batch-chunk 256`) before decoding, so TTFT dominates a 256-token reply.
+
+| `B` | OK | Agg `tok/s` | Per-Slot `tok/s` | TTFT p50 | ITL p99 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1/1 | 218.5 | **248.5** | 145 ms | 21.0 ms |
+| 4 | 4/4 | 222.4 | 92.1 | 1,078 ms | 75.1 ms |
+| 8 | 8/8 | 289.7 | 60.6 | 2,498 ms | 79.2 ms |
+| 16 | 16/16 | **353.6** | 39.8 | 5,243 ms | 93.0 ms |
+| 32 | 32/32 | 352.3 | 21.5 | 10,624 ms | 113.9 ms |
+
+**M1 — Shared-Repo Coding Swarm:** `14.5K`-token prompts sharing a `13,632`-token codebase prefix cached in the hybrid GDN/QSA radix cache (`93.7%–93.8%` prefix hit rate) plus `~900` unique suffix tokens prefilled per request.
+
+| `B` | OK | Agg `tok/s` | Per-Slot `tok/s` | TTFT p50 | ITL p50 / p99 | Prefix Reuse |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1/1 | 128.7 | 139.0 | 147 ms | 7.4 / 402 ms | 93.8% |
+| 4 | 4/4 | 217.8 | 88.9 | 1,038 ms | 11.0 / 634 ms | 93.8% |
+| 8 | 8/8 | 242.7 | 62.2 | 2,176 ms | 14.5 / 789 ms | 93.8% |
+| 16 | 16/16 | 268.5 | 41.1 | 4,497 ms | 22.9 / 1,745 ms | 93.8% |
+| 32 | 32/32 | **271.1** | 22.8 | 9,009 ms | 43.1 / 2,360 ms | 93.7% |
+
+**M2 — Structured `json_schema` & Tool-Call Swarm:** grammar-constrained JSON and tool-call responses. CPU logit-masking runs every token and disables speculative decoding, trading `B=1` speed for **100% schema validity** at every concurrency level.
+
+| `B` | OK | Agg `tok/s` | Per-Slot `tok/s` | TTFT p50 | ITL p50 / p99 | Schema Valid |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1/1 | 48.1 | 54.7 | 312 ms | 0.02 / 98 ms | 100% |
+| 4 | 4/4 | 109.2 | 40.8 | 1,065 ms | 18.8 / 120 ms | 100% |
+| 8 | 8/8 | 125.7 | 23.0 | 1,685 ms | 34.9 / 134 ms | 100% |
+| 16 | 16/16 | **139.5** | 13.5 | 3,139 ms | 59.6 / 176 ms | 100% |
+| 32 | 32/32 | 136.0 | 7.7 | 6,050 ms | 107.7 / 230 ms | 100% |
+
+**M3 — Staggered Poisson ITL Stress:** requests arrive staggered over time while heavy `8K`-token prefill bursts arrive mid-decode. `Agg tok/s` includes arrival gaps and `8K` prefill stalls; the target metric is bounding decode `ITL p99 <= 194 ms` via Sarathi `tau=256`.
+
+| Decode `C` | OK | Mixed Agg `tok/s` | Decode ITL p50 / p99 | Prefill TTFT p50 |
+|---:|---:|---:|---:|---:|
+| 1 | 4/4 | 26.3 | 76.6 / 114.3 ms | 11,970 ms |
+| 4 | 7/7 | 73.4 | 80.3 / 154.7 ms | 12,875 ms |
+| 8 | 11/11 | 113.6 | 84.3 / 158.8 ms | 14,859 ms |
+| 16 | 19/19 | 177.9 | 92.6 / 194.4 ms | 17,822 ms |
+| 32 | 35/35 | **279.6** | **44.4 / 115.8 ms** | 26,914 ms |
 
 ## Tier-4 NVMe-to-GPU P2P MoE & `QFN UD-Q6_K_XL` 3-Way Spill Isolation (`v0.6.0`, `512` cap, s101)
 
